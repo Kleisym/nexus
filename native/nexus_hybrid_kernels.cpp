@@ -16,6 +16,7 @@
   #endif
 #endif
 #include "nexus_c_api.h"
+#include "nexus_gguf_reader.hpp"
 #include "nexus_io_portable.hpp"
 
 #ifndef NEXUS_QTYPE_IQ1_M
@@ -30,6 +31,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <list>
 #include <memory>
@@ -3590,6 +3592,814 @@ NEXUS_API int32_t nexus_moe_disk_streamer_stats(
     out_stats->expert_misses = h->expert_misses;
     out_stats->expert_evictions = h->expert_evictions;
     out_stats->coalesced_reads = h->coalesced_reads;
+    return NEXUS_HYBRID_OK;
+}
+
+} // extern "C"
+
+/* ============================================================================
+ * 8. NEXUS v59.0 FRONTIER: Standalone CPU mmproj Vision Runtime (0 MiB VRAM)
+ * ============================================================================ */
+
+namespace {
+
+inline float mmproj_gelu_f32(float x) noexcept {
+    constexpr float kSqrt2OverPi = 0.7978845608028654f;
+    const float xc = (std::max)(-20.0f, (std::min)(20.0f, x));
+    const float inner = kSqrt2OverPi * (xc + 0.044715f * xc * xc * xc);
+    return 0.5f * x * (1.0f + std::tanh(inner));
+}
+
+inline void mmproj_layernorm_f32(
+    const float* x,
+    const float* w_or_null,
+    const float* b_or_null,
+    uint32_t M,
+    uint32_t D,
+    float eps,
+    float* out
+) noexcept {
+    if (D == 0u) return;
+    const double inv_d = 1.0 / static_cast<double>(D);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * D;
+        float* yr = out + static_cast<size_t>(m) * D;
+        double sum = 0.0;
+        for (uint32_t i = 0u; i < D; ++i) sum += static_cast<double>(xr[i]);
+        const double mean = sum * inv_d;
+        double var = 0.0;
+        for (uint32_t i = 0u; i < D; ++i) {
+            const double diff = static_cast<double>(xr[i]) - mean;
+            var += diff * diff;
+        }
+        const float inv_std = static_cast<float>(1.0 / std::sqrt(var * inv_d + static_cast<double>(eps)));
+        const float mf = static_cast<float>(mean);
+        for (uint32_t i = 0u; i < D; ++i) {
+            float v = (xr[i] - mf) * inv_std;
+            if (w_or_null) v *= w_or_null[i];
+            if (b_or_null) v += b_or_null[i];
+            yr[i] = v;
+        }
+    }
+}
+
+inline void mmproj_rmsnorm_f32(
+    const float* x,
+    const float* w_or_null,
+    uint32_t M,
+    uint32_t D,
+    float eps,
+    float* out
+) noexcept {
+    if (D == 0u) return;
+    const double inv_d = 1.0 / static_cast<double>(D);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * D;
+        float* yr = out + static_cast<size_t>(m) * D;
+        double sum_sq = 0.0;
+        for (uint32_t i = 0u; i < D; ++i) {
+            const double v = static_cast<double>(xr[i]);
+            sum_sq += v * v;
+        }
+        const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq * inv_d + static_cast<double>(eps)));
+        for (uint32_t i = 0u; i < D; ++i) {
+            yr[i] = w_or_null ? ((xr[i] * inv_rms) * w_or_null[i]) : (xr[i] * inv_rms);
+        }
+    }
+}
+
+inline void mmproj_linear_f32(
+    const float* x, uint32_t M, uint32_t K,
+    const float* w, uint32_t N,
+    const float* b_or_null,
+    float* y
+) noexcept {
+    gemm_nt_f32(x, M, K, w, N, y, M * N >= 4096u);
+    if (b_or_null) {
+        for (uint32_t m = 0u; m < M; ++m) {
+            float* ym = y + static_cast<size_t>(m) * N;
+            for (uint32_t n = 0u; n < N; ++n) ym[n] += b_or_null[n];
+        }
+    }
+}
+
+inline bool mmproj_decode_tensor_f32(
+    const nexus::gguf::NexusGgufReader& reader,
+    const std::string& name,
+    std::vector<float>& out,
+    std::vector<uint64_t>& out_dims,
+    uint64_t& ram_acc
+) {
+    const auto* info = reader.find_tensor(name);
+    if (!info || info->n_elements == 0ull || info->byte_size == 0ull) return false;
+    if (info->n_elements > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) return false;
+    const uint32_t gt = info->ggml_type;
+    if (gt != 0u && gt != 1u && gt != 2u && gt != 8u && gt != 20u && gt != 30u && gt != 38u) {
+        return false;
+    }
+    uint32_t rows = 1u;
+    uint32_t cols = static_cast<uint32_t>(info->n_elements);
+    if (info->dims.size() >= 2u) {
+        const uint64_t d0 = info->dims[0];
+        if (info->dims.size() == 4u) {
+            // Conv patch tensor [kw, kh, C_in, H_vis]
+            uint64_t flat_in = 1ull;
+            for (size_t i = 0u; i < 3u; ++i) {
+                if (info->dims[i] == 0ull ||
+                    flat_in > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) / info->dims[i]) {
+                    return false;
+                }
+                flat_in *= info->dims[i];
+            }
+            if (info->dims[3] == 0ull || info->dims[3] > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+                return false;
+            }
+            cols = static_cast<uint32_t>(flat_in);
+            rows = static_cast<uint32_t>(info->dims[3]);
+        } else {
+            uint64_t r64 = 1ull;
+            for (size_t i = 1u; i < info->dims.size(); ++i) {
+                if (info->dims[i] == 0ull ||
+                    r64 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)()) / info->dims[i]) {
+                    return false;
+                }
+                r64 *= info->dims[i];
+            }
+            if (d0 == 0ull || d0 > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) return false;
+            cols = static_cast<uint32_t>(d0);
+            rows = static_cast<uint32_t>(r64);
+        }
+    }
+    const uint64_t rb = weight_view_row_bytes_hybrid(static_cast<int32_t>(gt), cols);
+    if (rb == 0ull || rb > static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) return false;
+    uint64_t expected_b = 0ull;
+    if (!mul_u64_checked(static_cast<uint64_t>(rows), rb, expected_b) || info->byte_size < expected_b) {
+        return false;
+    }
+    std::vector<uint8_t> raw;
+    try {
+        raw.resize(static_cast<size_t>(expected_b));
+        out.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    } catch (...) {
+        return false;
+    }
+    std::string err;
+    if (!reader.read_tensor_slice(*info, 0ull, expected_b, raw.data(), &err)) return false;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const uint8_t* rsrc = raw.data() + static_cast<size_t>(r) * static_cast<size_t>(rb);
+        float* rdst = out.data() + static_cast<size_t>(r) * static_cast<size_t>(cols);
+        if (decode_ple_row_f32(gt, rsrc, static_cast<uint32_t>(rb), cols, rdst) != NEXUS_HYBRID_OK) {
+            out.clear();
+            return false;
+        }
+    }
+    out_dims = info->dims;
+    ram_acc += static_cast<uint64_t>(out.size()) * sizeof(float);
+    return true;
+}
+
+inline std::string mmproj_find_first(
+    const nexus::gguf::NexusGgufReader& reader,
+    const std::initializer_list<std::string>& names
+) {
+    for (const auto& nm : names) {
+        if (reader.find_tensor(nm) != nullptr) return nm;
+    }
+    return {};
+}
+
+inline uint32_t mmproj_get_u32_kv(
+    const nexus::gguf::NexusGgufReader& reader,
+    const std::initializer_list<const char*>& keys,
+    uint32_t def_val
+) noexcept {
+    for (const char* k : keys) {
+        const auto* v = reader.find_kv(std::string(k));
+        if (!v) continue;
+        uint64_t u = 0ull;
+        if (v->as_u64(u) && u <= static_cast<uint64_t>((std::numeric_limits<uint32_t>::max)())) {
+            return static_cast<uint32_t>(u);
+        }
+    }
+    return def_val;
+}
+
+inline float mmproj_get_f32_kv(
+    const nexus::gguf::NexusGgufReader& reader,
+    const std::initializer_list<const char*>& keys,
+    float def_val
+) noexcept {
+    for (const char* k : keys) {
+        const auto* v = reader.find_kv(std::string(k));
+        if (!v) continue;
+        double d = 0.0;
+        if (v->as_f64(d)) return static_cast<float>(d);
+    }
+    return def_val;
+}
+
+} // anonymous namespace
+
+struct NexusVisionMmproj {
+    uint32_t loaded = 0u;
+    uint32_t vision_mode = 0u; /* 0=cpu, 1=auto, 2=gpu (runs on CPU RAM, 0 B VRAM) */
+    uint32_t hidden_dim = 0u;
+    uint32_t patch_size = 0u;
+    uint32_t in_channels = 3u;
+    uint32_t patch_in_dim = 0u;
+    uint32_t num_layers = 0u;
+    uint32_t num_heads = 1u;
+    uint32_t head_dim = 0u;
+    uint32_t proj_hidden_dim = 0u;
+    uint32_t merge_size = 1u;
+    bool use_rms_norm = false;
+    bool use_gelu = true;
+    float ln_eps = 1e-5f;
+
+    uint64_t ram_bytes_used = 0ull;
+    uint64_t vram_bytes_used = 0ull;
+    std::atomic<uint64_t> encode_calls{0ull};
+    std::atomic<uint64_t> total_tokens_emitted{0ull};
+
+    std::vector<float> patch_w;
+    std::vector<float> patch_b;
+    std::vector<float> pre_ln_w;
+    std::vector<float> pre_ln_b;
+    std::vector<float> pos_emb_w;
+    uint32_t pos_emb_rows = 0u;
+
+    struct VitBlock {
+        std::vector<float> ln1_w, ln1_b;
+        std::vector<float> w_qkv, b_qkv;
+        std::vector<float> w_q, b_q, w_k, b_k, w_v, b_v;
+        std::vector<float> w_o, b_o;
+        std::vector<float> ln2_w, ln2_b;
+        std::vector<float> w_gate, b_gate, w_up, b_up, w_down, b_down;
+        uint32_t ffn_dim = 0u;
+        bool has_fused_qkv = false;
+        bool has_gate = false;
+    };
+    std::vector<VitBlock> blocks;
+
+    std::vector<float> post_ln_w;
+    std::vector<float> post_ln_b;
+
+    struct ProjLayer {
+        std::vector<float> w;
+        std::vector<float> b;
+        uint32_t out_dim = 0u;
+        uint32_t in_dim = 0u;
+    };
+    std::vector<ProjLayer> proj_layers;
+};
+
+extern "C" {
+
+NEXUS_API NexusVisionMmproj* nexus_vision_mmproj_open(
+    const char* mmproj_gguf_utf8,
+    int32_t vision_mode
+) {
+    if (!mmproj_gguf_utf8 || mmproj_gguf_utf8[0] == '\0') return nullptr;
+    if (vision_mode < 0 || vision_mode > 2) return nullptr;
+    try {
+        nexus::gguf::NexusGgufReader reader;
+        std::string err;
+        if (!reader.open_file(std::string(mmproj_gguf_utf8), &err)) return nullptr;
+
+        auto vh = std::unique_ptr<NexusVisionMmproj>(new (std::nothrow) NexusVisionMmproj());
+        if (!vh) return nullptr;
+        vh->vision_mode = static_cast<uint32_t>(vision_mode);
+        vh->vram_bytes_used = 0ull;
+        vh->ln_eps = mmproj_get_f32_kv(reader, {
+            "clip.vision.attention.layer_norm_epsilon",
+            "clip.attention.layer_norm_epsilon"
+        }, 1e-5f);
+        if (const auto* rv = reader.find_kv("clip.vision.norm_rms")) {
+            bool bv = false;
+            if (rv->as_bool(bv)) vh->use_rms_norm = bv;
+        }
+        if (const auto* gv = reader.find_kv("clip.use_gelu")) {
+            bool bv = true;
+            if (gv->as_bool(bv)) vh->use_gelu = bv;
+        } else if (const auto* gv2 = reader.find_kv("clip.vision.use_gelu")) {
+            bool bv = true;
+            if (gv2->as_bool(bv)) vh->use_gelu = bv;
+        }
+
+        const std::string pe_name = mmproj_find_first(reader, {
+            "v.patch_embd.weight",
+            "vision.patch_embd.weight"
+        });
+        if (pe_name.empty()) return nullptr;
+        std::vector<uint64_t> pe_dims;
+        if (!mmproj_decode_tensor_f32(reader, pe_name, vh->patch_w, pe_dims, vh->ram_bytes_used)) {
+            return nullptr;
+        }
+        if (pe_dims.size() == 4u) {
+            if (pe_dims[0] == 0ull || pe_dims[0] != pe_dims[1] || pe_dims[2] == 0ull || pe_dims[3] == 0ull) {
+                return nullptr;
+            }
+            vh->patch_size = static_cast<uint32_t>(pe_dims[0]);
+            vh->in_channels = static_cast<uint32_t>(pe_dims[2]);
+            vh->hidden_dim = static_cast<uint32_t>(pe_dims[3]);
+            vh->patch_in_dim = vh->patch_size * vh->patch_size * vh->in_channels;
+        } else if (pe_dims.size() == 2u) {
+            vh->patch_in_dim = static_cast<uint32_t>(pe_dims[0]);
+            vh->hidden_dim = static_cast<uint32_t>(pe_dims[1]);
+            vh->patch_size = mmproj_get_u32_kv(reader, {"clip.vision.patch_size"}, 0u);
+            if (vh->patch_size == 0u) {
+                if ((vh->patch_in_dim % 3u) == 0u) {
+                    const uint32_t sq = vh->patch_in_dim / 3u;
+                    const uint32_t r = static_cast<uint32_t>(std::llround(std::sqrt(static_cast<double>(sq))));
+                    if (r > 0u && r * r == sq) {
+                        vh->patch_size = r;
+                        vh->in_channels = 3u;
+                    }
+                }
+            }
+            if (vh->patch_size == 0u || vh->in_channels * vh->patch_size * vh->patch_size != vh->patch_in_dim) {
+                return nullptr;
+            }
+        } else {
+            return nullptr;
+        }
+        if (vh->hidden_dim == 0u || vh->patch_size == 0u) return nullptr;
+
+        const std::string peb_name = mmproj_find_first(reader, {
+            "v.patch_embd.bias",
+            "vision.patch_embd.bias"
+        });
+        if (!peb_name.empty()) {
+            std::vector<uint64_t> d;
+            if (!mmproj_decode_tensor_f32(reader, peb_name, vh->patch_b, d, vh->ram_bytes_used) ||
+                vh->patch_b.size() != vh->hidden_dim) {
+                return nullptr;
+            }
+        }
+
+        const uint32_t meta_nh = mmproj_get_u32_kv(reader, {"clip.vision.attention.head_count"}, 0u);
+        if (meta_nh > 0u && (vh->hidden_dim % meta_nh) == 0u) {
+            vh->num_heads = meta_nh;
+        } else {
+            uint32_t nh = 1u;
+            for (uint32_t cand : {16u, 12u, 8u, 4u, 2u, 1u}) {
+                if ((vh->hidden_dim % cand) == 0u) { nh = cand; break; }
+            }
+            vh->num_heads = nh;
+        }
+        vh->head_dim = vh->hidden_dim / vh->num_heads;
+
+        const std::string pre_ln_w = mmproj_find_first(reader, {"v.pre_ln.weight"});
+        if (!pre_ln_w.empty()) {
+            std::vector<uint64_t> d;
+            if (!mmproj_decode_tensor_f32(reader, pre_ln_w, vh->pre_ln_w, d, vh->ram_bytes_used) ||
+                vh->pre_ln_w.size() != vh->hidden_dim) return nullptr;
+            const std::string pre_ln_b = mmproj_find_first(reader, {"v.pre_ln.bias"});
+            if (!pre_ln_b.empty()) {
+                if (!mmproj_decode_tensor_f32(reader, pre_ln_b, vh->pre_ln_b, d, vh->ram_bytes_used) ||
+                    vh->pre_ln_b.size() != vh->hidden_dim) return nullptr;
+            }
+        }
+
+        const std::string pos_nm = mmproj_find_first(reader, {"v.position_embd.weight"});
+        if (!pos_nm.empty()) {
+            std::vector<uint64_t> d;
+            if (!mmproj_decode_tensor_f32(reader, pos_nm, vh->pos_emb_w, d, vh->ram_bytes_used)) return nullptr;
+            if (vh->pos_emb_w.size() % vh->hidden_dim != 0u) return nullptr;
+            vh->pos_emb_rows = static_cast<uint32_t>(vh->pos_emb_w.size() / vh->hidden_dim);
+        }
+
+        uint32_t n_layers = mmproj_get_u32_kv(reader, {"clip.vision.block_count"}, 0u);
+        if (n_layers == 0u) {
+            while (reader.find_tensor("v.blk." + std::to_string(n_layers) + ".attn_out.weight") != nullptr) {
+                ++n_layers;
+            }
+        }
+        vh->num_layers = n_layers;
+        vh->blocks.resize(n_layers);
+        const uint32_t H = vh->hidden_dim;
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            auto& blk = vh->blocks[l];
+            std::vector<uint64_t> d;
+            if (reader.find_tensor(p + "ln1.weight") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ln1.weight", blk.ln1_w, d, vh->ram_bytes_used) ||
+                    blk.ln1_w.size() != H) return nullptr;
+            }
+            if (reader.find_tensor(p + "ln1.bias") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ln1.bias", blk.ln1_b, d, vh->ram_bytes_used) ||
+                    blk.ln1_b.size() != H) return nullptr;
+            }
+            if (reader.find_tensor(p + "attn_qkv.weight") != nullptr) {
+                blk.has_fused_qkv = true;
+                if (!mmproj_decode_tensor_f32(reader, p + "attn_qkv.weight", blk.w_qkv, d, vh->ram_bytes_used) ||
+                    blk.w_qkv.size() != static_cast<size_t>(3u * H) * H) return nullptr;
+                if (reader.find_tensor(p + "attn_qkv.bias") != nullptr) {
+                    if (!mmproj_decode_tensor_f32(reader, p + "attn_qkv.bias", blk.b_qkv, d, vh->ram_bytes_used) ||
+                        blk.b_qkv.size() != 3u * H) return nullptr;
+                }
+            } else {
+                if (!mmproj_decode_tensor_f32(reader, p + "attn_q.weight", blk.w_q, d, vh->ram_bytes_used) ||
+                    !mmproj_decode_tensor_f32(reader, p + "attn_k.weight", blk.w_k, d, vh->ram_bytes_used) ||
+                    !mmproj_decode_tensor_f32(reader, p + "attn_v.weight", blk.w_v, d, vh->ram_bytes_used) ||
+                    blk.w_q.size() != static_cast<size_t>(H) * H ||
+                    blk.w_k.size() != static_cast<size_t>(H) * H ||
+                    blk.w_v.size() != static_cast<size_t>(H) * H) return nullptr;
+                if (reader.find_tensor(p + "attn_q.bias") != nullptr) {
+                    if (!mmproj_decode_tensor_f32(reader, p + "attn_q.bias", blk.b_q, d, vh->ram_bytes_used) ||
+                        blk.b_q.size() != H) return nullptr;
+                }
+                if (reader.find_tensor(p + "attn_k.bias") != nullptr) {
+                    if (!mmproj_decode_tensor_f32(reader, p + "attn_k.bias", blk.b_k, d, vh->ram_bytes_used) ||
+                        blk.b_k.size() != H) return nullptr;
+                }
+                if (reader.find_tensor(p + "attn_v.bias") != nullptr) {
+                    if (!mmproj_decode_tensor_f32(reader, p + "attn_v.bias", blk.b_v, d, vh->ram_bytes_used) ||
+                        blk.b_v.size() != H) return nullptr;
+                }
+            }
+            if (!mmproj_decode_tensor_f32(reader, p + "attn_out.weight", blk.w_o, d, vh->ram_bytes_used) ||
+                blk.w_o.size() != static_cast<size_t>(H) * H) return nullptr;
+            if (reader.find_tensor(p + "attn_out.bias") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "attn_out.bias", blk.b_o, d, vh->ram_bytes_used) ||
+                    blk.b_o.size() != H) return nullptr;
+            }
+            if (reader.find_tensor(p + "ln2.weight") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ln2.weight", blk.ln2_w, d, vh->ram_bytes_used) ||
+                    blk.ln2_w.size() != H) return nullptr;
+            }
+            if (reader.find_tensor(p + "ln2.bias") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ln2.bias", blk.ln2_b, d, vh->ram_bytes_used) ||
+                    blk.ln2_b.size() != H) return nullptr;
+            }
+            if (reader.find_tensor(p + "ffn_gate.weight") != nullptr) {
+                blk.has_gate = true;
+                if (!mmproj_decode_tensor_f32(reader, p + "ffn_gate.weight", blk.w_gate, d, vh->ram_bytes_used) ||
+                    blk.w_gate.size() % H != 0u) return nullptr;
+                if (reader.find_tensor(p + "ffn_gate.bias") != nullptr) {
+                    if (!mmproj_decode_tensor_f32(reader, p + "ffn_gate.bias", blk.b_gate, d, vh->ram_bytes_used)) return nullptr;
+                }
+            }
+            const std::string up_nm = mmproj_find_first(reader, {p + "ffn_up.weight"});
+            const std::string dn_nm = mmproj_find_first(reader, {p + "ffn_down.weight"});
+            if (up_nm.empty() || dn_nm.empty()) return nullptr;
+            if (!mmproj_decode_tensor_f32(reader, up_nm, blk.w_up, d, vh->ram_bytes_used) ||
+                blk.w_up.size() % H != 0u) return nullptr;
+            blk.ffn_dim = static_cast<uint32_t>(blk.w_up.size() / H);
+            if (blk.has_gate && blk.w_gate.size() != static_cast<size_t>(blk.ffn_dim) * H) return nullptr;
+            if (reader.find_tensor(p + "ffn_up.bias") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ffn_up.bias", blk.b_up, d, vh->ram_bytes_used) ||
+                    blk.b_up.size() != blk.ffn_dim) return nullptr;
+            }
+            if (!mmproj_decode_tensor_f32(reader, dn_nm, blk.w_down, d, vh->ram_bytes_used) ||
+                blk.w_down.size() != static_cast<size_t>(H) * blk.ffn_dim) return nullptr;
+            if (reader.find_tensor(p + "ffn_down.bias") != nullptr) {
+                if (!mmproj_decode_tensor_f32(reader, p + "ffn_down.bias", blk.b_down, d, vh->ram_bytes_used) ||
+                    blk.b_down.size() != H) return nullptr;
+            }
+        }
+
+        const std::string post_ln_w = mmproj_find_first(reader, {"v.post_ln.weight"});
+        if (!post_ln_w.empty()) {
+            std::vector<uint64_t> d;
+            if (!mmproj_decode_tensor_f32(reader, post_ln_w, vh->post_ln_w, d, vh->ram_bytes_used) ||
+                vh->post_ln_w.size() != H) return nullptr;
+            const std::string post_ln_b = mmproj_find_first(reader, {"v.post_ln.bias"});
+            if (!post_ln_b.empty()) {
+                if (!mmproj_decode_tensor_f32(reader, post_ln_b, vh->post_ln_b, d, vh->ram_bytes_used) ||
+                    vh->post_ln_b.size() != H) return nullptr;
+            }
+        }
+
+        // Discover ordered projector MLP layers (mm.0, mm.2, ... or mm.input_projection)
+        auto try_add_proj = [&](const std::string& wnm, const std::string& bnm) -> bool {
+            if (reader.find_tensor(wnm) == nullptr) return false;
+            NexusVisionMmproj::ProjLayer pl{};
+            std::vector<uint64_t> d;
+            if (!mmproj_decode_tensor_f32(reader, wnm, pl.w, d, vh->ram_bytes_used) || d.size() != 2u) {
+                return false;
+            }
+            pl.in_dim = static_cast<uint32_t>(d[0]);
+            pl.out_dim = static_cast<uint32_t>(d[1]);
+            if (reader.find_tensor(bnm) != nullptr) {
+                std::vector<uint64_t> bd;
+                if (!mmproj_decode_tensor_f32(reader, bnm, pl.b, bd, vh->ram_bytes_used) || pl.b.size() != pl.out_dim) {
+                    return false;
+                }
+            }
+            vh->proj_layers.push_back(std::move(pl));
+            return true;
+        };
+        if (reader.find_tensor("mm.0.weight") != nullptr) {
+            for (uint32_t idx = 0u; idx < 8u; ++idx) {
+                const std::string p = "mm." + std::to_string(idx);
+                (void)try_add_proj(p + ".weight", p + ".bias");
+            }
+        } else if (reader.find_tensor("mm.input_projection.weight") != nullptr) {
+            (void)try_add_proj("mm.input_projection.weight", "mm.input_projection.bias");
+        } else if (reader.find_tensor("mm.a.weight") != nullptr) {
+            (void)try_add_proj("mm.a.weight", "mm.a.bias");
+            (void)try_add_proj("mm.b.weight", "mm.b.bias");
+        } else {
+            for (uint32_t idx = 0u; idx < 8u; ++idx) {
+                const std::string p = "mm.model.mlp." + std::to_string(idx);
+                (void)try_add_proj(p + ".weight", p + ".bias");
+            }
+        }
+
+        const uint32_t meta_merge = mmproj_get_u32_kv(reader, {
+            "clip.vision.spatial_merge_size",
+            "clip.vision.mm_spatial_merge_size"
+        }, 0u);
+        if (meta_merge == 2u) {
+            vh->merge_size = 2u;
+        } else if (!vh->proj_layers.empty() && vh->proj_layers.front().in_dim == 4u * H) {
+            vh->merge_size = 2u;
+        } else {
+            vh->merge_size = 1u;
+        }
+        vh->proj_hidden_dim = vh->proj_layers.empty() ? H : vh->proj_layers.back().out_dim;
+        if (!vh->proj_layers.empty()) {
+            uint32_t expect_in = (vh->merge_size == 2u) ? (4u * H) : H;
+            for (const auto& pl : vh->proj_layers) {
+                if (pl.in_dim != expect_in) return nullptr;
+                expect_in = pl.out_dim;
+            }
+        }
+
+        vh->loaded = 1u;
+        return vh.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+NEXUS_API void nexus_vision_mmproj_destroy(NexusVisionMmproj* vh) {
+    delete vh;
+}
+
+NEXUS_API int32_t nexus_vision_mmproj_encode_rgb_f32(
+    NexusVisionMmproj* vh,
+    const float* rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    float* out_embeds_f32,
+    uint32_t max_tokens,
+    uint32_t* out_num_tokens,
+    uint32_t* out_hidden_dim
+) {
+    if (!vh || vh->loaded == 0u || !rgb_f32 || width < vh->patch_size || height < vh->patch_size) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t ps = vh->patch_size;
+    const uint32_t gh = height / ps;
+    const uint32_t gw = width / ps;
+    const uint32_t n_patches = gh * gw;
+    if (n_patches == 0u) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    if (vh->merge_size == 2u && (gh < 2u || gw < 2u)) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    const uint32_t n_out = (vh->merge_size == 2u) ? ((gh / 2u) * (gw / 2u)) : n_patches;
+    if (out_num_tokens) *out_num_tokens = n_out;
+    if (out_hidden_dim) *out_hidden_dim = vh->proj_hidden_dim;
+    if (!out_embeds_f32 || max_tokens == 0u) return NEXUS_HYBRID_OK;
+    if (max_tokens < n_out) return -2;
+
+    try {
+        const uint32_t H = vh->hidden_dim;
+        const uint32_t C_in = vh->in_channels;
+        std::vector<float> patches(static_cast<size_t>(n_patches) * vh->patch_in_dim, 0.0f);
+        for (uint32_t py_blk = 0u; py_blk < gh; ++py_blk) {
+            for (uint32_t px_blk = 0u; px_blk < gw; ++px_blk) {
+                float* dst = patches.data() + static_cast<size_t>(py_blk * gw + px_blk) * vh->patch_in_dim;
+                for (uint32_t c = 0u; c < C_in; ++c) {
+                    for (uint32_t dy = 0u; dy < ps; ++dy) {
+                        const uint32_t y = py_blk * ps + dy;
+                        for (uint32_t dx = 0u; dx < ps; ++dx) {
+                            const uint32_t x = px_blk * ps + dx;
+                            const float val = (c < 3u)
+                                ? rgb_f32[(static_cast<size_t>(y) * width + x) * 3u + c]
+                                : 0.0f;
+                            if (!std::isfinite(val)) return NEXUS_HYBRID_ERR_INVALID_ARG;
+                            dst[(c * ps + dy) * ps + dx] = val;
+                        }
+                    }
+                }
+            }
+        }
+
+        std::vector<float> x(static_cast<size_t>(n_patches) * H);
+        mmproj_linear_f32(
+            patches.data(), n_patches, vh->patch_in_dim,
+            vh->patch_w.data(), H,
+            vh->patch_b.empty() ? nullptr : vh->patch_b.data(),
+            x.data());
+
+        if (!vh->pre_ln_w.empty()) {
+            if (vh->use_rms_norm) {
+                mmproj_rmsnorm_f32(x.data(), vh->pre_ln_w.data(), n_patches, H, vh->ln_eps, x.data());
+            } else {
+                mmproj_layernorm_f32(
+                    x.data(), vh->pre_ln_w.data(),
+                    vh->pre_ln_b.empty() ? nullptr : vh->pre_ln_b.data(),
+                    n_patches, H, vh->ln_eps, x.data());
+            }
+        }
+
+        if (vh->pos_emb_rows > 0u) {
+            const uint32_t pos_off = (vh->pos_emb_rows == n_patches + 1u) ? 1u : 0u;
+            for (uint32_t p = 0u; p < n_patches; ++p) {
+                const uint32_t row = pos_off + (p % (vh->pos_emb_rows - pos_off));
+                axpy_f32(x.data() + static_cast<size_t>(p) * H,
+                         1.0f,
+                         vh->pos_emb_w.data() + static_cast<size_t>(row) * H,
+                         H);
+            }
+        }
+
+        std::vector<float> norm_buf(static_cast<size_t>(n_patches) * H);
+        std::vector<float> q_buf(static_cast<size_t>(n_patches) * H);
+        std::vector<float> k_buf(static_cast<size_t>(n_patches) * H);
+        std::vector<float> v_buf(static_cast<size_t>(n_patches) * H);
+        std::vector<float> qkv_buf;
+        std::vector<float> attn_out(static_cast<size_t>(n_patches) * H);
+        std::vector<float> proj_out(static_cast<size_t>(n_patches) * H);
+        std::vector<float> ffn_g, ffn_u, scores(n_patches);
+        const uint32_t NH = vh->num_heads;
+        const uint32_t HD = vh->head_dim;
+        const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(HD > 0u ? HD : 1u));
+
+        for (uint32_t l = 0u; l < vh->num_layers; ++l) {
+            const auto& blk = vh->blocks[l];
+            if (!blk.ln1_w.empty()) {
+                if (vh->use_rms_norm) {
+                    mmproj_rmsnorm_f32(x.data(), blk.ln1_w.data(), n_patches, H, vh->ln_eps, norm_buf.data());
+                } else {
+                    mmproj_layernorm_f32(
+                        x.data(), blk.ln1_w.data(),
+                        blk.ln1_b.empty() ? nullptr : blk.ln1_b.data(),
+                        n_patches, H, vh->ln_eps, norm_buf.data());
+                }
+            } else {
+                std::memcpy(norm_buf.data(), x.data(), x.size() * sizeof(float));
+            }
+
+            if (blk.has_fused_qkv) {
+                qkv_buf.resize(static_cast<size_t>(n_patches) * 3u * H);
+                mmproj_linear_f32(
+                    norm_buf.data(), n_patches, H,
+                    blk.w_qkv.data(), 3u * H,
+                    blk.b_qkv.empty() ? nullptr : blk.b_qkv.data(),
+                    qkv_buf.data());
+                for (uint32_t p = 0u; p < n_patches; ++p) {
+                    const float* sr = qkv_buf.data() + static_cast<size_t>(p) * 3u * H;
+                    std::memcpy(q_buf.data() + static_cast<size_t>(p) * H, sr, static_cast<size_t>(H) * sizeof(float));
+                    std::memcpy(k_buf.data() + static_cast<size_t>(p) * H, sr + H, static_cast<size_t>(H) * sizeof(float));
+                    std::memcpy(v_buf.data() + static_cast<size_t>(p) * H, sr + 2u * H, static_cast<size_t>(H) * sizeof(float));
+                }
+            } else {
+                mmproj_linear_f32(norm_buf.data(), n_patches, H, blk.w_q.data(), H, blk.b_q.empty() ? nullptr : blk.b_q.data(), q_buf.data());
+                mmproj_linear_f32(norm_buf.data(), n_patches, H, blk.w_k.data(), H, blk.b_k.empty() ? nullptr : blk.b_k.data(), k_buf.data());
+                mmproj_linear_f32(norm_buf.data(), n_patches, H, blk.w_v.data(), H, blk.b_v.empty() ? nullptr : blk.b_v.data(), v_buf.data());
+            }
+
+            std::fill(attn_out.begin(), attn_out.end(), 0.0f);
+            for (uint32_t qi = 0u; qi < n_patches; ++qi) {
+                for (uint32_t h = 0u; h < NH; ++h) {
+                    const float* qv = q_buf.data() + (static_cast<size_t>(qi) * NH + h) * HD;
+                    float max_s = -std::numeric_limits<float>::infinity();
+                    for (uint32_t ki = 0u; ki < n_patches; ++ki) {
+                        const float* kv = k_buf.data() + (static_cast<size_t>(ki) * NH + h) * HD;
+                        const float s = dot_f32(qv, kv, HD) * inv_sqrt_d;
+                        scores[ki] = s;
+                        if (s > max_s) max_s = s;
+                    }
+                    if (!std::isfinite(max_s)) max_s = 0.0f;
+                    float sum_w = 0.0f;
+                    for (uint32_t ki = 0u; ki < n_patches; ++ki) {
+                        const float wt = std::exp((std::max)(-60.0f, scores[ki] - max_s));
+                        scores[ki] = wt;
+                        sum_w += wt;
+                    }
+                    const float inv_w = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+                    float* dst = attn_out.data() + (static_cast<size_t>(qi) * NH + h) * HD;
+                    for (uint32_t ki = 0u; ki < n_patches; ++ki) {
+                        axpy_f32(dst, scores[ki] * inv_w, v_buf.data() + (static_cast<size_t>(ki) * NH + h) * HD, HD);
+                    }
+                }
+            }
+
+            mmproj_linear_f32(attn_out.data(), n_patches, H, blk.w_o.data(), H, blk.b_o.empty() ? nullptr : blk.b_o.data(), proj_out.data());
+            axpy_f32(x.data(), 1.0f, proj_out.data(), n_patches * H);
+
+            if (!blk.ln2_w.empty()) {
+                if (vh->use_rms_norm) {
+                    mmproj_rmsnorm_f32(x.data(), blk.ln2_w.data(), n_patches, H, vh->ln_eps, norm_buf.data());
+                } else {
+                    mmproj_layernorm_f32(
+                        x.data(), blk.ln2_w.data(),
+                        blk.ln2_b.empty() ? nullptr : blk.ln2_b.data(),
+                        n_patches, H, vh->ln_eps, norm_buf.data());
+                }
+            } else {
+                std::memcpy(norm_buf.data(), x.data(), x.size() * sizeof(float));
+            }
+
+            ffn_u.resize(static_cast<size_t>(n_patches) * blk.ffn_dim);
+            mmproj_linear_f32(norm_buf.data(), n_patches, H, blk.w_up.data(), blk.ffn_dim, blk.b_up.empty() ? nullptr : blk.b_up.data(), ffn_u.data());
+            if (blk.has_gate) {
+                ffn_g.resize(static_cast<size_t>(n_patches) * blk.ffn_dim);
+                mmproj_linear_f32(norm_buf.data(), n_patches, H, blk.w_gate.data(), blk.ffn_dim, blk.b_gate.empty() ? nullptr : blk.b_gate.data(), ffn_g.data());
+                for (size_t i = 0u; i < ffn_u.size(); ++i) {
+                    const float act = vh->use_gelu ? mmproj_gelu_f32(ffn_g[i]) : silu_hybrid_f32(ffn_g[i]);
+                    ffn_u[i] *= act;
+                }
+            } else {
+                for (size_t i = 0u; i < ffn_u.size(); ++i) {
+                    ffn_u[i] = vh->use_gelu ? mmproj_gelu_f32(ffn_u[i]) : silu_hybrid_f32(ffn_u[i]);
+                }
+            }
+            mmproj_linear_f32(ffn_u.data(), n_patches, blk.ffn_dim, blk.w_down.data(), H, blk.b_down.empty() ? nullptr : blk.b_down.data(), proj_out.data());
+            axpy_f32(x.data(), 1.0f, proj_out.data(), n_patches * H);
+        }
+
+        if (!vh->post_ln_w.empty()) {
+            if (vh->use_rms_norm) {
+                mmproj_rmsnorm_f32(x.data(), vh->post_ln_w.data(), n_patches, H, vh->ln_eps, x.data());
+            } else {
+                mmproj_layernorm_f32(
+                    x.data(), vh->post_ln_w.data(),
+                    vh->post_ln_b.empty() ? nullptr : vh->post_ln_b.data(),
+                    n_patches, H, vh->ln_eps, x.data());
+            }
+        }
+
+        std::vector<float> cur;
+        uint32_t cur_dim = H;
+        if (vh->merge_size == 2u) {
+            const uint32_t oh = gh / 2u;
+            const uint32_t ow = gw / 2u;
+            cur_dim = 4u * H;
+            cur.resize(static_cast<size_t>(oh * ow) * cur_dim);
+            for (uint32_t r = 0u; r < oh; ++r) {
+                for (uint32_t c = 0u; c < ow; ++c) {
+                    float* dst = cur.data() + static_cast<size_t>(r * ow + c) * cur_dim;
+                    const uint32_t idxs[4] = {
+                        (2u * r) * gw + (2u * c),
+                        (2u * r) * gw + (2u * c + 1u),
+                        (2u * r + 1u) * gw + (2u * c),
+                        (2u * r + 1u) * gw + (2u * c + 1u)
+                    };
+                    for (uint32_t k = 0u; k < 4u; ++k) {
+                        std::memcpy(dst + static_cast<size_t>(k) * H,
+                                    x.data() + static_cast<size_t>(idxs[k]) * H,
+                                    static_cast<size_t>(H) * sizeof(float));
+                    }
+                }
+            }
+        } else {
+            cur = std::move(x);
+        }
+
+        for (size_t pi = 0u; pi < vh->proj_layers.size(); ++pi) {
+            const auto& pl = vh->proj_layers[pi];
+            std::vector<float> nxt(static_cast<size_t>(n_out) * pl.out_dim);
+            mmproj_linear_f32(cur.data(), n_out, pl.in_dim, pl.w.data(), pl.out_dim, pl.b.empty() ? nullptr : pl.b.data(), nxt.data());
+            if (pi + 1u < vh->proj_layers.size()) {
+                for (float& v : nxt) v = mmproj_gelu_f32(v);
+            }
+            cur = std::move(nxt);
+            cur_dim = pl.out_dim;
+        }
+
+        const size_t total_out = static_cast<size_t>(n_out) * cur_dim;
+        for (size_t i = 0u; i < total_out; ++i) {
+            if (!std::isfinite(cur[i])) return NEXUS_HYBRID_ERR_IO;
+        }
+        std::memcpy(out_embeds_f32, cur.data(), total_out * sizeof(float));
+        vh->encode_calls.fetch_add(1ull, std::memory_order_relaxed);
+        vh->total_tokens_emitted.fetch_add(static_cast<uint64_t>(n_out), std::memory_order_relaxed);
+        return NEXUS_HYBRID_OK;
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+}
+
+NEXUS_API int32_t nexus_vision_mmproj_get_stats(
+    const NexusVisionMmproj* vh,
+    NexusVisionMmprojStats* out_stats
+) {
+    if (!out_stats) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    if (!vh) return NEXUS_HYBRID_ERR_INVALID_ARG;
+    out_stats->loaded = vh->loaded;
+    out_stats->vision_mode = vh->vision_mode;
+    out_stats->hidden_dim = vh->hidden_dim;
+    out_stats->patch_size = vh->patch_size;
+    out_stats->num_layers = vh->num_layers;
+    out_stats->proj_hidden_dim = vh->proj_hidden_dim;
+    out_stats->ram_bytes_used = vh->ram_bytes_used;
+    out_stats->vram_bytes_used = vh->vram_bytes_used;
+    out_stats->encode_calls = vh->encode_calls.load(std::memory_order_relaxed);
+    out_stats->total_tokens_emitted = vh->total_tokens_emitted.load(std::memory_order_relaxed);
     return NEXUS_HYBRID_OK;
 }
 

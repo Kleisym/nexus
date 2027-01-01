@@ -1,4 +1,4 @@
-"""NEXUS v58.0 SUPERNOVA — Production Universal FastAPI Server.
+"""NEXUS v59.0 FRONTIER — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -39,6 +39,7 @@ from ..native_ffi import (
     _stream_gpu_stats_v5_to_dict,
     _stream_gpu_stats_v6_to_dict,
     _stream_gpu_stats_v7_to_dict,
+    _stream_gpu_stats_v8_to_dict,
     isa_name,
     native_available,
 )
@@ -96,6 +97,12 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("kv_vram_saved_bytes", "nexus_kv_vram_saved_bytes", "gauge", "VRAM bytes saved by GPU compressed or streaming KV modes."),
     ("moe_dual_bus_parallel_calls", "nexus_moe_dual_bus_parallel_calls_total", "counter", "Total concurrent dual-bus MoE expert dispatch calls."),
     ("kv_stream_prefetch_pages", "nexus_kv_stream_prefetch_pages_total", "counter", "Total streaming KV pages prefetched asynchronously."),
+    ("mla_kv_bytes_saved_vs_fp32", "nexus_mla_kv_bytes_saved", "gauge", "Compressed MLA KV VRAM bytes saved versus FP32."),
+    ("engram_direct_io_lookups", "nexus_engram_direct_io_lookups_total", "counter", "Total direct-IO Engram lookup operations."),
+    ("engram_ram_saved_bytes_v59", "nexus_engram_ram_saved_bytes", "gauge", "Host RAM bytes saved via direct-IO Engram lookup."),
+    ("expert_profile_prewarmed_slots", "nexus_expert_profile_prewarmed_slots", "gauge", "Hot MoE expert VRAM slots prewarmed from expert profile."),
+    ("companion_draft_proposals", "nexus_companion_draft_proposals_total", "counter", "Total companion draft tokens proposed."),
+    ("companion_draft_accepted", "nexus_companion_draft_accepted_total", "counter", "Total companion draft tokens accepted."),
 )
 _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
     {
@@ -113,9 +120,16 @@ _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
         "kv_vram_saved_bytes",
         "moe_dual_bus_parallel_calls",
         "kv_stream_prefetch_pages",
+        "mla_kv_bytes_saved_vs_fp32",
+        "engram_direct_io_lookups",
+        "engram_ram_saved_bytes_v59",
+        "expert_profile_prewarmed_slots",
+        "companion_draft_proposals",
+        "companion_draft_accepted",
     }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v8",
     "gpu_stats_v7",
     "gpu_stats_v6",
     "gpu_stats_v5",
@@ -1946,6 +1960,8 @@ class ChatCompletionRequest(BaseModel):
     enable_thinking: bool | None = None
     reasoning_budget: int | None = Field(default=None, ge=1)
     reasoning: dict[str, Any] | None = None
+    thinking: dict[str, Any] | None = None
+    reasoning_loop_recovery: str | None = None
     chat_template_kwargs: dict[str, Any] | None = None
     stream: bool = False
     stream_options: dict[str, Any] | None = None
@@ -1961,6 +1977,9 @@ class AnthropicMessagesRequest(BaseModel):
     stop_sequences: list[str] | None = None
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any = None
+    thinking: dict[str, Any] | None = None
+    reasoning_effort: str | None = None
+    reasoning_loop_recovery: str | None = None
     stream: bool = False
 
 
@@ -2412,13 +2431,28 @@ def _extract_result(res: Any) -> dict[str, Any]:
         return {
             "text": str(res.get("text", res.get("content", ""))),
             "tool_calls": _normalize_tool_calls(res.get("tool_calls")),
+            "reasoning_content": str(res.get("reasoning_content", "") or ""),
+            "reasoning_tokens": int(res.get("reasoning_tokens", 0) or 0),
+            "cached_tokens": int(res.get("cached_tokens", 0) or 0),
+            "finish_reason": str(res.get("finish_reason", "") or ""),
         }
     if hasattr(res, "text") and not isinstance(res, (str, bytes)):
         return {
             "text": str(getattr(res, "text", "") or ""),
             "tool_calls": _normalize_tool_calls(getattr(res, "tool_calls", None)),
+            "reasoning_content": str(getattr(res, "reasoning_content", "") or ""),
+            "reasoning_tokens": int(getattr(res, "reasoning_tokens", 0) or 0),
+            "cached_tokens": int(getattr(res, "cached_tokens", 0) or 0),
+            "finish_reason": str(getattr(res, "finish_reason", "") or ""),
         }
-    return {"text": str(res), "tool_calls": []}
+    return {
+        "text": str(res),
+        "tool_calls": [],
+        "reasoning_content": "",
+        "reasoning_tokens": 0,
+        "cached_tokens": 0,
+        "finish_reason": "",
+    }
 
 
 async def _call_text_backend(
@@ -2602,7 +2636,13 @@ def create_app(
     """Create a production model-agnostic FastAPI application for NEXUS (single or multi-model pool)."""
     from collections import OrderedDict
     from ..core.context_compactor import PrefixStableCompactor
-    from ..core.tool_parser import PegToolCallParser, StreamingTokenSanitizer
+    from ..core.tool_parser import (
+        PegToolCallParser,
+        StreamingTokenSanitizer,
+        StreamingToolCallState,
+        parse_tool_calls_universal,
+        split_thinking_blocks,
+    )
     from ..guard import (
         apply_cross_turn_loop_breaker,
         detect_cross_turn_tool_loop,
@@ -2684,6 +2724,8 @@ def create_app(
         "multimodal_ingests_total": 0,
         "multimodal_units_saved_total": 0,
         "embeddings_requests_total": 0,
+        "dsml_tool_calls_parsed_total": 0,
+        "reasoning_loop_recoveries_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
@@ -3323,6 +3365,12 @@ def create_app(
             "# HELP nexus_embeddings_requests_total Total /v1/embeddings requests handled.",
             "# TYPE nexus_embeddings_requests_total counter",
             f"nexus_embeddings_requests_total {counters['embeddings_requests_total']}",
+            "# HELP nexus_dsml_tool_calls_parsed_total Total parallel DSML/universal tool calls parsed.",
+            "# TYPE nexus_dsml_tool_calls_parsed_total counter",
+            f"nexus_dsml_tool_calls_parsed_total {int(counters['dsml_tool_calls_parsed_total']) + int(rt.get('dsml_tool_calls_parsed_total', 0))}",
+            "# HELP nexus_reasoning_loop_recoveries_total Total reasoning-loop degeneration recoveries performed.",
+            "# TYPE nexus_reasoning_loop_recoveries_total counter",
+            f"nexus_reasoning_loop_recoveries_total {int(counters['reasoning_loop_recoveries_total']) + int(rt.get('reasoning_loop_recoveries_total', 0))}",
         ])
         nr = getattr(app.state, "nexter_runtime", None)
         if nr is not None and callable(getattr(nr, "prometheus_metrics", None)):
@@ -3342,6 +3390,11 @@ def create_app(
             return {"object": "list", "data": models}
         now = int(time.time())
         rt = _collect_runtime_telemetry()
+        has_vision = bool(
+            app.state.vision_accelerator is not None
+            or getattr(app.state.backend, "has_vision", False)
+            or getattr(app.state.backend, "mmproj_path", None)
+        )
         models = [
             {
                 "id": app.state.model_name,
@@ -3353,10 +3406,11 @@ def create_app(
                 "fidelity_mode": rt["fidelity_mode"],
                 "est_ram_bytes": 0,
                 "est_vram_bytes": 0,
+                "modalities": ["text", "image"] if has_vision else ["text"],
                 "capabilities": {
                     "text": True,
                     "tools": True,
-                    "vision": app.state.vision_accelerator is not None,
+                    "vision": has_vision,
                     "image_generation": app.state.diffusion_backend is not None,
                     "audio_transcription": app.state.audio_backend is not None,
                 },
@@ -3524,6 +3578,12 @@ def create_app(
             out["gpu_stats_v7"] = dict(be_stats["gpu_stats_v7"])
         else:
             out["gpu_stats_v7"] = _stream_gpu_stats_v7_to_dict(None, v6_base=out["gpu_stats_v6"])
+        if isinstance(be_stats.get("gpu_stats_v8"), Mapping):
+            out["gpu_stats_v8"] = dict(be_stats["gpu_stats_v8"])
+        else:
+            out["gpu_stats_v8"] = _stream_gpu_stats_v8_to_dict(None, v7_base=out["gpu_stats_v7"])
+        out["dsml_tool_calls_parsed_total"] = int(counters["dsml_tool_calls_parsed_total"]) + int(be_stats.get("dsml_tool_calls_parsed_total", 0) or 0)
+        out["reasoning_loop_recoveries_total"] = int(counters["reasoning_loop_recoveries_total"]) + int(be_stats.get("reasoning_loop_recoveries_total", 0) or 0)
         out["effective_bus_multiplier_x"] = float(
             be_stats.get(
                 "effective_bus_multiplier_x",
@@ -4335,6 +4395,61 @@ def create_app(
         )
         return prof.to_dict()
 
+    @app.get("/v1/nexus/frontier-profile")
+    async def nexus_frontier_profile(
+        ctx: int = 1048576,
+        ram_mb: int = 0,
+        vram_mb: int = 0,
+        mla_kv_mode: str = "auto",
+        has_engram: bool | None = None,
+        engram_bytes: int = 0,
+        mmproj_path: str | None = None,
+        vision_mode: str = "cpu",
+        draft_path: str | None = None,
+        expert_profile_path: str | None = None,
+        model_path: str | None = None,
+    ) -> dict[str, Any]:
+        from ..core.bus_probe import compute_frontier_launch_profile
+
+        be = getattr(app.state, "backend", None)
+        target_manifest: Any = None
+        cand_path_raw = model_path or getattr(be, "model_path", None)
+        if cand_path_raw:
+            cand_p = Path(str(cand_path_raw))
+            if cand_p.exists():
+                target_manifest = cand_p
+        if target_manifest is None:
+            be_stats: dict[str, Any] = {}
+            if be is not None and callable(getattr(be, "stats", None)):
+                try:
+                    raw_bs = be.stats()
+                    if isinstance(raw_bs, Mapping):
+                        be_stats = dict(raw_bs)
+                except Exception:
+                    be_stats = {}
+            target_manifest = {
+                "format": str(be_stats.get("source_format") or be_stats.get("native_format") or "unknown"),
+                "structural_kind": "dense",
+                "total_model_bytes": int(be_stats.get("total_model_bytes") or 0),
+                "num_layers": int(be_stats.get("num_layers") or 0),
+                "hidden_dim": int(be_stats.get("hidden_dim") or 0),
+                "vocab_size": int(be_stats.get("vocab_size") or 0),
+            }
+        prof = compute_frontier_launch_profile(
+            target_manifest,
+            ram_budget_bytes=(int(ram_mb) * 1024 * 1024 if int(ram_mb) > 0 else None),
+            vram_budget_bytes=(int(vram_mb) * 1024 * 1024 if int(vram_mb) > 0 else None),
+            context_tokens=max(128, int(ctx)),
+            mla_kv_mode=str(mla_kv_mode or "auto"),
+            has_engram=has_engram,
+            engram_bytes=max(0, int(engram_bytes or 0)),
+            mmproj_path=mmproj_path or getattr(be, "mmproj_path", None),
+            vision_mode=str(vision_mode or getattr(be, "vision_mode", "cpu") or "cpu"),
+            draft_path=draft_path or getattr(be, "draft_model_path", None),
+            expert_profile_path=expert_profile_path or getattr(be, "expert_profile_path", None),
+        )
+        return prof.to_dict()
+
     @app.get("/v1/nexus/bandwidth/report")
     async def nexus_bandwidth_report() -> dict[str, Any]:
         rt_stats = _collect_runtime_telemetry()
@@ -4655,18 +4770,29 @@ def create_app(
         req_max = int(body.get("max_output_tokens") or body.get("max_tokens") or 256)
         msgs = _maybe_condense_first_read(request, msgs)
         r_cfg = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else None
+        r_think = body.get("thinking") if isinstance(body.get("thinking"), dict) else None
         ct_kw = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else None
+        resp_eth = body.get("enable_thinking")
+        if resp_eth is None and r_think is not None:
+            t_type = str(r_think.get("type", "")).strip().lower()
+            if t_type == "enabled":
+                resp_eth = True
+            elif t_type == "disabled":
+                resp_eth = False
         norm_r = normalize_reasoning_params(
             body.get("reasoning_effort"),
-            body.get("enable_thinking"),
+            resp_eth,
             reasoning=r_cfg,
             chat_template_kwargs=ct_kw,
             messages=msgs,
+            allowed_efforts=("off", "low", "medium", "high", "xhigh", "max"),
         )
         options: dict[str, Any] = {
             "max_tokens": _clamp_max_tokens(req_max),
             "temperature": float(body.get("temperature", 0.0)),
             "tools": body.get("tools"),
+            "thinking": r_think,
+            "reasoning_loop_recovery": str(body.get("reasoning_loop_recovery") or os.environ.get("NEXUS_REASONING_LOOP_RECOVERY", "recover")),
             **norm_r,
         }
 
@@ -4693,6 +4819,8 @@ def create_app(
                 resp_opts = {**options, "cancel_event": resp_cancel_ev}
                 stream_it = _stream_backend_tokens(app.state.backend, msgs, options=resp_opts).__aiter__()
                 acc_text = ""
+                resp_tc_state = StreamingToolCallState(parse_tools=True)
+                resp_tool_calls_acc: list[dict[str, Any]] = []
                 _END = object()
 
                 async def _nx() -> Any:
@@ -4740,7 +4868,15 @@ def create_app(
                             break
                         tok = ev.get("token")
                         if tok:
-                            piece = str(tok)
+                            sd_r = resp_tc_state.feed(str(tok))
+                            if sd_r.tool_calls:
+                                calls_r = _normalize_tool_calls(sd_r.tool_calls)
+                                counters["dsml_tool_calls_parsed_total"] += len(calls_r)
+                                resp_tool_calls_acc.extend(calls_r)
+                                yield f"event: response.function_call_arguments.delta\ndata: {json.dumps({'type': 'response.function_call_arguments.delta', 'tool_calls': calls_r})}\n\n"
+                            piece = sd_r.text
+                            if not piece:
+                                continue
                             acc_text += piece
                             dev = {"type": "response.output_text.delta", "delta": piece}
                             yield f"event: response.output_text.delta\ndata: {json.dumps(dev)}\n\n"
@@ -4761,16 +4897,28 @@ def create_app(
                             await aclose()
                         except Exception:
                             pass
+                resp_tail = resp_tc_state.flush()
+                if resp_tail.tool_calls:
+                    calls_rt = _normalize_tool_calls(resp_tail.tool_calls)
+                    counters["dsml_tool_calls_parsed_total"] += len(calls_rt)
+                    resp_tool_calls_acc.extend(calls_rt)
+                    yield f"event: response.function_call_arguments.delta\ndata: {json.dumps({'type': 'response.function_call_arguments.delta', 'tool_calls': calls_rt})}\n\n"
+                if resp_tail.text:
+                    acc_text += resp_tail.text
+                    yield f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': resp_tail.text})}\n\n"
                 _persist(msgs + [{"role": "assistant", "content": acc_text}])
+                done_payload: dict[str, Any] = {
+                    "id": resp_id,
+                    "object": "response",
+                    "status": "completed",
+                    "model": model_id,
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": acc_text}]}],
+                }
+                if resp_tool_calls_acc:
+                    done_payload["tool_calls"] = resp_tool_calls_acc
                 done_ev = {
                     "type": "response.completed",
-                    "response": {
-                        "id": resp_id,
-                        "object": "response",
-                        "status": "completed",
-                        "model": model_id,
-                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": acc_text}]}],
-                    },
+                    "response": done_payload,
                 }
                 yield f"event: response.completed\ndata: {json.dumps(done_ev)}\n\n"
 
@@ -4778,8 +4926,14 @@ def create_app(
 
         res = await _call_text_backend(app.state.backend, msgs, options=options)
         txt = res["text"]
+        resp_tcs = list(res["tool_calls"])
+        if not resp_tcs and ("DSML" in txt or (body.get("tools") and "<tool_call>" in txt)):
+            txt, parsed_rt = parse_tool_calls_universal(txt, strip_thinking=True)
+            resp_tcs = _normalize_tool_calls(parsed_rt)
+            if resp_tcs:
+                counters["dsml_tool_calls_parsed_total"] += len(resp_tcs)
         _persist(msgs + [{"role": "assistant", "content": txt}])
-        return {
+        resp_out: dict[str, Any] = {
             "id": resp_id,
             "object": "response",
             "status": "completed",
@@ -4794,6 +4948,9 @@ def create_app(
             ],
             "previous_response_id": prev_id,
         }
+        if resp_tcs:
+            resp_out["tool_calls"] = resp_tcs
+        return resp_out
 
     @app.post("/v1/chat/completions")
     async def chat_completions(req: ChatCompletionRequest, request: Request) -> Any:
@@ -4816,13 +4973,30 @@ def create_app(
         prompt_flat_text = " ".join(_flatten_content(m.get("content", "")) for m in msgs)
         prompt_tok = _estimate_tokens(prompt_flat_text)
         eff_max_tok = _clamp_max_tokens(req.max_completion_tokens or req.max_tokens)
+        req_thinking = req.thinking if isinstance(req.thinking, Mapping) else None
+        req_eff_think = req.enable_thinking
+        req_think_budget = req.reasoning_budget
+        if req_thinking is not None:
+            t_type = str(req_thinking.get("type", "")).strip().lower()
+            if t_type == "enabled":
+                req_eff_think = True
+                if req_thinking.get("budget_tokens") is not None:
+                    req_think_budget = max(1, int(req_thinking["budget_tokens"]))
+            elif t_type == "disabled":
+                req_eff_think = False
+        elif req_eff_think is None and req.reasoning_effort is None and os.environ.get("NEXUS_DEFAULT_THINKING", "").strip().lower() in ("off", "false", "0", "none"):
+            req_eff_think = False
         norm_r = normalize_reasoning_params(
             req.reasoning_effort,
-            req.enable_thinking,
+            req_eff_think,
             reasoning=req.reasoning,
             chat_template_kwargs=req.chat_template_kwargs,
             messages=msgs,
+            allowed_efforts=("off", "low", "medium", "high", "xhigh", "max"),
         )
+        if req_think_budget is not None and eff_max_tok > 32:
+            answer_room = min(max(16, eff_max_tok // 4), 256)
+            req_think_budget = min(req_think_budget, max(16, eff_max_tok - answer_room))
         options: dict[str, Any] = {
             "max_tokens": eff_max_tok,
             "temperature": req.temperature,
@@ -4833,7 +5007,9 @@ def create_app(
             "tool_choice": req.tool_choice,
             "parallel_tool_calls": req.parallel_tool_calls,
             "response_format": req.response_format,
-            "reasoning_budget": req.reasoning_budget,
+            "reasoning_budget": req_think_budget,
+            "thinking": dict(req_thinking) if req_thinking is not None else None,
+            "reasoning_loop_recovery": req.reasoning_loop_recovery or os.environ.get("NEXUS_REASONING_LOOP_RECOVERY", "recover"),
             **norm_r,
         }
         loop_info = detect_cross_turn_tool_loop(msgs)
@@ -4876,7 +5052,8 @@ def create_app(
                 backend_finish_reason: str | None = None
                 stop_hit = False
                 pending = ""
-                sanitizer = StreamingTokenSanitizer(parse_tools=bool(req.tools))
+                emitted_reasoning = ""
+                sanitizer = StreamingToolCallState(parse_tools=bool(req.tools))
                 _END = object()
                 next_task: asyncio.Task[Any] | None = None
                 ping_wait_s = max(0.05, float(ping_interval_s))
@@ -4976,8 +5153,11 @@ def create_app(
                         tok = ev.get("token")
                         if tok:
                             sd = sanitizer.feed(str(tok))
+                            if sd.reasoning and norm_r.get("enable_thinking", True) is not False:
+                                emitted_reasoning += sd.reasoning
                             if sd.tool_calls:
                                 calls_p = _normalize_tool_calls(sd.tool_calls)
+                                counters["dsml_tool_calls_parsed_total"] += len(calls_p)
                                 emitted_calls.extend(calls_p)
                                 payload_tc = {
                                     "id": req_id,
@@ -5046,8 +5226,11 @@ def create_app(
                             yield f"data: {json.dumps(payload)}\n\n"
 
                     san_tail = sanitizer.flush()
+                    if san_tail.reasoning and norm_r.get("enable_thinking", True) is not False:
+                        emitted_reasoning += san_tail.reasoning
                     if san_tail.tool_calls and not stop_hit and finish_reason != "cancelled":
                         calls_t = _normalize_tool_calls(san_tail.tool_calls)
+                        counters["dsml_tool_calls_parsed_total"] += len(calls_t)
                         emitted_calls.extend(calls_t)
                         yield f"data: {json.dumps({'id': req_id, 'object': 'chat.completion.chunk', 'created': created, 'model': model_id, 'choices': [{'index': 0, 'delta': {'tool_calls': calls_t}, 'finish_reason': None}]})}\n\n"
                     if san_tail.text and not stop_hit and finish_reason != "cancelled" and not finish_reason.startswith("degeneration_guard:"):
@@ -5088,6 +5271,7 @@ def create_app(
                         yield f"data: {json.dumps(end_chunk)}\n\n"
 
                         if include_usage:
+                            r_tok_s = _estimate_tokens(emitted_reasoning) if (emitted_reasoning and norm_r.get("enable_thinking", True) is not False) else 0
                             usage_chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -5098,6 +5282,8 @@ def create_app(
                                     "prompt_tokens": prompt_tok,
                                     "completion_tokens": max(comp_tok, _estimate_tokens(emitted_text)),
                                     "total_tokens": prompt_tok + max(comp_tok, _estimate_tokens(emitted_text)),
+                                    "prompt_tokens_details": {"cached_tokens": 0},
+                                    "completion_tokens_details": {"reasoning_tokens": r_tok_s},
                                 },
                             }
                             yield f"data: {json.dumps(usage_chunk)}\n\n"
@@ -5164,9 +5350,26 @@ def create_app(
                     text = safe_text
                     finish_reason = f"degeneration_guard:{reason}"
             tool_calls = list(result["tool_calls"])
-            if not tool_calls and req.tools and ("<tool_call>" in text or "<atem:function_calls>" in text or "<invoke " in text):
-                text, parsed_tcs = PegToolCallParser().parse(text)
+            reasoning_text = str(result.get("reasoning_content") or "")
+            reasoning_tok = int(result.get("reasoning_tokens") or 0)
+            cached_tok = int(result.get("cached_tokens") or 0)
+            if "<think>" in text:
+                text, split_r = split_thinking_blocks(text)
+                if split_r and not reasoning_text:
+                    reasoning_text = split_r
+            if norm_r.get("enable_thinking") is False:
+                reasoning_text = ""
+                reasoning_tok = 0
+            elif reasoning_text and reasoning_tok <= 0:
+                reasoning_tok = _estimate_tokens(reasoning_text)
+            if not tool_calls and (
+                (req.tools and ("<tool_call>" in text or "<atem:function_calls>" in text or "<invoke " in text or "DSML" in text))
+                or ("<\uff5cDSML\uff5c" in text or "<|DSML|" in text)
+            ):
+                text, parsed_tcs = parse_tool_calls_universal(text, strip_thinking=True)
                 tool_calls = _normalize_tool_calls(parsed_tcs)
+                if tool_calls:
+                    counters["dsml_tool_calls_parsed_total"] += len(tool_calls)
             comp_tok = _estimate_tokens(text) + len(tool_calls)
 
         message: dict[str, Any] = {"role": "assistant", "content": text if (text or not tool_calls) else None}
@@ -5185,6 +5388,12 @@ def create_app(
         if text and has_cjk_bleed(prompt_flat_text, text):
             counters["cjk_bleed_detected_total"] += 1
         counters["tokens_generated_total"] += comp_tok
+        cached_tok_out = cached_tok if active_pool is None else int(result.get("cached_tokens") or 0)
+        reasoning_tok_out = (
+            reasoning_tok
+            if active_pool is None
+            else (0 if norm_r.get("enable_thinking") is False else int(result.get("reasoning_tokens") or 0))
+        )
         return {
             "id": req_id,
             "object": "chat.completion",
@@ -5201,6 +5410,8 @@ def create_app(
                 "prompt_tokens": prompt_tok,
                 "completion_tokens": comp_tok,
                 "total_tokens": prompt_tok + comp_tok,
+                "prompt_tokens_details": {"cached_tokens": cached_tok_out},
+                "completion_tokens_details": {"reasoning_tokens": reasoning_tok_out},
             },
         }
 
@@ -5224,13 +5435,37 @@ def create_app(
         msgs = _maybe_condense_first_read(request, msgs)
         msg_id = f"msg_{uuid.uuid4().hex[:16]}"
         prompt_tok = _estimate_tokens(" ".join(_flatten_content(m.get("content", "")) for m in msgs))
+        ant_thinking = req.thinking if isinstance(req.thinking, Mapping) else None
+        ant_eff_think: bool | None = None
+        ant_think_budget: int | None = None
+        if ant_thinking is not None:
+            t_type = str(ant_thinking.get("type", "")).strip().lower()
+            if t_type == "enabled":
+                ant_eff_think = True
+                if ant_thinking.get("budget_tokens") is not None:
+                    ant_think_budget = max(1, int(ant_thinking["budget_tokens"]))
+            elif t_type == "disabled":
+                ant_eff_think = False
+        ant_norm_r = normalize_reasoning_params(
+            req.reasoning_effort,
+            ant_eff_think,
+            messages=msgs,
+            allowed_efforts=("off", "low", "medium", "high", "xhigh", "max"),
+        )
+        ant_max_tok = _clamp_max_tokens(req.max_tokens)
+        if ant_think_budget is not None and ant_max_tok > 32:
+            ant_think_budget = min(ant_think_budget, max(16, ant_max_tok - min(max(16, ant_max_tok // 4), 256)))
         options: dict[str, Any] = {
-            "max_tokens": _clamp_max_tokens(req.max_tokens),
+            "max_tokens": ant_max_tok,
             "temperature": req.temperature,
             "top_p": req.top_p,
             "stop": req.stop_sequences,
             "tools": req.tools,
             "tool_choice": req.tool_choice,
+            "thinking": dict(ant_thinking) if ant_thinking is not None else None,
+            "reasoning_budget": ant_think_budget,
+            "reasoning_loop_recovery": req.reasoning_loop_recovery or os.environ.get("NEXUS_REASONING_LOOP_RECOVERY", "recover"),
+            **ant_norm_r,
         }
 
         if req.stream:
@@ -5280,6 +5515,7 @@ def create_app(
                 ).__aiter__()
                 emitted_text = ""
                 tool_calls_acc: list[dict[str, Any]] = []
+                ant_tc_state = StreamingToolCallState(parse_tools=True)
                 text_block_open = False
                 blk_idx = 0
                 comp_tok = 0
@@ -5357,7 +5593,14 @@ def create_app(
 
                         tok = ev.get("token")
                         if tok:
-                            piece = str(tok)
+                            sd_a = ant_tc_state.feed(str(tok))
+                            if sd_a.tool_calls:
+                                calls_a = _normalize_tool_calls(sd_a.tool_calls)
+                                counters["dsml_tool_calls_parsed_total"] += len(calls_a)
+                                tool_calls_acc.extend(calls_a)
+                            piece = sd_a.text
+                            if not piece:
+                                continue
                             if use_server_guard:
                                 triggered, reason, _trim = _guard_observe_chunk(
                                     guard, piece, token_id=ev.get("token_id")
@@ -5411,6 +5654,14 @@ def create_app(
 
                         if ev.get("tool_calls"):
                             tool_calls_acc.extend(_normalize_tool_calls(ev["tool_calls"]))
+
+                    ant_tail = ant_tc_state.flush()
+                    if ant_tail.tool_calls:
+                        calls_at = _normalize_tool_calls(ant_tail.tool_calls)
+                        counters["dsml_tool_calls_parsed_total"] += len(calls_at)
+                        tool_calls_acc.extend(calls_at)
+                    if ant_tail.text and stop_seq_hit is None and degen_stop_reason is None:
+                        pending += ant_tail.text
 
                     if pending and stop_seq_hit is None and degen_stop_reason is None:
                         if not text_block_open:
@@ -5545,7 +5796,13 @@ def create_app(
                     counters["degeneration_events_total"] += 1
                     text = safe_text
                     stop_reason_ns = f"degeneration_guard:{reason}"
-            tool_blocks = _openai_calls_to_anthropic_blocks(res["tool_calls"])
+            ant_tcs = list(res["tool_calls"])
+            if not ant_tcs and ("DSML" in text or (req.tools and ("<tool_call>" in text or "<invoke " in text))):
+                text, parsed_at = parse_tool_calls_universal(text, strip_thinking=True)
+                ant_tcs = _normalize_tool_calls(parsed_at)
+                if ant_tcs:
+                    counters["dsml_tool_calls_parsed_total"] += len(ant_tcs)
+            tool_blocks = _openai_calls_to_anthropic_blocks(ant_tcs)
             comp_tok = _estimate_tokens(text) + len(tool_blocks)
         content_blocks: list[dict[str, Any]] = []
         if text or not tool_blocks:

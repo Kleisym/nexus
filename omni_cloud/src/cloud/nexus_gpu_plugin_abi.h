@@ -53,6 +53,10 @@ extern "C" {
 #define NEXUS_GPU_CAP_F16_RAW                (1ull << 29)
 #define NEXUS_GPU_CAP_FUSED_KQUANT_FFN       (1ull << 30)
 #define NEXUS_GPU_CAP_RESIDENT_FULL_GRAPH    (1ull << 31)
+#define NEXUS_GPU_CAP_MLA_PAGED_Q4           (1ull << 32)
+#define NEXUS_GPU_CAP_SPARSE_INDEXER         (1ull << 33)
+#define NEXUS_GPU_CAP_MOE_EXPERT_CACHE       (1ull << 34)
+#define NEXUS_GPU_CAP_IQ1_M_NATIVE           (1ull << 35)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;
@@ -305,6 +309,43 @@ typedef struct NexusGpuPluginVTableV3 {
                                    uint32_t n_active_experts, uint32_t top_k,
                                    uint32_t max_toks_per_expert, int32_t add_to_y,
                                    char* err_buf, uint32_t err_cap);
+
+    /* Optional v3.1 append-only frontier hooks (check v3_struct_size before calling).
+     *   - mla_kv_pack_q4: FWHT-32 + Q4_0 (18 B / 32) pack into paged slab (d_slot_mapping_u32==0 -> linear 0..M-1).
+     *   - mla_attend_paged_q4: paged Q4 MLA latent attention with online softmax + FWHT-32;
+     *       physical slot = (block_table ? block_table[m * max_blocks_per_seq + t / page_size] : t / page_size) * page_size + (t % page_size).
+     *       If d_seq_lens_u32==0, attends causal length (m + 1).
+     *   - sparse_indexer_scores: ReLU-weighted multi-head dot Lightning Indexer scoring.
+     *   - moe_expert_cache_init / moe_expert_exec_slot: resident VRAM Q4_0/Q8_0 expert cache slots (M=1). */
+    int32_t (*mla_kv_pack_q4)(void* ctx, uint64_t d_ckv_in_f32, uint64_t d_slab_q4_u32,
+                              uint64_t d_slot_mapping_u32, uint32_t M, uint32_t d_latent,
+                              uint32_t page_size, uint32_t slab_stride_bytes,
+                              char* err_buf, uint32_t err_cap);
+    int32_t (*mla_attend_paged_q4)(void* ctx, uint64_t d_q_nope_f32, uint64_t d_q_pe_f32,
+                                   uint64_t d_slab_q4_u32, uint64_t d_kpe_f32,
+                                   uint64_t d_block_table_u32, uint64_t d_seq_lens_u32,
+                                   uint64_t d_out_f32, uint32_t M, uint32_t n_heads,
+                                   uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                   uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                   float scale, uint64_t d_tree_mask_u32, int32_t io_bf16,
+                                   char* err_buf, uint32_t err_cap);
+    int32_t (*sparse_indexer_scores)(void* ctx, uint64_t d_q_idx_f32, uint64_t d_k_idx_f32,
+                                     uint64_t d_weights_f32, uint64_t d_scores_f32,
+                                     uint32_t M, uint32_t n_idx_heads, uint32_t d_idx,
+                                     uint32_t kv_len, uint32_t seq_offset, float scale,
+                                     int32_t causal, char* err_buf, uint32_t err_cap);
+    int32_t (*moe_expert_cache_init)(void* ctx, uint64_t cache_id, uint32_t num_slots,
+                                     uint32_t H, uint32_t F, int32_t gate_up_qtype,
+                                     int32_t down_qtype, uint64_t slot_bytes_hint,
+                                     char* err_buf, uint32_t err_cap);
+    int32_t (*moe_expert_exec_slot)(void* ctx, uint64_t cache_id, uint32_t slot_idx,
+                                    uint64_t d_x_f32, uint64_t d_y_f32,
+                                    uint32_t H, uint32_t F, int32_t act_kind,
+                                    int32_t add_to_y, float route_weight,
+                                    const uint8_t* opt_host_gate_ptr, uint64_t opt_host_gate_bytes,
+                                    const uint8_t* opt_host_up_ptr, uint64_t opt_host_up_bytes,
+                                    const uint8_t* opt_host_down_ptr, uint64_t opt_host_down_bytes,
+                                    char* err_buf, uint32_t err_cap);
 } NexusGpuPluginVTableV3;
 
 typedef int32_t (*PfnNexusGpuPluginQueryV3)(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);

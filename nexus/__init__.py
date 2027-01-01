@@ -1,4 +1,4 @@
-"""NEXUS v58.0 SUPERNOVA — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v59.0 FRONTIER — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -206,6 +206,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NexusStreamGpuHooksV5": (".native_ffi", "NexusStreamGpuHooksV5"),
     "NexusStreamGpuStatsV7": (".native_ffi", "NexusStreamGpuStatsV7"),
     "make_stream_gpu_hooks_v5": (".native_ffi", "make_stream_gpu_hooks_v5"),
+    # v59.0 FRONTIER lazy exports
+    "FrontierAutoProfile": (".core.bus_probe", "FrontierAutoProfile"),
+    "compute_frontier_launch_profile": (".core.bus_probe", "compute_frontier_launch_profile"),
+    "DsmlToolCallParser": (".core.tool_parser", "DsmlToolCallParser"),
+    "StreamingToolCallState": (".core.tool_parser", "StreamingToolCallState"),
+    "parse_tool_calls_universal": (".core.tool_parser", "parse_tool_calls_universal"),
+    "split_thinking_blocks": (".core.tool_parser", "split_thinking_blocks"),
+    "NexusStreamGpuHooksV6C": (".native_ffi", "NexusStreamGpuHooksV6C"),
+    "NexusStreamGpuStatsV8C": (".native_ffi", "NexusStreamGpuStatsV8C"),
+    "NexusStreamGpuHooksV6": (".native_ffi", "NexusStreamGpuHooksV6"),
+    "NexusStreamGpuStatsV8": (".native_ffi", "NexusStreamGpuStatsV8"),
+    "NexusVisionMmprojStatsC": (".native_ffi", "NexusVisionMmprojStatsC"),
+    "make_stream_gpu_hooks_v6": (".native_ffi", "make_stream_gpu_hooks_v6"),
+    "NativeVisionMmproj": (".native_ffi", "NativeVisionMmproj"),
 }
 
 
@@ -430,4 +444,18 @@ __all__ = [
     "NexusStreamGpuHooksV5",
     "NexusStreamGpuStatsV7",
     "make_stream_gpu_hooks_v5",
+    # v59.0 FRONTIER exports
+    "FrontierAutoProfile",
+    "compute_frontier_launch_profile",
+    "DsmlToolCallParser",
+    "StreamingToolCallState",
+    "parse_tool_calls_universal",
+    "split_thinking_blocks",
+    "NexusStreamGpuHooksV6C",
+    "NexusStreamGpuStatsV8C",
+    "NexusStreamGpuHooksV6",
+    "NexusStreamGpuStatsV8",
+    "NexusVisionMmprojStatsC",
+    "make_stream_gpu_hooks_v6",
+    "NativeVisionMmproj",
 ]

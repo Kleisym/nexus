@@ -1,0 +1,93 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+// IQ1_M (qtype == 29) GEMV: 56 B / 256 weights = qs[32] @0, qh[16] @32, scales[8] (4x u16) @48.
+// Binding 3 supplies the canonical 2048 x uint64 (16 KiB) IQ1 codebook grid.
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+layout(std430, binding = 3) readonly buffer Iq1Grid { uint iq1_grid_u32[]; };
+
+shared float partial[8];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+uint read_u16(uint byte_off) {
+    return read_byte(byte_off) | (read_byte(byte_off + 1u) << 8u);
+}
+
+int unpack_i8(uint word, uint byte_i) {
+    int v = int((word >> (byte_i << 3u)) & 0xFFu);
+    return (v >= 128) ? (v - 256) : v;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint nsb = pc.K >> 8u;
+    uint total_grids = pc.K >> 3u;  // 32 grids of 8 weights per 256-weight superblock
+    uint row_base = row * nsb * 56u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+
+    for (uint g = lane; g < total_grids; g += 64u) {
+        uint sb = g >> 5u;
+        uint in_sb = g & 31u;
+        uint ib = in_sb >> 2u;   // 0..7
+        uint l = in_sb & 3u;     // 0..3
+        uint bp = row_base + sb * 56u;
+
+        uint sc0 = read_u16(bp + 48u);
+        uint sc1 = read_u16(bp + 50u);
+        uint sc2 = read_u16(bp + 52u);
+        uint sc3 = read_u16(bp + 54u);
+        uint d_bits = ((sc0 >> 12u)
+                       | ((sc1 >> 8u) & 0x00F0u)
+                       | ((sc2 >> 4u) & 0x0F00u)
+                       | (sc3 & 0xF000u)) & 0xFFFFu;
+        float d = unpackHalf2x16(d_bits).x;
+
+        uint scw = (ib < 2u) ? sc0 : ((ib < 4u) ? sc1 : ((ib < 6u) ? sc2 : sc3));
+        uint s_sh = 6u * (ib & 1u) + ((l >= 2u) ? 3u : 0u);
+        float dl = d * float(2u * ((scw >> s_sh) & 7u) + 1u);
+
+        uint qhb = read_byte(bp + 32u + ib * 2u + (l >> 1u));
+        uint nib = ((l & 1u) != 0u) ? (qhb >> 4u) : (qhb & 0x0Fu);
+        uint idx = read_byte(bp + ib * 4u + l) | ((nib & 7u) << 8u);
+        float delta = ((nib & 8u) != 0u) ? -0.125 : 0.125;
+
+        uint g_lo = iq1_grid_u32[idx * 2u];
+        uint g_hi = iq1_grid_u32[idx * 2u + 1u];
+        uint col0 = x_base + (g << 3u);
+        float blk = 0.0;
+        for (uint j = 0u; j < 4u; ++j) {
+            blk += (float(unpack_i8(g_lo, j)) + delta) * x_vals[col0 + j];
+            blk += (float(unpack_i8(g_hi, j)) + delta) * x_vals[col0 + j + 4u];
+        }
+        acc += dl * blk;
+    }
+
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

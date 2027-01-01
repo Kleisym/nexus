@@ -1,0 +1,137 @@
+{
+  "version": "59.0.0",
+  "codename": "FRONTIER",
+  "anonymized": true,
+  "quick": false,
+  "zero_sleep": true,
+  "num_proofs": 22,
+  "all_passed": true,
+  "summary": {
+    "ok": 6,
+    "total": 6
+  },
+  "elapsed_s": 257.812,
+  "benchmarks": {
+    "b65_frontier_auto_profile_1m_mla_fp4_and_stats_v8": {
+      "status": "ok",
+      "ok": true,
+      "streaming_stats_sizeof": 120,
+      "stats_v8_sizeof": 552,
+      "hooks_v6_sizeof": 40,
+      "mmproj_stats_sizeof": 56,
+      "engram_nvme_bytes": 110595407872,
+      "engram_ram_bytes": 0,
+      "required_ram_bytes": 12884901888,
+      "mla_kv_mode": "fp4",
+      "mla_kv_bytes_saved_vs_fp32": 66437775360,
+      "oom_warnings_count": 1,
+      "runtime_test_present": true,
+      "test43_present": true,
+      "test44_present": true,
+      "runtime_test_ok": true,
+      "elapsed_ms": 19430.82
+    },
+    "b66_opencl_v59_part61_62_mla_iq1m_moe_zero_spill": {
+      "status": "ok",
+      "ok": true,
+      "worker_present": true,
+      "returncode": 0,
+      "result_pass": true,
+      "fail_count": 0,
+      "non_zero_spill": 0,
+      "all_spill_zero": true,
+      "vram_after_zero": true,
+      "markers": {
+        "[PASS] opencl_v59_mla_kv_pack_and_paged_attend_q4": true,
+        "[PASS] opencl_v59_sparse_indexer_scores_parity": true,
+        "[PASS] opencl_v59_iq1_m_iq4_nl_iq2_xxs_w64_parity": true,
+        "[PASS] opencl_v59_moe_slot_resident_gateup_and_zero_spill": true
+      },
+      "elapsed_ms": 35264.97
+    },
+    "b67_engram_nvme_iq4nl_and_strp_expert_profile": {
+      "status": "ok",
+      "ok": true,
+      "runtime_test_present": true,
+      "test45_present": true,
+      "test46_present": true,
+      "runtime_test_ok": true,
+      "strp_ok": true,
+      "strp_size_bytes": 88,
+      "mla_fwht_q4_ratio_x": 7.1111,
+      "mla_fwht_q4_cosine_sim": 0.995584,
+      "elapsed_ms": 13.35
+    },
+    "b68_companion_draft_dflash_kl0_and_mmproj_cpu_zero_vram": {
+      "status": "ok",
+      "ok": true,
+      "runtime_test_present": true,
+      "test47_present": true,
+      "test48_present": true,
+      "test49_present": true,
+      "runtime_test_ok": true,
+      "mmproj_class_present": true,
+      "mmproj_stats_sizeof": 56,
+      "mmproj_cpu_vram_bytes": 0,
+      "kl_divergence": 0.0,
+      "bit_flips": 0,
+      "effective_bus_multiplier_x": 2.286,
+      "elapsed_ms": 1.58
+    },
+    "b69_dsml_parallel_tools_loop_recovery_api_and_card22": {
+      "status": "ok",
+      "ok": true,
+      "dsml_ok": true,
+      "recovery_ok": true,
+      "frontier_profile_status": 200,
+      "stats_has_gpu_stats_v8": true,
+      "v59_metrics_found": 8,
+      "v59_metrics_missing": [],
+      "studio_inner_html_present": false,
+      "studio_external_cdn_count": 0,
+      "studio_card22_present": true,
+      "elapsed_ms": 569.68
+    },
+    "b70_refutation_22_proofs_and_zero_sleep": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 22,
+      "total_ms": 192033.44,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true,
+        "titan_multibus_saturation_and_mtp_parity": true,
+        "olympus_wave64_multibus_aggregation_and_gpu_mtp": true,
+        "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp": true,
+        "supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe": true,
+        "frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml": true
+      },
+      "zero_sleep_bench": {
+        "verified": true,
+        "functions_checked": 13,
+        "hits": []
+      },
+      "zero_sleep_refutation": {
+        "verified": true,
+        "functions_checked": 63,
+        "hits": []
+      }
+    }
+  }
+}

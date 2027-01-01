@@ -29,11 +29,16 @@
 #define nexus_free hipFree
 #define nexus_memcpy hipMemcpy
 #define nexus_memcpy_async hipMemcpyAsync
+#define nexus_memset_async hipMemsetAsync
 #define nexus_memcpy_peer hipMemcpyPeer
 #define nexus_device_can_access_peer hipDeviceCanAccessPeer
 #define nexus_device_enable_peer_access hipDeviceEnablePeerAccess
 #define nexus_get_last_error hipGetLastError
 #define nexus_get_error_string hipGetErrorString
+
+#define NEXUS_SHFL_DOWN_W32(mask, val, delta) __shfl_down((val), (delta), 32)
+#define NEXUS_SHFL_XOR_W32(mask, val, delta)  __shfl_xor((val), (delta), 32)
+#define NEXUS_CUDA_SM120_AVAILABLE 0
 #else
 #include <cuda_runtime.h>
 
@@ -60,9 +65,19 @@
 #define nexus_free cudaFree
 #define nexus_memcpy cudaMemcpy
 #define nexus_memcpy_async cudaMemcpyAsync
+#define nexus_memset_async cudaMemsetAsync
 #define nexus_memcpy_peer cudaMemcpyPeer
 #define nexus_device_can_access_peer cudaDeviceCanAccessPeer
 #define nexus_device_enable_peer_access cudaDeviceEnablePeerAccess
 #define nexus_get_last_error cudaGetLastError
 #define nexus_get_error_string cudaGetErrorString
+
+#define NEXUS_SHFL_DOWN_W32(mask, val, delta) __shfl_down_sync((mask), (val), (delta), 32)
+#define NEXUS_SHFL_XOR_W32(mask, val, delta)  __shfl_xor_sync((mask), (val), (delta), 32)
+#if defined(__CUDACC_VER_MAJOR__) && \
+    ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
+#define NEXUS_CUDA_SM120_AVAILABLE 1
+#else
+#define NEXUS_CUDA_SM120_AVAILABLE 0
+#endif
 #endif

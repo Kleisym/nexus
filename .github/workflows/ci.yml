@@ -1,4 +1,4 @@
-name: NEXUS v58.0 SUPERNOVA CI
+name: NEXUS v59.0 FRONTIER CI
 
 on:
   push:
@@ -111,7 +111,7 @@ jobs:
                   print("  -", item)
               sys.exit(1)
 
-          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part60+ invariants.
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part61+ invariants.
           import ast
           import hashlib
 
@@ -122,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 59:
-              print(f"Hygiene audit failed: expected >= 59 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 61:
+              print(f"Hygiene audit failed: expected >= 61 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -336,6 +336,7 @@ jobs:
               ("bench/bench_universal_v56.py", ""),
               ("bench/bench_universal_v57.py", ""),
               ("bench/bench_universal_v58.py", ""),
+              ("bench/bench_universal_v59.py", ""),
               ("nexus/ui/refutation.py", ""),
           ):
               _zp = pathlib.Path(_zs_path)
@@ -350,7 +351,7 @@ jobs:
                   print(f"Hygiene audit failed: no entry functions found in {_zs_path}")
                   sys.exit(1)
               _check_zero_sleep(_zs_path, _z_entries)
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (59+ OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + bench_universal_v54.py + bench_universal_v55.py + bench_universal_v56.py + bench_universal_v57.py + bench_universal_v58.py + refutation.py AST zero-sleep).")
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (61+ OpenCL parts, Part2 SHA-256, 4 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + bench_universal_v54.py + bench_universal_v55.py + bench_universal_v56.py + bench_universal_v57.py + bench_universal_v58.py + bench_universal_v59.py + refutation.py AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
@@ -479,7 +480,7 @@ jobs:
           readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
   python-tests:
-    name: Python Universal Verification Suite (248 Tests)
+    name: Python Universal Verification Suite (260 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -507,7 +508,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 248 tests)
+      - name: Verify collected pytest count (>= 260 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -518,11 +519,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 248:
+          if count < 260:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 248:
-                  print(f"Expected >= 248 collected tests, found {alt}")
+              if alt < 260:
+                  print(f"Expected >= 260 collected tests, found {alt}")
                   sys.exit(1)
       - name: Run universal pytest suite
         run: pytest -v bench/test_universal_suite.py

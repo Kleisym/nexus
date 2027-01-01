@@ -7617,3 +7617,126 @@ NEXUS_CLOUD_API int32_t nexus_cloud_set_resident_kv_mode(
     if (!ocl || !ocl->is_ready()) return 0;
     return ocl->set_resident_kv_mode(sid, kv_mode, stream_window_tokens, &h->last_error) ? 1 : 0;
 }
+
+// v59.0 FRONTIER exports
+NEXUS_CLOUD_API int32_t nexus_cloud_mla_kv_pack_gpu(
+    void* handle,
+    uint64_t slab_id,
+    const float* lat_f32,
+    uint32_t count,
+    uint32_t lat_dim,
+    uint32_t start_pos,
+    uint32_t max_tokens,
+    uint32_t page_tokens,
+    uint8_t* out_packed_or_null
+) {
+    if (!handle || slab_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->mla_kv_pack_gpu(slab_id, lat_f32, count, lat_dim, start_pos,
+                              max_tokens, page_tokens, out_packed_or_null, &h->last_error)) return 0;
+    if (count > 0u) {
+        h->note_pure_gpu_call();
+        h->stat_gpu_calls++;
+    }
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_mla_attend_paged_gpu(
+    void* handle,
+    uint64_t slab_id,
+    const uint32_t* page_table_or_null,
+    uint32_t num_pages,
+    uint32_t page_tokens,
+    uint32_t seq_len,
+    const float* q_r_f32,
+    const float* q_rope_or_null,
+    uint32_t n_heads,
+    uint32_t r_dim,
+    uint32_t rope_dim,
+    float scale,
+    float* out_r_f32,
+    float* out_rope_or_null
+) {
+    if (!handle || slab_id == 0ull || !q_r_f32 || !out_r_f32 || n_heads == 0u || r_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->mla_attend_paged_gpu(slab_id, page_table_or_null, num_pages, page_tokens, seq_len,
+                                   q_r_f32, q_rope_or_null, n_heads, r_dim, rope_dim, scale,
+                                   out_r_f32, out_rope_or_null, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_sparse_indexer_scores_gpu(
+    void* handle,
+    const float* q_idx_f32,
+    const float* k_idx_f32,
+    const float* w_idx_or_null,
+    uint32_t M,
+    uint32_t seq_len,
+    uint32_t n_idx_heads,
+    uint32_t idx_dim,
+    uint32_t k_multi_head,
+    float scale,
+    float* out_scores_f32
+) {
+    if (!handle || !q_idx_f32 || !k_idx_f32 || !out_scores_f32 ||
+        M == 0u || seq_len == 0u || n_idx_heads == 0u || idx_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->sparse_indexer_scores_gpu(q_idx_f32, k_idx_f32, w_idx_or_null, M, seq_len,
+                                        n_idx_heads, idx_dim, k_multi_head, scale,
+                                        out_scores_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_moe_expert_cache_init_gpu(
+    void* handle,
+    uint64_t cache_id,
+    int32_t qtype,
+    uint32_t num_slots,
+    uint32_t hidden_dim,
+    uint32_t inter_dim,
+    uint64_t slot_stride_bytes,
+    const uint8_t* initial_slab_or_null
+) {
+    if (!handle || cache_id == 0ull) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    return ocl->moe_expert_cache_init_gpu(cache_id, qtype, num_slots, hidden_dim, inter_dim,
+                                          slot_stride_bytes, initial_slab_or_null, &h->last_error) ? 1 : 0;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_moe_expert_exec_gpu(
+    void* handle,
+    uint64_t cache_id,
+    uint32_t slot_idx,
+    int32_t act_kind,
+    const float* x_f32,
+    float* y_f32,
+    const uint8_t* opt_slot_upload_or_null,
+    uint64_t opt_slot_nbytes
+) {
+    if (!handle || cache_id == 0ull || !x_f32 || !y_f32) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(handle);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->moe_expert_exec_gpu(cache_id, slot_idx, act_kind, x_f32, y_f32,
+                                  opt_slot_upload_or_null, opt_slot_nbytes, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}

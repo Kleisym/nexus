@@ -4988,6 +4988,133 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v7(
 
 #endif /* NEXUS_V58_SUPERNOVA_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v59.0 FRONTIER ABI — Lazy-Paged Compressed MLA KV, Hybrid MoE+STRP
+ * Profile, Direct-I/O Multi-Layer Engram, Companion Draft/dflash, and
+ * Standalone CPU mmproj Vision Runtime
+ * ============================================================================ */
+#ifndef NEXUS_V59_FRONTIER_ABI_DEFINED
+#define NEXUS_V59_FRONTIER_ABI_DEFINED 1
+
+#define NEXUS_MLA_KV_FP32 0u
+#define NEXUS_MLA_KV_Q8   1u
+#define NEXUS_MLA_KV_FP4  2u
+
+typedef struct NexusStreamGpuHooksV6 {
+    int32_t (*mla_kv_pack_gpu)(
+        void* ctx, uint64_t sid, uint32_t layer_idx, uint32_t kv_mode,
+        const float* latent_f32, uint32_t count, uint32_t start_pos, uint32_t lat_dim,
+        void* dst_page_bytes);
+    int32_t (*mla_attend_paged_gpu)(
+        void* ctx, uint64_t sid, uint32_t layer_idx, uint32_t kv_mode,
+        const float* q_abs_f32, const float* q_pe_f32,
+        const void* const* page_ptrs, uint32_t num_pages, uint32_t page_tokens,
+        uint32_t seq_len, uint32_t n_heads, uint32_t r_dim, uint32_t rope_dim,
+        float inv_sqrt_d, float* out_latent_f32);
+    int32_t (*sparse_indexer_scores_gpu)(
+        void* ctx, uint64_t sid, uint32_t layer_idx,
+        const float* q_idx_f32, const float* k_idx_f32, const float* w_idx_f32,
+        uint32_t M, uint32_t seq_len, uint32_t n_idx_heads, uint32_t idx_dim,
+        float scale, float* out_scores_f32);
+    int32_t (*moe_expert_cache_init_gpu)(
+        void* ctx, uint64_t sid, uint32_t num_layers, uint32_t num_experts,
+        uint32_t max_slots, uint64_t slot_bytes);
+    int32_t (*moe_expert_exec_gpu)(
+        void* ctx, uint64_t sid, uint32_t layer_idx, int32_t slot_idx,
+        int32_t qtype_gu, int32_t qtype_d, uint32_t act_mode,
+        const float* x_f32, uint32_t H, uint32_t inter_dim, float* out_f32);
+} NexusStreamGpuHooksV6;
+
+typedef struct NexusStreamGpuStatsV8 {
+    NexusStreamGpuStatsV7 v7; /* 456 B exact prefix */
+    uint64_t mla_kv_mode;
+    uint64_t mla_kv_bytes_allocated;
+    uint64_t mla_kv_bytes_saved_vs_fp32;
+    uint64_t mla_kv_pages_active;
+    uint64_t engram_direct_io_lookups;
+    uint64_t engram_direct_io_bytes_v59;
+    uint64_t engram_ram_saved_bytes_v59;
+    uint64_t expert_profile_prewarmed_slots;
+    uint64_t companion_draft_proposals;
+    uint64_t companion_draft_accepted;
+    uint64_t vision_mmproj_calls;
+    uint64_t vision_vram_bytes_used;
+} NexusStreamGpuStatsV8;
+
+#if defined(__cplusplus)
+static_assert(sizeof(NexusStreamGpuHooksV6) == 5 * sizeof(void*), "NexusStreamGpuHooksV6 ABI size mismatch");
+static_assert(sizeof(NexusStreamGpuStatsV8) == 456 + 12 * 8, "NexusStreamGpuStatsV8 ABI size mismatch");
+#endif
+
+typedef struct NexusVisionMmproj NexusVisionMmproj;
+
+typedef struct NexusVisionMmprojStats {
+    uint32_t loaded;
+    uint32_t vision_mode; /* 0=cpu, 1=auto, 2=gpu */
+    uint32_t hidden_dim;
+    uint32_t patch_size;
+    uint32_t num_layers;
+    uint32_t proj_hidden_dim;
+    uint64_t ram_bytes_used;
+    uint64_t vram_bytes_used;
+    uint64_t encode_calls;
+    uint64_t total_tokens_emitted;
+} NexusVisionMmprojStats;
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v6(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* base_hooks,
+    const NexusStreamGpuHooksV2* v2_hooks,
+    const NexusStreamGpuHooksV3* v3_hooks,
+    const NexusStreamGpuHooksV4* v4_hooks,
+    const NexusStreamGpuHooksV5* v5_hooks,
+    const NexusStreamGpuHooksV6* v6_hooks);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v8(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV8* out_stats);
+
+NEXUS_API int32_t nexus_streaming_runtime_load_expert_profile(
+    NexusStreamingRuntime* rt,
+    const char* profile_path_utf8,
+    uint32_t* out_prewarmed_slots);
+
+NEXUS_API int32_t nexus_streaming_runtime_save_expert_profile(
+    const NexusStreamingRuntime* rt,
+    const char* profile_path_utf8);
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_companion_draft(
+    NexusStreamingRuntime* rt,
+    const char* draft_gguf_utf8,
+    uint32_t max_draft_k,
+    int32_t use_gpu);
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_engram_source(
+    NexusStreamingRuntime* rt,
+    const char* engram_path_utf8);
+
+NEXUS_API NexusVisionMmproj* nexus_vision_mmproj_open(
+    const char* mmproj_gguf_utf8,
+    int32_t vision_mode);
+
+NEXUS_API void nexus_vision_mmproj_destroy(NexusVisionMmproj* vh);
+
+NEXUS_API int32_t nexus_vision_mmproj_encode_rgb_f32(
+    NexusVisionMmproj* vh,
+    const float* rgb_f32,
+    uint32_t width,
+    uint32_t height,
+    float* out_embeds_f32,
+    uint32_t max_tokens,
+    uint32_t* out_num_tokens,
+    uint32_t* out_hidden_dim);
+
+NEXUS_API int32_t nexus_vision_mmproj_get_stats(
+    const NexusVisionMmproj* vh,
+    NexusVisionMmprojStats* out_stats);
+
+#endif /* NEXUS_V59_FRONTIER_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

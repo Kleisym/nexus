@@ -819,6 +819,65 @@ public:
                                uint64_t* out_vram_saved_bytes,
                                uint64_t* out_stream_prefetch_pages) const noexcept;
 
+    // v59.0 FRONTIER: MLA Paged Q4 KV, Sparse Indexer, IQ1_M/IQ4_NL/IQ2_XXS W64 & Slot-Resident MoE.
+    // Pass count == 0 && lat_f32 == nullptr to free slab_id (also auto-freed on matching session destroy/shutdown).
+    bool mla_kv_pack_gpu(uint64_t slab_id,
+                         const float* lat_f32,
+                         uint32_t count,
+                         uint32_t lat_dim,
+                         uint32_t start_pos,
+                         uint32_t max_tokens,
+                         uint32_t page_tokens,
+                         uint8_t* out_packed_or_null = nullptr,
+                         std::string* err_out = nullptr);
+    bool mla_attend_paged_gpu(uint64_t slab_id,
+                              const uint32_t* page_table_or_null,
+                              uint32_t num_pages,
+                              uint32_t page_tokens,
+                              uint32_t seq_len,
+                              const float* q_r_f32,
+                              const float* q_rope_or_null,
+                              uint32_t n_heads,
+                              uint32_t r_dim,
+                              uint32_t rope_dim,
+                              float scale,
+                              float* out_r_f32,
+                              float* out_rope_or_null = nullptr,
+                              std::string* err_out = nullptr);
+    bool sparse_indexer_scores_gpu(const float* q_idx_f32,
+                                   const float* k_idx_f32,
+                                   const float* w_idx_or_null,
+                                   uint32_t M,
+                                   uint32_t seq_len,
+                                   uint32_t n_idx_heads,
+                                   uint32_t idx_dim,
+                                   uint32_t k_multi_head,
+                                   float scale,
+                                   float* out_scores_f32,
+                                   std::string* err_out = nullptr);
+    // Pass num_slots == 0 to free cache_id (also auto-freed on matching session destroy/shutdown).
+    bool moe_expert_cache_init_gpu(uint64_t cache_id,
+                                   int32_t qtype,
+                                   uint32_t num_slots,
+                                   uint32_t hidden_dim,
+                                   uint32_t inter_dim,
+                                   uint64_t slot_stride_bytes,
+                                   const uint8_t* initial_slab_or_null = nullptr,
+                                   std::string* err_out = nullptr);
+    bool moe_expert_upload_slot_gpu(uint64_t cache_id,
+                                    uint32_t slot_idx,
+                                    const uint8_t* slot_bytes,
+                                    uint64_t slot_nbytes,
+                                    std::string* err_out = nullptr);
+    bool moe_expert_exec_gpu(uint64_t cache_id,
+                             uint32_t slot_idx,
+                             int32_t act_kind,
+                             const float* x_f32,
+                             float* y_f32,
+                             const uint8_t* opt_slot_upload_or_null = nullptr,
+                             uint64_t opt_slot_nbytes = 0ull,
+                             std::string* err_out = nullptr);
+
     void flush() noexcept override;
     void finish() noexcept override;
 

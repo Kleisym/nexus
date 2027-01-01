@@ -1,0 +1,104 @@
+#version 450
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint d_latent;
+    uint slab_stride_bytes;
+    uint has_slot_map;
+} pc;
+
+// Packs FP32 MLA latent vectors [M, d_latent] into paged Q4_0 blocks (18 B / 32 elements)
+// after orthonormal Sylvester FWHT-32 (* 1/sqrt(32)) rotation.
+// Layout per block: FP16 scale d (2 B LE) + 16 split-nibble bytes q[j] | (q[j+16] << 4).
+// Uses atomic mask/or only on partial 32-bit boundary words so arbitrary byte strides are race-free.
+layout(std430, binding = 0) readonly buffer CkvIn   { float ckv_in[]; };
+layout(std430, binding = 1) readonly buffer SlotMap { uint slot_map[]; };
+layout(std430, binding = 2) buffer SlabOut         { uint slab_u32[]; };
+
+shared float s_tmp[32];
+shared uint s_q[32];
+shared uint s_bytes[18];
+
+void main() {
+    uint b = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint e = gl_LocalInvocationID.x;
+    if (pc.d_latent == 0u || (pc.d_latent & 31u) != 0u) return;
+
+    uint n_blk = pc.d_latent >> 5u;
+    if (m >= pc.M || b >= n_blk) return;
+
+    uint min_stride = n_blk * 18u;
+    uint stride = (pc.slab_stride_bytes == 0u) ? min_stride : pc.slab_stride_bytes;
+    if (stride < min_stride) return;
+
+    float raw = ckv_in[m * pc.d_latent + (b << 5u) + e];
+    float v = (isnan(raw) || isinf(raw)) ? 0.0 : raw;
+    s_tmp[e] = v;
+    barrier();
+
+    for (uint step = 1u; step < 32u; step <<= 1u) {
+        uint p = e ^ step;
+        float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+        float vr = sg * s_tmp[e] + s_tmp[p];
+        barrier();
+        s_tmp[e] = vr;
+        barrier();
+    }
+    const float kInvSqrt32 = 0.17677669529663688;
+    float v_rot = s_tmp[e] * kInvSqrt32;
+    if (isnan(v_rot) || isinf(v_rot)) v_rot = 0.0;
+
+    s_tmp[e] = abs(v_rot);
+    barrier();
+    for (uint s = 16u; s > 0u; s >>= 1u) {
+        if (e < s) s_tmp[e] = max(s_tmp[e], s_tmp[e + s]);
+        barrier();
+    }
+
+    float amax = s_tmp[0];
+    bool ok = !isnan(amax) && !isinf(amax) && (amax > 0.0);
+    uint d_f16 = ok ? (packHalf2x16(vec2(amax / 7.0, 0.0)) & 0xFFFFu) : 0u;
+    float d_q = ok ? unpackHalf2x16(d_f16).x : 0.0;
+    float inv_d = (ok && !isnan(d_q) && !isinf(d_q) && d_q > 0.0) ? (1.0 / d_q) : 0.0;
+    int qi = (inv_d > 0.0) ? clamp(int(roundEven(v_rot * inv_d)) + 8, 0, 15) : 8;
+    s_q[e] = uint(qi) & 0x0Fu;
+    barrier();
+
+    if (e == 0u) {
+        s_bytes[0] = d_f16 & 0xFFu;
+        s_bytes[1] = (d_f16 >> 8u) & 0xFFu;
+    }
+    if (e < 16u) {
+        s_bytes[2u + e] = (s_q[e] & 0x0Fu) | ((s_q[e + 16u] & 0x0Fu) << 4u);
+    }
+    barrier();
+
+    if (e < 6u) {
+        uint slot = (pc.has_slot_map != 0u) ? slot_map[m] : m;
+        uint byte0 = slot * stride + b * 18u;
+        uint w_start = byte0 >> 2u;
+        uint w_end = (byte0 + 17u) >> 2u;
+        uint w = w_start + e;
+        if (w <= w_end) {
+            uint w_base = w << 2u;
+            uint mask = 0u;
+            uint val = 0u;
+            for (uint k = 0u; k < 4u; ++k) {
+                uint bi = w_base + k;
+                if (bi >= byte0 && bi < (byte0 + 18u)) {
+                    uint sh = k << 3u;
+                    mask |= (0xFFu << sh);
+                    val |= ((s_bytes[bi - byte0] & 0xFFu) << sh);
+                }
+            }
+            if (mask == 0xFFFFFFFFu) {
+                slab_u32[w] = val;
+            } else {
+                atomicAnd(slab_u32[w], ~mask);
+                atomicOr(slab_u32[w], val);
+            }
+        }
+    }
+}

@@ -285,6 +285,8 @@ class StreamingTokenSanitizer:
 
     _OPEN_TAGS: tuple[tuple[str, str], ...] = (
         ("<think>", "</think>"),
+        ("<\uff5cDSML\uff5cfunction_calls>", "</\uff5cDSML\uff5cfunction_calls>"),
+        ("<|DSML|function_calls>", "</|DSML|function_calls>"),
         ("<tool_call>", "</tool_call>"),
         ("<atem:function_calls>", "</atem:function_calls>"),
         ("<function_calls>", "</function_calls>"),
@@ -402,10 +404,14 @@ class StreamingTokenSanitizer:
             cpos = self._buf.find(self._active_close)
             if cpos >= 0:
                 body = self._buf[:cpos]
-                self._buf = self._buf[cpos + len(self._active_close) :]
+                close_tag = self._active_close
+                self._buf = self._buf[cpos + len(close_tag) :]
                 self._mode = "text"
                 self._active_close = ""
-                parsed = self._parser.parse_block_body(body)
+                if "DSML" in close_tag:
+                    parsed = DsmlToolCallParser().parse_block_body(body)
+                else:
+                    parsed = self._parser.parse_block_body(body)
                 if parsed:
                     out_calls.extend(parsed)
                 else:
@@ -436,14 +442,388 @@ class StreamingTokenSanitizer:
             return SanitizedDelta()
         rem = self._strip_known_specials(self._buf)
         mode = self._mode
+        close_tag = self._active_close
         self._buf = ""
         self._mode = "text"
         self._active_close = ""
         if mode == "think":
             return SanitizedDelta(reasoning=rem)
         if mode == "tool" and self.parse_tools:
-            parsed = self._parser.parse_block_body(rem)
+            if "DSML" in close_tag or "DSML" in rem:
+                parsed = DsmlToolCallParser().parse_block_body(rem)
+            else:
+                parsed = self._parser.parse_block_body(rem)
             if parsed:
+                return SanitizedDelta(tool_calls=parsed)
+        return SanitizedDelta(text=rem)
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v59.0 FRONTIER — Parallel DSML Tool Parser & Thinking Block Splitter
+# ---------------------------------------------------------------------------
+_DSML_BAR = r"(?:\uff5c|\|)"
+_DSML_FC_BLOCK_RE = re.compile(
+    rf"<{_DSML_BAR}DSML{_DSML_BAR}function_calls\s*>(.*?)</{_DSML_BAR}DSML{_DSML_BAR}function_calls\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_INVOKE_RE = re.compile(
+    rf"<{_DSML_BAR}DSML{_DSML_BAR}invoke\s+([^>]*?)>(.*?)</{_DSML_BAR}DSML{_DSML_BAR}invoke\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_PARAM_RE = re.compile(
+    rf"<{_DSML_BAR}DSML{_DSML_BAR}parameter\s+([^>]*?)>(.*?)</{_DSML_BAR}DSML{_DSML_BAR}parameter\s*>",
+    re.DOTALL | re.IGNORECASE,
+)
+_DSML_ATTR_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))')
+_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_XML_JSON_TOOL_CALL_RE = re.compile(r"<tool_call\s*>(.*?)</tool_call\s*>", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_tag_attrs(attr_str: str) -> dict[str, str]:
+    attrs: dict[str, str] = {}
+    for m in _DSML_ATTR_RE.finditer(attr_str or ""):
+        k = m.group(1).strip().lower()
+        v = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+        attrs[k] = v
+    return attrs
+
+
+def _convert_dsml_param_value(raw_val: str, string_attr: Optional[str]) -> Any:
+    """Convert DSML parameter text honoring explicit `string="true|false"` semantics."""
+    if string_attr is not None:
+        flag = string_attr.strip().lower()
+        if flag == "true":
+            return raw_val
+        if flag == "false":
+            stripped = raw_val.strip()
+            if not stripped:
+                return ""
+            low = stripped.lower()
+            if low == "true":
+                return True
+            if low == "false":
+                return False
+            if low == "null":
+                return None
+            try:
+                return json.loads(stripped)
+            except Exception:
+                pass
+            if re.fullmatch(r"-?\d+", stripped):
+                try:
+                    return int(stripped)
+                except Exception:
+                    return raw_val
+            if re.fullmatch(r"-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?", stripped):
+                try:
+                    return float(stripped)
+                except Exception:
+                    return raw_val
+            return raw_val
+    return _coerce_param_value(raw_val)
+
+
+def split_thinking_blocks(text: str) -> tuple[str, str]:
+    """Split `<think>...</think>` reasoning blocks from visible content.
+
+    Handles multiple `<think>` blocks and an unclosed trailing `<think>` block.
+    Returns `(visible_text, reasoning_text)`.
+    """
+    if not text:
+        return "", ""
+    thoughts: list[str] = []
+
+    def _collect(m: re.Match[str]) -> str:
+        thoughts.append(m.group(1))
+        return ""
+
+    visible = _THINK_BLOCK_RE.sub(_collect, text)
+    # Handle an unclosed trailing <think> tag cleanly.
+    open_idx = visible.lower().find("<think>")
+    if open_idx >= 0:
+        thoughts.append(visible[open_idx + len("<think>") :])
+        visible = visible[:open_idx]
+    reasoning = "\n".join(t.strip() for t in thoughts if t is not None and t.strip())
+    return visible.strip(), reasoning
+
+
+class DsmlToolCallParser:
+    """Parallel DSML (`<\uff5cDSML\uff5cfunction_calls>` / `<|DSML|function_calls>`) & `<tool_call>` parser."""
+
+    def parse_block_body(self, body: str) -> list[dict[str, Any]]:
+        """Parse zero or more parallel `<DSML invoke>` entries inside a `function_calls` block."""
+        if not body:
+            return []
+        calls: list[dict[str, Any]] = []
+        for im in _DSML_INVOKE_RE.finditer(body):
+            inv_attrs = _parse_tag_attrs(im.group(1))
+            fn_name = str(inv_attrs.get("name") or "").strip()
+            if not fn_name:
+                continue
+            call_id = inv_attrs.get("id") or None
+            inv_body = im.group(2)
+            params: dict[str, Any] = {}
+            for pm in _DSML_PARAM_RE.finditer(inv_body):
+                p_attrs = _parse_tag_attrs(pm.group(1))
+                p_name = str(p_attrs.get("name") or "").strip()
+                if not p_name:
+                    continue
+                params[p_name] = _convert_dsml_param_value(pm.group(2), p_attrs.get("string"))
+            calls.append(_make_call(fn_name, params, call_id))
+        return calls
+
+    def parse(self, text: str) -> tuple[str, list[dict[str, Any]]]:
+        """Extract parallel DSML and XML `<tool_call>` invocations from `text`."""
+        if not text:
+            return "", []
+        calls: list[dict[str, Any]] = []
+
+        def _repl_dsml_block(m: re.Match[str]) -> str:
+            parsed = self.parse_block_body(m.group(1))
+            if parsed:
+                calls.extend(parsed)
+                return ""
+            return m.group(0)
+
+        cleaned = _DSML_FC_BLOCK_RE.sub(_repl_dsml_block, text)
+
+        def _repl_dsml_invoke(m: re.Match[str]) -> str:
+            inv_attrs = _parse_tag_attrs(m.group(1))
+            fn_name = str(inv_attrs.get("name") or "").strip()
+            if not fn_name:
+                return m.group(0)
+            params: dict[str, Any] = {}
+            for pm in _DSML_PARAM_RE.finditer(m.group(2)):
+                p_attrs = _parse_tag_attrs(pm.group(1))
+                p_name = str(p_attrs.get("name") or "").strip()
+                if not p_name:
+                    continue
+                params[p_name] = _convert_dsml_param_value(pm.group(2), p_attrs.get("string"))
+            calls.append(_make_call(fn_name, params, inv_attrs.get("id") or None))
+            return ""
+
+        cleaned = _DSML_INVOKE_RE.sub(_repl_dsml_invoke, cleaned)
+
+        peg = PegToolCallParser()
+
+        def _repl_xml_tc(m: re.Match[str]) -> str:
+            parsed = peg.parse_block_body(m.group(1))
+            if parsed:
+                calls.extend(parsed)
+                return ""
+            return m.group(0)
+
+        cleaned = _XML_JSON_TOOL_CALL_RE.sub(_repl_xml_tc, cleaned)
+        return cleaned.strip(), calls
+
+
+def parse_tool_calls_universal(
+    text: str,
+    *,
+    strip_thinking: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Parse DSML (fullwidth/ASCII), XML `<tool_call>`, ATEM, `<invoke>`, and fenced tool calls."""
+    if not text:
+        return "", []
+    work = text
+    if strip_thinking:
+        work, _reasoning = split_thinking_blocks(work)
+    dsml_parser = DsmlToolCallParser()
+    cleaned, calls = dsml_parser.parse(work)
+    peg_cleaned, peg_calls = PegToolCallParser().parse(cleaned)
+    if peg_calls:
+        calls.extend(peg_calls)
+        cleaned = peg_cleaned
+    return cleaned.strip(), calls
+
+
+class StreamingToolCallState:
+    """Chunk-safe streaming parser for `<think>`, parallel DSML, and XML/ATEM tool calls.
+
+    Never drops text or crashes on malformed or partial trailing chunks; enforces a
+    bounded tag buffer so an unclosed open tag cannot stall output indefinitely.
+    """
+
+    _TAGS: tuple[tuple[str, str, str], ...] = (
+        ("<think>", "</think>", "think"),
+        ("<\uff5cDSML\uff5cfunction_calls>", "</\uff5cDSML\uff5cfunction_calls>", "dsml"),
+        ("<|DSML|function_calls>", "</|DSML|function_calls>", "dsml"),
+        ("<tool_call>", "</tool_call>", "peg"),
+        ("<atem:function_calls>", "</atem:function_calls>", "peg"),
+        ("<function_calls>", "</function_calls>", "peg"),
+    )
+
+    def __init__(
+        self,
+        *,
+        max_buffer_chars: int = 65536,
+        parse_tools: bool = True,
+        strip_special_tokens: bool = True,
+        special_tokens: Sequence[str] = DEFAULT_SPECIAL_TOKENS,
+    ) -> None:
+        self.max_buffer_chars = max(128, int(max_buffer_chars))
+        self.parse_tools = bool(parse_tools)
+        self.strip_special_tokens = bool(strip_special_tokens)
+        self.special_tokens = tuple(special_tokens)
+        self._dsml = DsmlToolCallParser()
+        self._peg = PegToolCallParser()
+        self._buf: str = ""
+        self._mode: str = "text"  # "text" | "think" | "dsml" | "peg"
+        self._active_close: str = ""
+        self._max_prefix_len = max(
+            max((len(t) for t in self.special_tokens), default=0),
+            max((len(o) for o, _, _ in self._TAGS), default=0),
+            max((len(c) for _, c, _ in self._TAGS), default=0),
+        )
+        self.tool_calls_parsed: int = 0
+        self.overflow_flushes: int = 0
+
+    def reset(self) -> None:
+        self._buf = ""
+        self._mode = "text"
+        self._active_close = ""
+
+    def _strip_specials(self, s: str) -> str:
+        if not self.strip_special_tokens or not s:
+            return s
+        for tok in self.special_tokens:
+            if tok in s:
+                s = s.replace(tok, "")
+        return s
+
+    def _partial_prefix_cut(self, s: str) -> int:
+        lt = s.rfind("<")
+        if lt < 0:
+            return len(s)
+        tail = s[lt:]
+        if len(tail) > self._max_prefix_len:
+            return len(s)
+        if self.strip_special_tokens:
+            for tok in self.special_tokens:
+                if tok.startswith(tail) and len(tail) < len(tok):
+                    return lt
+        for open_tag, close_tag, kind in self._TAGS:
+            if not self.parse_tools and kind != "think":
+                continue
+            if self._mode == "text" and open_tag.startswith(tail) and len(tail) < len(open_tag):
+                return lt
+            if self._mode != "text" and close_tag == self._active_close and close_tag.startswith(tail) and len(tail) < len(close_tag):
+                return lt
+        return len(s)
+
+    def feed(self, chunk: str) -> SanitizedDelta:
+        out_text: list[str] = []
+        out_reason: list[str] = []
+        out_calls: list[dict[str, Any]] = []
+        overflow = False
+        if chunk:
+            self._buf += chunk
+
+        while self._buf:
+            if self._mode == "text":
+                if self.strip_special_tokens:
+                    self._buf = self._strip_specials(self._buf)
+                best_pos = -1
+                best_open = ""
+                best_close = ""
+                best_kind = ""
+                for open_tag, close_tag, kind in self._TAGS:
+                    if not self.parse_tools and kind != "think":
+                        continue
+                    pos = self._buf.find(open_tag)
+                    if pos >= 0 and (best_pos < 0 or pos < best_pos):
+                        best_pos = pos
+                        best_open = open_tag
+                        best_close = close_tag
+                        best_kind = kind
+                if best_pos >= 0:
+                    if best_pos > 0:
+                        out_text.append(self._buf[:best_pos])
+                    self._buf = self._buf[best_pos + len(best_open) :]
+                    self._mode = best_kind
+                    self._active_close = best_close
+                    continue
+                cut = self._partial_prefix_cut(self._buf)
+                if cut > 0:
+                    out_text.append(self._buf[:cut])
+                    self._buf = self._buf[cut:]
+                break
+
+            if self._mode == "think":
+                cpos = self._buf.find(self._active_close)
+                if cpos >= 0:
+                    out_reason.append(self._strip_specials(self._buf[:cpos]))
+                    self._buf = self._buf[cpos + len(self._active_close) :]
+                    self._mode = "text"
+                    self._active_close = ""
+                    continue
+                if len(self._buf) > self.max_buffer_chars:
+                    out_reason.append(self._strip_specials(self._buf))
+                    self._buf = ""
+                    self._mode = "text"
+                    self._active_close = ""
+                    overflow = True
+                    self.overflow_flushes += 1
+                    break
+                cut = self._partial_prefix_cut(self._buf)
+                if cut > 0:
+                    out_reason.append(self._strip_specials(self._buf[:cut]))
+                    self._buf = self._buf[cut:]
+                break
+
+            # Tool block mode ("dsml" | "peg")
+            cpos = self._buf.find(self._active_close)
+            if cpos >= 0:
+                body = self._buf[:cpos]
+                mode_cur = self._mode
+                self._buf = self._buf[cpos + len(self._active_close) :]
+                self._mode = "text"
+                self._active_close = ""
+                parsed = self._dsml.parse_block_body(body) if mode_cur == "dsml" else self._peg.parse_block_body(body)
+                if parsed:
+                    self.tool_calls_parsed += len(parsed)
+                    out_calls.extend(parsed)
+                else:
+                    out_text.append(self._strip_specials(body))
+                continue
+            if len(self._buf) > self.max_buffer_chars:
+                out_text.append(self._strip_specials(self._buf))
+                self._buf = ""
+                self._mode = "text"
+                self._active_close = ""
+                overflow = True
+                self.overflow_flushes += 1
+                break
+            break
+
+        return SanitizedDelta(
+            text="".join(out_text),
+            reasoning="".join(out_reason),
+            tool_calls=out_calls,
+            overflow_flushed=overflow,
+        )
+
+    def flush(self) -> SanitizedDelta:
+        if not self._buf:
+            self._mode = "text"
+            self._active_close = ""
+            return SanitizedDelta()
+        rem = self._strip_specials(self._buf)
+        mode = self._mode
+        self._buf = ""
+        self._mode = "text"
+        self._active_close = ""
+        if mode == "think":
+            return SanitizedDelta(reasoning=rem)
+        if mode == "dsml" and self.parse_tools:
+            parsed = self._dsml.parse_block_body(rem)
+            if parsed:
+                self.tool_calls_parsed += len(parsed)
+                return SanitizedDelta(tool_calls=parsed)
+        elif mode == "peg" and self.parse_tools:
+            parsed = self._peg.parse_block_body(rem)
+            if parsed:
+                self.tool_calls_parsed += len(parsed)
                 return SanitizedDelta(tool_calls=parsed)
         return SanitizedDelta(text=rem)
 
@@ -516,9 +896,13 @@ class ChatTemplateRenderer:
 __all__ = [
     "ChatTemplateRenderer",
     "DEFAULT_SPECIAL_TOKENS",
+    "DsmlToolCallParser",
     "PegToolCallParser",
     "SanitizedDelta",
     "StreamingTokenSanitizer",
+    "StreamingToolCallState",
     "normalize_reasoning_params",
+    "parse_tool_calls_universal",
     "repair_json_arguments",
+    "split_thinking_blocks",
 ]

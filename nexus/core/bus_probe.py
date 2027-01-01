@@ -1,4 +1,4 @@
-"""NEXUS v58.0 SUPERNOVA — Startup Hardware Bus Probe, 4-Lane Partitioner & Auto-Launch Profiler.
+"""NEXUS v59.0 FRONTIER — Startup Hardware Bus Probe, 4-Lane Partitioner & Auto-Launch Profiler.
 
 Measures actual host RAM, sequential disk, and optional GPU RO-VRAM / D2D-VRAM /
 PCIe bandwidth via the native C-ABI probes, exposes honest roofline utilization
@@ -52,6 +52,19 @@ _KV_MODE_BYTES_RATIO: dict[str, float] = {
     "k8v4": 0.1875,
     "stream": 0.1875,
 }
+
+# MLA compressed KV element byte footprints:
+# - fp32: 4.0 B/elem
+# - fp4: 18-byte Q4 block per 32 elements = 0.5625 B/elem (7.11x smaller than FP32)
+# - q8:  34-byte Q8 block per 32 elements = 1.0625 B/elem (3.76x smaller than FP32)
+_MLA_KV_BYTES_PER_ELEM: dict[str, float] = {
+    "fp4": 18.0 / 32.0,
+    "q8": 34.0 / 32.0,
+    "fp32": 4.0,
+}
+
+_DEFAULT_MLA_LATENT_DIM = 576
+_DEFAULT_DISK_SLOT_MIN = 512
 
 
 @dataclass
@@ -936,9 +949,357 @@ def compute_auto_launch_profile(
     )
 
 
+@dataclass
+class FrontierAutoProfile:
+    """NEXUS v59.0 FRONTIER launch profile with 1M-ctx MLA KV, Engram direct-IO, vision & draft placement."""
+
+    version: str = __version__
+    codename: str = CODENAME
+    format: str = "unknown"
+    structural_kind: str = "dense"
+    total_model_bytes: int = 0
+    backbone_bytes: int = 0
+    engram_nvme_bytes: int = 0
+    engram_ram_bytes: int = 0
+    required_ram_bytes: int = 0
+    has_engram: bool = False
+    num_layers: int = 0
+    hidden_dim: int = 0
+    vocab_size: int = 0
+    mla_latent_dim: int = _DEFAULT_MLA_LATENT_DIM
+    context_tokens: int = 1048576
+    ram_budget_bytes: int = 0
+    vram_budget_bytes: int = 0
+    mla_kv_mode: str = "fp4"
+    mla_kv_bytes_fp32: int = 0
+    mla_kv_bytes_fp4: int = 0
+    mla_kv_bytes_q8: int = 0
+    mla_kv_bytes_selected: int = 0
+    mla_kv_bytes_saved_vs_fp32: int = 0
+    dense_trunk_vram_bytes: int = 0
+    hot_moe_expert_slots: int = 0
+    moe_vram_pool_mb: int = 0
+    companion_draft_path: str = ""
+    companion_draft_bytes: int = 0
+    companion_draft_placement: str = "none"
+    mmproj_path: str = ""
+    vision_mode: str = "cpu"
+    vision_vram_bytes: int = 0
+    expert_profile_path: str = ""
+    disk_slot_min: int = _DEFAULT_DISK_SLOT_MIN
+    reasoning_loop_recovery: str = "recover"
+    oom_warnings: list[str] = field(default_factory=list)
+    base_profile: dict[str, Any] = field(default_factory=dict)
+    recommended_env: dict[str, str] = field(default_factory=dict)
+    honest_note: str = HONEST_AUTO_PROFILE_NOTE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": str(self.version),
+            "codename": str(self.codename),
+            "format": str(self.format),
+            "structural_kind": str(self.structural_kind),
+            "total_model_bytes": int(self.total_model_bytes),
+            "backbone_bytes": int(self.backbone_bytes),
+            "engram_nvme_bytes": int(self.engram_nvme_bytes),
+            "engram_ram_bytes": int(self.engram_ram_bytes),
+            "required_ram_bytes": int(self.required_ram_bytes),
+            "has_engram": bool(self.has_engram),
+            "num_layers": int(self.num_layers),
+            "hidden_dim": int(self.hidden_dim),
+            "vocab_size": int(self.vocab_size),
+            "mla_latent_dim": int(self.mla_latent_dim),
+            "context_tokens": int(self.context_tokens),
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "vram_budget_bytes": int(self.vram_budget_bytes),
+            "mla_kv_mode": str(self.mla_kv_mode),
+            "mla_kv_bytes_fp32": int(self.mla_kv_bytes_fp32),
+            "mla_kv_bytes_fp4": int(self.mla_kv_bytes_fp4),
+            "mla_kv_bytes_q8": int(self.mla_kv_bytes_q8),
+            "mla_kv_bytes_selected": int(self.mla_kv_bytes_selected),
+            "mla_kv_bytes_saved_vs_fp32": int(self.mla_kv_bytes_saved_vs_fp32),
+            "dense_trunk_vram_bytes": int(self.dense_trunk_vram_bytes),
+            "hot_moe_expert_slots": int(self.hot_moe_expert_slots),
+            "moe_vram_pool_mb": int(self.moe_vram_pool_mb),
+            "companion_draft_path": str(self.companion_draft_path),
+            "companion_draft_bytes": int(self.companion_draft_bytes),
+            "companion_draft_placement": str(self.companion_draft_placement),
+            "mmproj_path": str(self.mmproj_path),
+            "vision_mode": str(self.vision_mode),
+            "vision_vram_bytes": int(self.vision_vram_bytes),
+            "expert_profile_path": str(self.expert_profile_path),
+            "disk_slot_min": int(self.disk_slot_min),
+            "reasoning_loop_recovery": str(self.reasoning_loop_recovery),
+            "oom_warnings": [str(w) for w in self.oom_warnings],
+            "base_profile": dict(self.base_profile),
+            "recommended_env": dict(self.recommended_env),
+            "honest_note": str(self.honest_note),
+        }
+
+
+def _safe_file_size_bytes(path_val: str | os.PathLike[str] | None) -> int:
+    if not path_val:
+        return 0
+    try:
+        p = os.fspath(path_val)
+        if os.path.isfile(p):
+            return int(os.path.getsize(p))
+    except OSError:
+        return 0
+    return 0
+
+
+def compute_frontier_launch_profile(
+    model_path_or_manifest: Any,
+    *,
+    ram_budget_bytes: int | None = None,
+    vram_budget_bytes: int | None = None,
+    bus_profile: Any = None,
+    context_tokens: int = 1048576,
+    mla_kv_mode: str = "auto",
+    has_engram: bool | None = None,
+    engram_bytes: int = 0,
+    mmproj_path: str | os.PathLike[str] | None = None,
+    vision_mode: str = "cpu",
+    draft_path: str | os.PathLike[str] | None = None,
+    expert_profile_path: str | os.PathLike[str] | None = None,
+) -> FrontierAutoProfile:
+    """Compute a NEXUS v59.0 FRONTIER launch profile with 1M-ctx MLA KV and direct-IO Engram.
+
+    Separates `engram_nvme_bytes` (`0 B` RAM) from `backbone_bytes` so massive
+    NVMe lookup shards never inflate required host RAM, computes exact MLA KV
+    footprints (`fp4`: 18/32 B/elem, `q8`: 34/32 B/elem, `fp32`: 4 B/elem),
+    keeps `vision_mode="cpu"` at `0` VRAM bytes, and emits explicit OOM warnings
+    when FP32 MLA KV would exceed available VRAM.
+    """
+    m = _coerce_manifest_dict(model_path_or_manifest)
+    raw_map: dict[str, Any] = {}
+    if isinstance(model_path_or_manifest, Mapping):
+        raw_map = dict(model_path_or_manifest)
+    elif dataclasses.is_dataclass(model_path_or_manifest) and not isinstance(model_path_or_manifest, type):
+        raw_map = (
+            dict(model_path_or_manifest.to_dict())
+            if callable(getattr(model_path_or_manifest, "to_dict", None))
+            else dict(dataclasses.asdict(model_path_or_manifest))
+        )
+
+    bp = _coerce_bus_profile_dict(bus_profile)
+    ctx = max(128, int(context_tokens))
+    mib = 1024 * 1024
+    gib = 1024 * mib
+
+    raw_total_b = int(m["total_model_bytes"])
+    manifest_engram_b = int(raw_map.get("engram_bytes") or raw_map.get("engram_nvme_bytes") or 0)
+    eff_engram_b = max(0, int(engram_bytes) if int(engram_bytes) > 0 else manifest_engram_b)
+    if has_engram is None:
+        inferred_engram = bool(
+            eff_engram_b > 0
+            or raw_map.get("has_engram")
+            or "engram" in str(m.get("structural_kind") or "").lower()
+        )
+    else:
+        inferred_engram = bool(has_engram) or (eff_engram_b > 0)
+
+    if inferred_engram and eff_engram_b > 0:
+        if raw_total_b > eff_engram_b:
+            backbone_b = raw_total_b - eff_engram_b
+            total_b = raw_total_b
+        else:
+            backbone_b = raw_total_b
+            total_b = raw_total_b + eff_engram_b
+    else:
+        backbone_b = raw_total_b
+        total_b = raw_total_b
+        eff_engram_b = 0 if not inferred_engram else eff_engram_b
+
+    # Feed backbone-only manifest into base auto-profile so Engram never inflates RAM tiering.
+    backbone_manifest = dict(m)
+    backbone_manifest["total_model_bytes"] = backbone_b
+    base = compute_auto_launch_profile(
+        backbone_manifest,
+        ram_budget_bytes=ram_budget_bytes,
+        vram_budget_bytes=vram_budget_bytes,
+        bus_profile=bp,
+        context_tokens=ctx,
+    )
+    eff_ram_b = int(base.ram_budget_bytes)
+    eff_vram_b = int(base.vram_budget_bytes)
+    n_layers = int(m["num_layers"])
+
+    # Determine MLA compressed KV latent dim (kv_lora_rank + qk_rope_head_dim when known).
+    arch_d = raw_map.get("architecture_profile")
+    arch_map = dict(arch_d) if isinstance(arch_d, Mapping) else {}
+    kv_lora = int(raw_map.get("kv_lora_rank") or arch_map.get("kv_lora_rank") or 0)
+    qk_rope = int(raw_map.get("qk_rope_head_dim") or arch_map.get("qk_rope_head_dim") or 0)
+    explicit_mla_dim = int(raw_map.get("mla_latent_dim") or arch_map.get("mla_latent_dim") or 0)
+    if explicit_mla_dim > 0:
+        mla_dim = explicit_mla_dim
+    elif kv_lora > 0:
+        mla_dim = kv_lora + (qk_rope if qk_rope > 0 else 64)
+    else:
+        mla_dim = _DEFAULT_MLA_LATENT_DIM
+
+    mla_elems = ctx * max(0, n_layers) * mla_dim
+    mla_fp32_b = int(round(mla_elems * _MLA_KV_BYTES_PER_ELEM["fp32"]))
+    mla_q8_b = int(round(mla_elems * _MLA_KV_BYTES_PER_ELEM["q8"]))
+    mla_fp4_b = int(round(mla_elems * _MLA_KV_BYTES_PER_ELEM["fp4"]))
+
+    req_mode = str(mla_kv_mode or "auto").strip().lower()
+    oom_warnings: list[str] = []
+    if eff_vram_b > 0 and mla_fp32_b > eff_vram_b:
+        oom_warnings.append(
+            f"fp32_mla_kv_oom: {mla_fp32_b / float(gib):.2f} GiB exceeds {eff_vram_b / float(gib):.2f} GiB VRAM budget; use fp4 or q8"
+        )
+    elif eff_vram_b == 0 and mla_fp32_b > 64 * gib:
+        oom_warnings.append(
+            f"fp32_mla_kv_high_mem: {mla_fp32_b / float(gib):.2f} GiB at ctx={ctx}; recommend compressed fp4 ({mla_fp4_b / float(gib):.2f} GiB)"
+        )
+
+    if req_mode in ("fp4", "q8", "fp32"):
+        sel_mla_mode = req_mode
+    else:
+        if eff_vram_b > 0:
+            if mla_fp32_b <= int(eff_vram_b * 0.25):
+                sel_mla_mode = "fp32"
+            elif mla_q8_b <= int(eff_vram_b * 0.35):
+                sel_mla_mode = "q8"
+            else:
+                sel_mla_mode = "fp4"
+        else:
+            sel_mla_mode = "fp4" if ctx >= 65536 else ("q8" if ctx >= 8192 else "fp32")
+
+    mla_sel_b = {"fp4": mla_fp4_b, "q8": mla_q8_b, "fp32": mla_fp32_b}[sel_mla_mode]
+    mla_saved_b = max(0, mla_fp32_b - mla_sel_b)
+
+    # Vision mmproj placement (cpu mode keeps 0 VRAM bytes).
+    mm_str = str(mmproj_path) if mmproj_path else ""
+    mm_bytes = _safe_file_size_bytes(mmproj_path) if mm_str else 0
+    if mm_str and mm_bytes <= 0:
+        mm_bytes = 512 * mib
+    v_req = str(vision_mode or "cpu").strip().lower()
+    if v_req not in ("cpu", "gpu", "auto"):
+        v_req = "cpu"
+    if not mm_str:
+        resolved_vmode = "cpu" if v_req != "gpu" else "gpu"
+        vision_vram_b = 0
+    elif v_req == "cpu":
+        resolved_vmode = "cpu"
+        vision_vram_b = 0
+    elif v_req == "gpu":
+        resolved_vmode = "gpu"
+        vision_vram_b = mm_bytes
+    else:
+        if eff_vram_b > mm_bytes + mla_sel_b + 1024 * mib:
+            resolved_vmode = "gpu"
+            vision_vram_b = mm_bytes
+        else:
+            resolved_vmode = "cpu"
+            vision_vram_b = 0
+
+    # Companion draft model placement.
+    draft_str = str(draft_path) if draft_path else ""
+    draft_bytes = _safe_file_size_bytes(draft_path) if draft_str else 0
+    if draft_str and draft_bytes <= 0:
+        draft_bytes = 512 * mib
+    if not draft_str:
+        draft_place = "none"
+        draft_vram_b = 0
+    elif eff_vram_b > mla_sel_b + vision_vram_b + draft_bytes + 512 * mib:
+        draft_place = "vram"
+        draft_vram_b = draft_bytes
+    else:
+        draft_place = "ram"
+        draft_vram_b = 0
+
+    # Dense-trunk VRAM reservation and hot MoE expert VRAM slot estimation.
+    has_moe = bool(m["has_moe"])
+    num_experts = max(0, int(m["num_experts"]))
+    if has_moe and num_experts > 1 and backbone_b > 0:
+        dense_trunk_est = int(round(backbone_b * 0.20))
+        moe_pool_total_b = max(0, backbone_b - dense_trunk_est)
+        est_expert_b = max(1, moe_pool_total_b // max(1, max(1, n_layers) * num_experts))
+    else:
+        dense_trunk_est = backbone_b
+        est_expert_b = 0
+
+    if eff_vram_b > 0:
+        avail_for_trunk = max(0, eff_vram_b - mla_sel_b - vision_vram_b - draft_vram_b)
+        dense_trunk_vram_b = min(dense_trunk_est, avail_for_trunk)
+        spare_for_moe_b = max(0, avail_for_trunk - dense_trunk_vram_b)
+        hot_moe_slots = int(spare_for_moe_b // est_expert_b) if (has_moe and est_expert_b > 0) else 0
+        moe_vram_pool_mb = int(spare_for_moe_b // mib) if has_moe else 0
+    else:
+        dense_trunk_vram_b = 0
+        hot_moe_slots = 0
+        moe_vram_pool_mb = 0
+
+    exp_prof_str = str(expert_profile_path) if expert_profile_path else ""
+    disk_slot_min = _DEFAULT_DISK_SLOT_MIN
+    env_dsm = os.environ.get("NEXUS_DISK_SLOT_MIN", "").strip()
+    if env_dsm.isdigit() and int(env_dsm) > 0:
+        disk_slot_min = int(env_dsm)
+
+    rec_env = dict(base.recommended_env)
+    rec_env["NEXUS_MLA_KV_MODE"] = sel_mla_mode
+    rec_env["NEXUS_DISK_SLOT_MIN"] = str(disk_slot_min)
+    rec_env["NEXUS_VISION_MODE"] = resolved_vmode
+    rec_env["NEXUS_ENGRAM_DIRECT_IO"] = "1" if inferred_engram else "0"
+    rec_env["NEXUS_REASONING_LOOP_RECOVERY"] = "recover"
+    rec_env["NEXUS_MOE_VRAM_POOL_MB"] = str(moe_vram_pool_mb)
+    if exp_prof_str:
+        rec_env["NEXUS_EXPERT_PROFILE"] = exp_prof_str
+    if mm_str:
+        rec_env["NEXUS_MMPROJ_PATH"] = mm_str
+    if draft_str:
+        rec_env["NEXUS_DRAFT_GGUF"] = draft_str
+
+    return FrontierAutoProfile(
+        version=__version__,
+        codename=CODENAME,
+        format=str(m["format"]),
+        structural_kind=str(m["structural_kind"]),
+        total_model_bytes=total_b,
+        backbone_bytes=backbone_b,
+        engram_nvme_bytes=eff_engram_b,
+        engram_ram_bytes=0,
+        required_ram_bytes=backbone_b,
+        has_engram=inferred_engram,
+        num_layers=n_layers,
+        hidden_dim=int(m["hidden_dim"]),
+        vocab_size=int(m["vocab_size"]),
+        mla_latent_dim=mla_dim,
+        context_tokens=ctx,
+        ram_budget_bytes=eff_ram_b,
+        vram_budget_bytes=eff_vram_b,
+        mla_kv_mode=sel_mla_mode,
+        mla_kv_bytes_fp32=mla_fp32_b,
+        mla_kv_bytes_fp4=mla_fp4_b,
+        mla_kv_bytes_q8=mla_q8_b,
+        mla_kv_bytes_selected=mla_sel_b,
+        mla_kv_bytes_saved_vs_fp32=mla_saved_b,
+        dense_trunk_vram_bytes=dense_trunk_vram_b,
+        hot_moe_expert_slots=hot_moe_slots,
+        moe_vram_pool_mb=moe_vram_pool_mb,
+        companion_draft_path=draft_str,
+        companion_draft_bytes=draft_bytes,
+        companion_draft_placement=draft_place,
+        mmproj_path=mm_str,
+        vision_mode=resolved_vmode,
+        vision_vram_bytes=vision_vram_b,
+        expert_profile_path=exp_prof_str,
+        disk_slot_min=disk_slot_min,
+        reasoning_loop_recovery="recover",
+        oom_warnings=oom_warnings,
+        base_profile=base.to_dict(),
+        recommended_env=rec_env,
+        honest_note=HONEST_AUTO_PROFILE_NOTE,
+    )
+
+
 __all__ = [
     "AggregateBusProfile",
     "BusPartitionPlan",
+    "FrontierAutoProfile",
     "HONEST_AGGREGATE_NOTE",
     "HONEST_AUTO_PROFILE_NOTE",
     "HONEST_CEILING_NOTE",
@@ -948,6 +1309,7 @@ __all__ = [
     "compute_auto_launch_profile",
     "compute_bus_partition_plan",
     "compute_bus_utilization_pct",
+    "compute_frontier_launch_profile",
     "compute_ro_bus_utilization_pct",
     "probe_aggregate_buses",
     "probe_hardware_buses",

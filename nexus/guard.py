@@ -394,6 +394,9 @@ class GuardVerdict:
     trim_chars: int = 0
     trim_tokens: int = 0
     detail: str = ""
+    recovered: bool = False
+    inject_text: str = ""
+    action: str = ""
 
 
 _OK_VERDICT = GuardVerdict(ok=True)
@@ -487,6 +490,7 @@ class DegenerationGuard:
         max_empty_table_rows: int = 6,
         recovery: str = "stop",
         use_native: bool = True,
+        recovery_inject_text: str = "\n</think>\n",
     ) -> None:
         self.max_repeat_single = max(2, int(max_repeat_single))
         self.max_repeat_short = max(2, int(max_repeat_short))
@@ -495,6 +499,7 @@ class DegenerationGuard:
         self.max_empty_table_rows = max(2, int(max_empty_table_rows))
         self.recovery = str(recovery).strip().lower()
         self.use_native = bool(use_native)
+        self.recovery_inject_text = str(recovery_inject_text)
 
         # Sequence lazy-compacted prev_same occurrence chain (bounded O(1))
         self._win_cap: int = max(
@@ -531,6 +536,7 @@ class DegenerationGuard:
         # Lifetime telemetry counters
         self._nan_inf_events: int = 0
         self._degeneration_events: int = 0
+        self._recoveries_total: int = 0
         self._kv_crc32_checks: int = 0
         self._kv_crc32_failures: int = 0
         self._tokens_observed: int = 0
@@ -621,6 +627,7 @@ class DegenerationGuard:
         if reset_stats:
             self._nan_inf_events = 0
             self._degeneration_events = 0
+            self._recoveries_total = 0
             self._kv_crc32_checks = 0
             self._kv_crc32_failures = 0
             self._tokens_observed = 0
@@ -639,12 +646,28 @@ class DegenerationGuard:
         self._last_reason = reason
         if self.recovery == "raise":
             raise exc_cls(f"{reason}: {detail}")
+        if self.recovery == "recover" and exc_cls is DegenerationDetectedError:
+            self._recoveries_total += 1
+            self.reset(reset_stats=False)
+            return GuardVerdict(
+                ok=True,
+                reason=reason,
+                trim_chars=max(0, int(trim_chars)),
+                trim_tokens=max(0, int(trim_tokens)),
+                detail=detail,
+                recovered=True,
+                inject_text=self.recovery_inject_text,
+                action="recover",
+            )
         return GuardVerdict(
             ok=False,
             reason=reason,
             trim_chars=max(0, int(trim_chars)),
             trim_tokens=max(0, int(trim_tokens)),
             detail=detail,
+            recovered=False,
+            inject_text="",
+            action="stop",
         )
 
     def check_logits(self, logits: np.ndarray) -> GuardVerdict:
@@ -1253,6 +1276,7 @@ class DegenerationGuard:
             "recovery": self.recovery,
             "nan_inf_events": self._nan_inf_events,
             "degeneration_events": self._degeneration_events,
+            "recoveries_total": self._recoveries_total,
             "kv_crc32_checks": self._kv_crc32_checks,
             "kv_crc32_failures": self._kv_crc32_failures,
             "tokens_observed": self._tokens_observed,

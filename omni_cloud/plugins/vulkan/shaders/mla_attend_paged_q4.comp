@@ -1,0 +1,222 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint n_heads;
+    uint d_latent;
+    uint d_rope;
+    uint page_size;
+    uint max_blocks_per_seq;
+    uint slab_stride_bytes;
+    float scale;
+    uint flags;
+} pc;
+
+// Paged Q4 MLA absorbed latent attention with online softmax + orthonormal FWHT-32.
+// flags: bit0=has_block_table, bit1=has_seq_lens, bit2=has_tree_mask, bit3=io_bf16.
+// Requires d_latent % 32 == 0 and d_latent <= 1024.
+layout(std430, binding = 0) readonly buffer QNope      { float q_nope[]; };
+layout(std430, binding = 1) readonly buffer QPe        { float q_pe[]; };
+layout(std430, binding = 2) readonly buffer SlabQ4     { uint slab_u32[]; };
+layout(std430, binding = 3) readonly buffer KPe        { float k_pe[]; };
+layout(std430, binding = 4) readonly buffer BlockTable { uint block_table[]; };
+layout(std430, binding = 5) readonly buffer SeqLens    { uint seq_lens[]; };
+layout(std430, binding = 6) readonly buffer TreeMask   { uint tree_mask[]; };
+layout(std430, binding = 7) writeonly buffer Out       { float out_vals[]; };
+
+shared float q_sh[1024];
+shared float s_red[64];
+
+float safe_exp_neg(float d) {
+    return (d < -88.0) ? 0.0 : exp(min(d, 0.0));
+}
+
+uint read_byte(uint byte_off) {
+    uint w = slab_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float load_q4_rot(uint row_byte_base, uint d) {
+    uint blk = d >> 5u;
+    uint e = d & 31u;
+    uint bp = row_byte_base + blk * 18u;
+    uint d_bits = read_byte(bp) | (read_byte(bp + 1u) << 8u);
+    float dv = unpackHalf2x16(d_bits).x;
+    uint qb = read_byte(bp + 2u + (e & 15u));
+    uint qn = (e >= 16u) ? (qb >> 4u) : (qb & 0x0Fu);
+    return dv * float(int(qn) - 8);
+}
+
+float round_bf16(float v) {
+    uint u = floatBitsToUint(v);
+    uint r = (u + 0x7FFFu + ((u >> 16u) & 1u)) & 0xFFFF0000u;
+    return uintBitsToFloat(r);
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || m >= pc.M || pc.page_size == 0u ||
+        pc.d_latent == 0u || pc.d_latent > 1024u || (pc.d_latent & 31u) != 0u) {
+        return;
+    }
+
+    uint n_blk = pc.d_latent >> 5u;
+    uint min_stride = n_blk * 18u;
+    uint stride = (pc.slab_stride_bytes == 0u) ? min_stride : pc.slab_stride_bytes;
+    if (stride < min_stride) return;
+
+    uint q_base = (m * pc.n_heads + h) * pc.d_latent;
+    uint qp_base = (m * pc.n_heads + h) * pc.d_rope;
+    for (uint d = tid; d < pc.d_latent; d += 64u) {
+        q_sh[d] = q_nope[q_base + d];
+    }
+    barrier();
+
+    const float kInvSqrt32 = 0.17677669529663688;
+    uint half_wg = tid >> 5u;
+    uint e = tid & 31u;
+    for (uint b0 = 0u; b0 < n_blk; b0 += 2u) {
+        uint b = b0 + half_wg;
+        bool active = (b < n_blk);
+        uint blk_off = b << 5u;
+        uint idx = blk_off + e;
+        for (uint step = 1u; step < 32u; step <<= 1u) {
+            float vr = 0.0;
+            if (active) {
+                uint p = blk_off + (e ^ step);
+                float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+                vr = sg * q_sh[idx] + q_sh[p];
+            }
+            barrier();
+            if (active) q_sh[idx] = vr;
+            barrier();
+        }
+        if (active) q_sh[idx] *= kInvSqrt32;
+        barrier();
+    }
+
+    bool has_bt = (pc.flags & 1u) != 0u;
+    bool has_sl = (pc.flags & 2u) != 0u;
+    bool has_tm = (pc.flags & 4u) != 0u;
+    bool io_bf16 = (pc.flags & 8u) != 0u;
+
+    uint seq_len = has_sl ? seq_lens[m] : (m + 1u);
+    uint mask = has_tm ? tree_mask[m] : 0u;
+    uint mask_base = (seq_len > pc.M) ? (seq_len - pc.M) : 0u;
+
+    float m_cur = -3.402823466e+38;
+    float l_cur = 0.0;
+    bool first = true;
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    float acc4 = 0.0, acc5 = 0.0, acc6 = 0.0, acc7 = 0.0;
+    float acc8 = 0.0, acc9 = 0.0, acc10 = 0.0, acc11 = 0.0;
+    float acc12 = 0.0, acc13 = 0.0, acc14 = 0.0, acc15 = 0.0;
+
+    for (uint t = 0u; t < seq_len; ++t) {
+        if (has_tm && t >= mask_base) {
+            uint bit = t - mask_base;
+            if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+        }
+        uint lp = t / pc.page_size;
+        uint off = t - lp * pc.page_size;
+        if (has_bt && lp >= pc.max_blocks_per_seq) continue;
+        uint pp = has_bt ? block_table[m * pc.max_blocks_per_seq + lp] : lp;
+        uint slot = pp * pc.page_size + off;
+        uint row_byte_base = slot * stride;
+
+        float dot = 0.0;
+        for (uint d = tid; d < pc.d_latent; d += 64u) {
+            dot += q_sh[d] * load_q4_rot(row_byte_base, d);
+        }
+        if (pc.d_rope > 0u) {
+            uint kp_base = slot * pc.d_rope;
+            for (uint d = tid; d < pc.d_rope; d += 64u) {
+                dot += q_pe[qp_base + d] * k_pe[kp_base + d];
+            }
+        }
+        s_red[tid] = dot;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float sc = s_red[0] * pc.scale;
+        float alpha = 0.0;
+        float p = 1.0;
+        if (first) {
+            m_cur = sc;
+            l_cur = 1.0;
+            first = false;
+        } else {
+            float new_m = max(m_cur, sc);
+            alpha = safe_exp_neg(m_cur - new_m);
+            p = safe_exp_neg(sc - new_m);
+            l_cur = l_cur * alpha + p;
+            m_cur = new_m;
+        }
+
+        if (tid < pc.d_latent)         acc0  = acc0  * alpha + p * load_q4_rot(row_byte_base, tid);
+        if (tid + 64u < pc.d_latent)   acc1  = acc1  * alpha + p * load_q4_rot(row_byte_base, tid + 64u);
+        if (tid + 128u < pc.d_latent)  acc2  = acc2  * alpha + p * load_q4_rot(row_byte_base, tid + 128u);
+        if (tid + 192u < pc.d_latent)  acc3  = acc3  * alpha + p * load_q4_rot(row_byte_base, tid + 192u);
+        if (tid + 256u < pc.d_latent)  acc4  = acc4  * alpha + p * load_q4_rot(row_byte_base, tid + 256u);
+        if (tid + 320u < pc.d_latent)  acc5  = acc5  * alpha + p * load_q4_rot(row_byte_base, tid + 320u);
+        if (tid + 384u < pc.d_latent)  acc6  = acc6  * alpha + p * load_q4_rot(row_byte_base, tid + 384u);
+        if (tid + 448u < pc.d_latent)  acc7  = acc7  * alpha + p * load_q4_rot(row_byte_base, tid + 448u);
+        if (tid + 512u < pc.d_latent)  acc8  = acc8  * alpha + p * load_q4_rot(row_byte_base, tid + 512u);
+        if (tid + 576u < pc.d_latent)  acc9  = acc9  * alpha + p * load_q4_rot(row_byte_base, tid + 576u);
+        if (tid + 640u < pc.d_latent)  acc10 = acc10 * alpha + p * load_q4_rot(row_byte_base, tid + 640u);
+        if (tid + 704u < pc.d_latent)  acc11 = acc11 * alpha + p * load_q4_rot(row_byte_base, tid + 704u);
+        if (tid + 768u < pc.d_latent)  acc12 = acc12 * alpha + p * load_q4_rot(row_byte_base, tid + 768u);
+        if (tid + 832u < pc.d_latent)  acc13 = acc13 * alpha + p * load_q4_rot(row_byte_base, tid + 832u);
+        if (tid + 896u < pc.d_latent)  acc14 = acc14 * alpha + p * load_q4_rot(row_byte_base, tid + 896u);
+        if (tid + 960u < pc.d_latent)  acc15 = acc15 * alpha + p * load_q4_rot(row_byte_base, tid + 960u);
+        barrier();
+    }
+
+    float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+    if (tid < pc.d_latent)         q_sh[tid]         = acc0  * inv_l;
+    if (tid + 64u < pc.d_latent)   q_sh[tid + 64u]   = acc1  * inv_l;
+    if (tid + 128u < pc.d_latent)  q_sh[tid + 128u]  = acc2  * inv_l;
+    if (tid + 192u < pc.d_latent)  q_sh[tid + 192u]  = acc3  * inv_l;
+    if (tid + 256u < pc.d_latent)  q_sh[tid + 256u]  = acc4  * inv_l;
+    if (tid + 320u < pc.d_latent)  q_sh[tid + 320u]  = acc5  * inv_l;
+    if (tid + 384u < pc.d_latent)  q_sh[tid + 384u]  = acc6  * inv_l;
+    if (tid + 448u < pc.d_latent)  q_sh[tid + 448u]  = acc7  * inv_l;
+    if (tid + 512u < pc.d_latent)  q_sh[tid + 512u]  = acc8  * inv_l;
+    if (tid + 576u < pc.d_latent)  q_sh[tid + 576u]  = acc9  * inv_l;
+    if (tid + 640u < pc.d_latent)  q_sh[tid + 640u]  = acc10 * inv_l;
+    if (tid + 704u < pc.d_latent)  q_sh[tid + 704u]  = acc11 * inv_l;
+    if (tid + 768u < pc.d_latent)  q_sh[tid + 768u]  = acc12 * inv_l;
+    if (tid + 832u < pc.d_latent)  q_sh[tid + 832u]  = acc13 * inv_l;
+    if (tid + 896u < pc.d_latent)  q_sh[tid + 896u]  = acc14 * inv_l;
+    if (tid + 960u < pc.d_latent)  q_sh[tid + 960u]  = acc15 * inv_l;
+    barrier();
+
+    for (uint b0 = 0u; b0 < n_blk; b0 += 2u) {
+        uint b = b0 + half_wg;
+        bool active = (b < n_blk);
+        uint blk_off = b << 5u;
+        uint idx = blk_off + e;
+        for (uint step = 1u; step < 32u; step <<= 1u) {
+            float vr = 0.0;
+            if (active) {
+                uint p = blk_off + (e ^ step);
+                float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+                vr = sg * q_sh[idx] + q_sh[p];
+            }
+            barrier();
+            if (active) q_sh[idx] = vr;
+            barrier();
+        }
+        if (active) {
+            float ov = q_sh[idx] * kInvSqrt32;
+            if (io_bf16) ov = round_bf16(ov);
+            out_vals[q_base + idx] = ov;
+        }
+        barrier();
+    }
+}

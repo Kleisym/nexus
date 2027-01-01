@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v58.0 SUPERNOVA &bull; Offline Control Plane, Full-Block MTP Bus Multiplier, K8V4_ROT &amp; Host-RAM KV Streaming, Concurrent Dual-Bus MoE, 60-Part OpenCL Zero-Spill &amp; Auto-Profile</div>
+        <div class="brand-sub">NEXUS v59.0 FRONTIER &bull; Offline Control Plane, 1M-Ctx Lazy-Paged FP4 MLA KV, Zero-RAM Engram NVMe, Hybrid MoE+STRP, Companion Draft/dflash, CPU mmproj Vision, Parallel DSML &amp; Loop Recovery, 62-Part OpenCL Zero-Spill &amp; Frontier Profile</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v58.0 SUPERNOVA &mdash; Live 21-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v59.0 FRONTIER &mdash; Live 22-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 21</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 22</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 21 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2, and SUPERNOVA Full-Block MTP Bus Multiplier (KL=0), K8V4_ROT Hadamard-32 / Host-RAM KV Streaming, Concurrent Dual-Bus MoE Disjoint Ownership, OpenCL Part58-Part60 (60 parts, 0 B spill) &amp; Auto-Profile proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 22 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2, SUPERNOVA Full-Block MTP Bus Multiplier (KL=0), K8V4_ROT Hadamard-32 / Host-RAM KV Streaming, Concurrent Dual-Bus MoE Disjoint Ownership, OpenCL Part58-Part60 (60 parts, 0 B spill) &amp; Auto-Profile, and FRONTIER 1M-Ctx Lazy-Paged FP4 MLA KV, Zero-RAM Engram NVMe, Hybrid MoE+STRP, Companion Draft/dflash, CPU mmproj Vision, Parallel DSML, Loop Recovery &amp; 62-Part OpenCL proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1244,6 +1244,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-supernova21">Full-block GPU/CPU MTP multiplier (KL=0), K8V4_ROT Hadamard-32 &amp; Host-RAM KV streaming, concurrent Dual-Bus MoE, Part58&ndash;Part60 (60 parts, 0 B spill) &bull; <a href="/v1/nexus/auto-profile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/auto-profile</a></div>
         <div class="mt-14" id="cb-chart-supernova21"></div>
         <div class="kv-list mt-14" id="cb-kv-supernova21"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">22. FRONTIER 1M MLA, Engram, MoE, Draft &amp; DSML</span>
+          <span class="pill" id="cb-pill-frontier22">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-frontier22">-- <span class="hint">&times; MLA FP4</span></div>
+        <div class="kpi-sub" id="cb-sub-frontier22">1M-ctx lazy-paged FP4 MLA KV, zero-RAM Engram NVMe, STRP expert profile, companion draft/dflash, CPU mmproj (0 VRAM), parallel DSML &amp; loop recovery &bull; <a href="/v1/nexus/frontier-profile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/frontier-profile</a></div>
+        <div class="mt-14" id="cb-chart-frontier22"></div>
+        <div class="kv-list mt-14" id="cb-kv-frontier22"></div>
       </div>
     </div>
 
@@ -2215,7 +2226,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (21 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (22 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2238,6 +2249,7 @@ details.think-box pre {{
     ["olympus_wave64_multibus_aggregation_and_gpu_mtp", "19. OLYMPUS Wave64, Multi-Bus & GPU-MTP"],
     ["hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp", "20. HYPERBUS SoA K-Quants, Bus Isolation & GPU-MTP"],
     ["supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe", "21. SUPERNOVA Full-Block MTP, K8V4_ROT & Dual-Bus MoE"],
+    ["frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml", "22. FRONTIER 1M MLA, Engram, MoE, Draft & DSML"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2874,6 +2886,34 @@ details.think-box pre {{
           ["OpenCL Part58-Part60", `${{supernova21.opencl_parts_target ?? 60}} parts | ${{supernova21.opencl_spill_bytes ?? 0}} B spill | StatsV7=${{supernova21.stats_v7_sizeof ?? 0}} B`],
           ["Auto-Profile API", el("a", {{ href: "/v1/nexus/auto-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "GET /v1/nexus/auto-profile")],
           ["Elapsed", `${{Number(supernova21.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const frontier22 = proofs.frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml;
+      if (frontier22) {{
+        setProofPill("cb-pill-frontier22", Boolean(frontier22.passed));
+        $("cb-kpi-frontier22").replaceChildren(
+          document.createTextNode(Number(frontier22.mla_fp4_ratio_x || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "× MLA FP4")
+        );
+        const sub22 = $("cb-sub-frontier22");
+        sub22.replaceChildren(
+          document.createTextNode(`cos=${{Number(frontier22.mla_attn_cosine_sim || 0).toFixed(4)}} | Engram RAM=${{fmtBytes(frontier22.engram_ram_bytes)}} | DSML=${{frontier22.dsml_fw_calls ?? 0}}+${{frontier22.dsml_ascii_calls ?? 0}} | rec=${{frontier22.recoveries_total ?? 0}} | Part61-62 (62 parts, 0 B spill) | `),
+          el("a", {{ href: frontier22.frontier_profile_endpoint || "/v1/nexus/frontier-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "frontier-profile")
+        );
+        renderCeilingChart("cb-chart-frontier22", [
+          {{ label: "MLA FP4 Saved %", value: Math.round(Number(frontier22.mla_fp4_saved_fraction || 0) * 100), color: "#22d3ee" }},
+          {{ label: "MLA Cos x100", value: Math.round(Number(frontier22.mla_attn_cosine_sim || 0) * 100), color: "#34d399" }},
+          {{ label: "DSML Stream Calls", value: frontier22.dsml_stream_calls || 0, color: "#818cf8" }},
+          {{ label: "Loop Recoveries", value: frontier22.recoveries_total || 0, color: "#fbbf24" }},
+        ], (v) => String(Math.round(v)));
+        fillKv("cb-kv-frontier22", [
+          ["1M MLA FP4 KV", `${{Number(frontier22.mla_fp4_ratio_x || 0).toFixed(2)}}x cut | saved=${{fmtBytes(frontier22.mla_kv_bytes_saved_1m)}} | cos=${{Number(frontier22.mla_attn_cosine_sim || 0).toFixed(4)}}`],
+          ["Zero-RAM Engram", `nvme=${{fmtBytes(frontier22.engram_nvme_bytes)}} | ram=${{fmtBytes(frontier22.engram_ram_bytes)}} | req_ram=${{fmtBytes(frontier22.required_ram_bytes)}}`],
+          ["DSML & Recovery", `fw=${{frontier22.dsml_fw_calls ?? 0}} ascii=${{frontier22.dsml_ascii_calls ?? 0}} stream=${{frontier22.dsml_stream_calls ?? 0}} | recoveries=${{frontier22.recoveries_total ?? 0}}`],
+          ["Vision / ABI", `vision=${{frontier22.vision_mode || "cpu"}} (${{fmtBytes(frontier22.vision_vram_bytes)}} VRAM) | V6=${{frontier22.hooks_v6_sizeof ?? 0}}B V8=${{frontier22.stats_v8_sizeof ?? 0}}B MM=${{frontier22.mmproj_stats_sizeof ?? 0}}B`],
+          ["Frontier Profile API", el("a", {{ href: "/v1/nexus/frontier-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "GET /v1/nexus/frontier-profile")],
+          ["Elapsed", `${{Number(frontier22.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

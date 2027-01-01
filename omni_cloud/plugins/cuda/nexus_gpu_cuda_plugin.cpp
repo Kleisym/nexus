@@ -113,6 +113,21 @@ struct CudaBuf {
     size_t bytes = 0u;
 };
 
+struct CudaMoeExpertCache {
+    uint32_t num_slots = 0u;
+    uint32_t H = 0u;
+    uint32_t F = 0u;
+    int32_t gate_up_qtype = 0;
+    int32_t down_qtype = 0;
+    size_t slot_gu_bytes = 0u;
+    size_t slot_down_bytes = 0u;
+    void* d_gate_slab = nullptr;
+    void* d_up_slab = nullptr;
+    void* d_down_slab = nullptr;
+    size_t total_bytes = 0u;
+    std::vector<uint8_t> populated;
+};
+
 struct CudaCtx {
     std::mutex mu;
     bool ready = false;
@@ -128,6 +143,7 @@ struct CudaCtx {
     std::unordered_map<uint64_t, CudaBuf> f32_bufs;
     std::unordered_map<uint64_t, CudaBuf> bf16_bufs;
     std::unordered_map<uint64_t, CudaBuf> u32_bufs;
+    std::unordered_map<uint64_t, CudaMoeExpertCache> moe_caches;
     void* scratch_x = nullptr;
     size_t scratch_x_bytes = 0u;
     void* scratch_x_rot = nullptr;
@@ -204,6 +220,12 @@ struct CudaCtx {
         bf16_bufs.clear();
         for (auto& kv : u32_bufs) if (kv.second.d_ptr) (void)nexus_free(kv.second.d_ptr);
         u32_bufs.clear();
+        for (auto& kv : moe_caches) {
+            if (kv.second.d_gate_slab) (void)nexus_free(kv.second.d_gate_slab);
+            if (kv.second.d_up_slab) (void)nexus_free(kv.second.d_up_slab);
+            if (kv.second.d_down_slab) (void)nexus_free(kv.second.d_down_slab);
+        }
+        moe_caches.clear();
         if (scratch_x) { (void)nexus_free(scratch_x); scratch_x = nullptr; scratch_x_bytes = 0u; }
         if (scratch_x_rot) { (void)nexus_free(scratch_x_rot); scratch_x_rot = nullptr; scratch_x_rot_bytes = 0u; }
         if (scratch_y) { (void)nexus_free(scratch_y); scratch_y = nullptr; scratch_y_bytes = 0u; }
@@ -253,7 +275,9 @@ static uint64_t cu_caps() noexcept {
             NEXUS_GPU_CAP_Q5_K | NEXUS_GPU_CAP_IQ2_S | NEXUS_GPU_CAP_IQ4_NL |
             NEXUS_GPU_CAP_RAW_BF16_KQUANTS | NEXUS_GPU_CAP_F16_RAW |
             NEXUS_GPU_CAP_FUSED_KQUANT_FFN | NEXUS_GPU_CAP_STREAM_QUANT |
-            NEXUS_GPU_CAP_STREAM_FFN;
+            NEXUS_GPU_CAP_STREAM_FFN | NEXUS_GPU_CAP_MLA_PAGED_Q4 |
+            NEXUS_GPU_CAP_SPARSE_INDEXER | NEXUS_GPU_CAP_MOE_EXPERT_CACHE |
+            NEXUS_GPU_CAP_IQ1_M_NATIVE;
 #endif
     return caps;
 }
@@ -1278,6 +1302,327 @@ static int32_t cu_mla_attend_dev(void* raw, uint64_t dqn, uint64_t dqp, uint64_t
 #endif
 }
 
+static int32_t cu_mla_kv_pack_q4_hook(void* raw, uint64_t d_ckv_in, uint64_t d_slab_q4,
+                                      uint64_t d_slot_mapping, uint32_t M, uint32_t d_latent,
+                                      uint32_t page_size, uint32_t slab_stride_bytes,
+                                      char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || M == 0u || d_latent == 0u || (d_latent & 31u) != 0u) {
+        set_err(e, ec, "mla_kv_pack_q4: invalid args");
+        return 0;
+    }
+    const uint32_t min_stride = (d_latent >> 5u) * 18u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) {
+        set_err(e, ec, "mla_kv_pack_q4: slab_stride_bytes too small");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ic = c->f32_bufs.find(d_ckv_in);
+    auto is = c->u32_bufs.find(d_slab_q4);
+    if (!c->ready || ic == c->f32_bufs.end() || is == c->u32_bufs.end()) {
+        set_err(e, ec, "mla_kv_pack_q4: missing buffer");
+        return 0;
+    }
+    if (ic->second.bytes < static_cast<size_t>(M) * d_latent * sizeof(float)) {
+        set_err(e, ec, "mla_kv_pack_q4: input buffer too small");
+        return 0;
+    }
+    const uint32_t* sm_ptr = nullptr;
+    if (d_slot_mapping != 0ull) {
+        auto im = c->u32_bufs.find(d_slot_mapping);
+        if (im == c->u32_bufs.end() || im->second.bytes < static_cast<size_t>(M) * sizeof(uint32_t)) {
+            set_err(e, ec, "mla_kv_pack_q4: invalid slot_mapping buffer");
+            return 0;
+        }
+        sm_ptr = static_cast<const uint32_t*>(im->second.d_ptr);
+    } else if (is->second.bytes < static_cast<size_t>(M) * stride) {
+        set_err(e, ec, "mla_kv_pack_q4: slab buffer too small");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_mla_kv_pack_q4(
+            static_cast<const float*>(ic->second.d_ptr),
+            static_cast<uint8_t*>(is->second.d_ptr),
+            sm_ptr, M, d_latent, page_size, stride, c->stream) != 0) {
+        set_err(e, ec, "mla_kv_pack_q4 launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_ckv_in; (void)d_slab_q4; (void)d_slot_mapping;
+    (void)M; (void)d_latent; (void)page_size; (void)slab_stride_bytes;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_mla_attend_paged_q4_hook(void* raw, uint64_t d_q_nope, uint64_t d_q_pe,
+                                           uint64_t d_slab_q4, uint64_t d_kpe,
+                                           uint64_t d_block_table, uint64_t d_seq_lens,
+                                           uint64_t d_out, uint32_t M, uint32_t n_heads,
+                                           uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                           uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                           float scale, uint64_t d_tree_mask, int32_t io_bf16,
+                                           char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || M == 0u || n_heads == 0u || d_latent == 0u || (d_latent & 31u) != 0u ||
+        d_latent > 1024u || page_size == 0u) {
+        set_err(e, ec, "mla_attend_paged_q4: invalid args");
+        return 0;
+    }
+    const uint32_t min_stride = (d_latent >> 5u) * 18u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) {
+        set_err(e, ec, "mla_attend_paged_q4: slab_stride_bytes too small");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iqn = c->f32_bufs.find(d_q_nope);
+    auto islab = c->u32_bufs.find(d_slab_q4);
+    auto iout = c->f32_bufs.find(d_out);
+    if (!c->ready || iqn == c->f32_bufs.end() || islab == c->u32_bufs.end() || iout == c->f32_bufs.end()) {
+        set_err(e, ec, "mla_attend_paged_q4: missing buffer");
+        return 0;
+    }
+    const size_t q_bytes = static_cast<size_t>(M) * n_heads * d_latent * sizeof(float);
+    if (iqn->second.bytes < q_bytes || iout->second.bytes < q_bytes) {
+        set_err(e, ec, "mla_attend_paged_q4: q/out buffer too small");
+        return 0;
+    }
+    const float* qp_ptr = nullptr;
+    const float* kp_ptr = nullptr;
+    if (d_rope > 0u) {
+        auto iqp = c->f32_bufs.find(d_q_pe);
+        auto ikp = c->f32_bufs.find(d_kpe);
+        if (iqp == c->f32_bufs.end() || ikp == c->f32_bufs.end()) {
+            set_err(e, ec, "mla_attend_paged_q4: missing q_pe/kpe buffer");
+            return 0;
+        }
+        qp_ptr = static_cast<const float*>(iqp->second.d_ptr);
+        kp_ptr = static_cast<const float*>(ikp->second.d_ptr);
+    }
+    const uint32_t* bt_ptr = nullptr;
+    if (d_block_table != 0ull) {
+        auto ibt = c->u32_bufs.find(d_block_table);
+        if (ibt == c->u32_bufs.end()) { set_err(e, ec, "mla_attend_paged_q4: missing block_table"); return 0; }
+        bt_ptr = static_cast<const uint32_t*>(ibt->second.d_ptr);
+    }
+    const uint32_t* sl_ptr = nullptr;
+    if (d_seq_lens != 0ull) {
+        auto isl = c->u32_bufs.find(d_seq_lens);
+        if (isl == c->u32_bufs.end()) { set_err(e, ec, "mla_attend_paged_q4: missing seq_lens"); return 0; }
+        sl_ptr = static_cast<const uint32_t*>(isl->second.d_ptr);
+    }
+    const uint32_t* tm_ptr = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_tree_mask].d_ptr) : nullptr;
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_mla_attend_paged_q4(
+            static_cast<const float*>(iqn->second.d_ptr), qp_ptr,
+            static_cast<const uint8_t*>(islab->second.d_ptr), kp_ptr,
+            bt_ptr, sl_ptr, static_cast<float*>(iout->second.d_ptr),
+            M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, stride,
+            scale, tm_ptr, io_bf16 != 0, c->stream) != 0) {
+        set_err(e, ec, "mla_attend_paged_q4 launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_q_nope; (void)d_q_pe; (void)d_slab_q4; (void)d_kpe;
+    (void)d_block_table; (void)d_seq_lens; (void)d_out; (void)M; (void)n_heads;
+    (void)d_latent; (void)d_rope; (void)page_size; (void)max_blocks_per_seq;
+    (void)slab_stride_bytes; (void)scale; (void)d_tree_mask; (void)io_bf16;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_sparse_indexer_scores_hook(void* raw, uint64_t d_q_idx, uint64_t d_k_idx,
+                                             uint64_t d_weights, uint64_t d_scores,
+                                             uint32_t M, uint32_t n_idx_heads, uint32_t d_idx,
+                                             uint32_t kv_len, uint32_t seq_offset, float scale,
+                                             int32_t causal, char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || M == 0u || n_idx_heads == 0u || d_idx == 0u || kv_len == 0u) {
+        set_err(e, ec, "sparse_indexer_scores: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q_idx);
+    auto ik = c->f32_bufs.find(d_k_idx);
+    auto iw = c->f32_bufs.find(d_weights);
+    auto isc = c->f32_bufs.find(d_scores);
+    if (!c->ready || iq == c->f32_bufs.end() || ik == c->f32_bufs.end() ||
+        iw == c->f32_bufs.end() || isc == c->f32_bufs.end()) {
+        set_err(e, ec, "sparse_indexer_scores: missing buffer");
+        return 0;
+    }
+    if (iq->second.bytes < static_cast<size_t>(M) * n_idx_heads * d_idx * sizeof(float) ||
+        ik->second.bytes < static_cast<size_t>(kv_len) * d_idx * sizeof(float) ||
+        iw->second.bytes < static_cast<size_t>(M) * n_idx_heads * sizeof(float) ||
+        isc->second.bytes < static_cast<size_t>(M) * kv_len * sizeof(float)) {
+        set_err(e, ec, "sparse_indexer_scores: buffer too small");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_sparse_indexer_scores(
+            static_cast<const float*>(iq->second.d_ptr),
+            static_cast<const float*>(ik->second.d_ptr),
+            static_cast<const float*>(iw->second.d_ptr),
+            static_cast<float*>(isc->second.d_ptr),
+            M, n_idx_heads, d_idx, kv_len, seq_offset, scale, causal != 0, c->stream) != 0) {
+        set_err(e, ec, "sparse_indexer_scores launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_q_idx; (void)d_k_idx; (void)d_weights; (void)d_scores;
+    (void)M; (void)n_idx_heads; (void)d_idx; (void)kv_len; (void)seq_offset;
+    (void)scale; (void)causal;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_moe_expert_cache_init_hook(void* raw, uint64_t cache_id, uint32_t num_slots,
+                                             uint32_t H, uint32_t F, int32_t gate_up_qtype,
+                                             int32_t down_qtype, uint64_t slot_bytes_hint,
+                                             char* e, uint32_t ec) {
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || cache_id == 0ull || num_slots == 0u || H == 0u || F == 0u ||
+        (H & 31u) != 0u || (F & 31u) != 0u ||
+        (gate_up_qtype != 2 && gate_up_qtype != 8) ||
+        (down_qtype != 2 && down_qtype != 8)) {
+        set_err(e, ec, "moe_expert_cache_init: invalid args");
+        return 0;
+    }
+    const size_t min_gu = static_cast<size_t>(F) * static_cast<size_t>(cu_quant_row_bytes(gate_up_qtype, H));
+    const size_t min_dn = static_cast<size_t>(H) * static_cast<size_t>(cu_quant_row_bytes(down_qtype, F));
+    const size_t slot_gu = (slot_bytes_hint >= min_gu) ? static_cast<size_t>(slot_bytes_hint) : min_gu;
+    const size_t slot_dn = (slot_bytes_hint >= min_dn) ? static_cast<size_t>(slot_bytes_hint) : min_dn;
+    const size_t slab_gu = slot_gu * static_cast<size_t>(num_slots);
+    const size_t slab_dn = slot_dn * static_cast<size_t>(num_slots);
+    const size_t total = slab_gu * 2u + slab_dn;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready) { set_err(e, ec, "backend not initialized"); return 0; }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    uint64_t old_b = 0ull;
+    auto old = c->moe_caches.find(cache_id);
+    if (old != c->moe_caches.end()) old_b = old->second.total_bytes;
+    const uint64_t net = (c->vram_used >= old_b) ? (c->vram_used - old_b) : 0ull;
+    if (net + total > c->vram_budget) {
+        set_err(e, ec, "moe_expert_cache_init: VRAM budget exceeded");
+        return 0;
+    }
+    CudaMoeExpertCache mc{};
+    mc.num_slots = num_slots;
+    mc.H = H;
+    mc.F = F;
+    mc.gate_up_qtype = gate_up_qtype;
+    mc.down_qtype = down_qtype;
+    mc.slot_gu_bytes = slot_gu;
+    mc.slot_down_bytes = slot_dn;
+    mc.total_bytes = total;
+    mc.populated.assign(num_slots, 0u);
+    nexus_gpu_error_t rc = nexus_malloc(&mc.d_gate_slab, slab_gu);
+    if (rc == nexus_gpu_success) rc = nexus_malloc(&mc.d_up_slab, slab_gu);
+    if (rc == nexus_gpu_success) rc = nexus_malloc(&mc.d_down_slab, slab_dn);
+    if (rc != nexus_gpu_success || !mc.d_gate_slab || !mc.d_up_slab || !mc.d_down_slab) {
+        if (mc.d_gate_slab) (void)nexus_free(mc.d_gate_slab);
+        if (mc.d_up_slab) (void)nexus_free(mc.d_up_slab);
+        if (mc.d_down_slab) (void)nexus_free(mc.d_down_slab);
+        set_err(e, ec, std::string("moe_expert_cache_init malloc failed: ") + nexus_get_error_string(rc));
+        return 0;
+    }
+    if (old != c->moe_caches.end()) {
+        if (old->second.d_gate_slab) (void)nexus_free(old->second.d_gate_slab);
+        if (old->second.d_up_slab) (void)nexus_free(old->second.d_up_slab);
+        if (old->second.d_down_slab) (void)nexus_free(old->second.d_down_slab);
+        c->moe_caches.erase(old);
+    }
+    c->moe_caches.emplace(cache_id, std::move(mc));
+    c->vram_used = net + total;
+    return 1;
+}
+
+static int32_t cu_moe_expert_exec_slot_hook(void* raw, uint64_t cache_id, uint32_t slot_idx,
+                                            uint64_t d_x, uint64_t d_y, uint32_t H, uint32_t F,
+                                            int32_t act_kind, int32_t add_to_y, float route_weight,
+                                            const uint8_t* opt_gate, uint64_t opt_gate_bytes,
+                                            const uint8_t* opt_up, uint64_t opt_up_bytes,
+                                            const uint8_t* opt_down, uint64_t opt_down_bytes,
+                                            char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ic = c->moe_caches.find(cache_id);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || ic == c->moe_caches.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "moe_expert_exec_slot: missing cache or buffer");
+        return 0;
+    }
+    auto& mc = ic->second;
+    if (slot_idx >= mc.num_slots || H != mc.H || F != mc.F || (act_kind != 0 && act_kind != 1)) {
+        set_err(e, ec, "moe_expert_exec_slot: slot or shape mismatch");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (opt_gate || opt_up || opt_down) {
+        if (!opt_gate || !opt_up || !opt_down) {
+            set_err(e, ec, "moe_expert_exec_slot: partial host weight upload rejected");
+            return 0;
+        }
+        const size_t min_gu = static_cast<size_t>(F) * static_cast<size_t>(cu_quant_row_bytes(mc.gate_up_qtype, H));
+        const size_t min_dn = static_cast<size_t>(H) * static_cast<size_t>(cu_quant_row_bytes(mc.down_qtype, F));
+        if (opt_gate_bytes < min_gu || opt_up_bytes < min_gu || opt_down_bytes < min_dn ||
+            min_gu > mc.slot_gu_bytes || min_dn > mc.slot_down_bytes) {
+            set_err(e, ec, "moe_expert_exec_slot: host weight size mismatch");
+            return 0;
+        }
+        uint8_t* g_dst = static_cast<uint8_t*>(mc.d_gate_slab) + static_cast<size_t>(slot_idx) * mc.slot_gu_bytes;
+        uint8_t* u_dst = static_cast<uint8_t*>(mc.d_up_slab) + static_cast<size_t>(slot_idx) * mc.slot_gu_bytes;
+        uint8_t* d_dst = static_cast<uint8_t*>(mc.d_down_slab) + static_cast<size_t>(slot_idx) * mc.slot_down_bytes;
+        if (nexus_memcpy_async(g_dst, opt_gate, min_gu, nexus_gpu_memcpy_h2d, c->stream) != nexus_gpu_success ||
+            nexus_memcpy_async(u_dst, opt_up, min_gu, nexus_gpu_memcpy_h2d, c->stream) != nexus_gpu_success ||
+            nexus_memcpy_async(d_dst, opt_down, min_dn, nexus_gpu_memcpy_h2d, c->stream) != nexus_gpu_success) {
+            set_err(e, ec, "moe_expert_exec_slot: H2D upload failed");
+            return 0;
+        }
+        mc.populated[slot_idx] = 1u;
+    } else if (!mc.populated[slot_idx]) {
+        set_err(e, ec, "moe_expert_exec_slot: slot not populated");
+        return 0;
+    }
+    if (!c->ensure_scratch_locked(c->scratch_gate, c->scratch_gate_bytes, static_cast<size_t>(F) * sizeof(float), e, ec)) {
+        return 0;
+    }
+    if (nexus::gpu_plugin_cu::launch_moe_expert_gateup_slot_m1(
+            mc.gate_up_qtype, mc.down_qtype,
+            mc.d_gate_slab, mc.d_up_slab, mc.d_down_slab,
+            mc.slot_gu_bytes, mc.slot_down_bytes, slot_idx,
+            static_cast<const float*>(ix->second.d_ptr),
+            static_cast<float*>(c->scratch_gate),
+            static_cast<float*>(iy->second.d_ptr),
+            H, F, act_kind, add_to_y != 0, route_weight, c->stream) != 0) {
+        set_err(e, ec, "moe_expert_exec_slot launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)cache_id; (void)slot_idx; (void)d_x; (void)d_y; (void)H; (void)F;
+    (void)act_kind; (void)add_to_y; (void)route_weight; (void)opt_gate; (void)opt_gate_bytes;
+    (void)opt_up; (void)opt_up_bytes; (void)opt_down; (void)opt_down_bytes;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
 }  // namespace
 
 NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx) {
@@ -1361,6 +1706,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.decode_layers_batch_dev = cu_decode_layers_batch_dev;
     vt3.spec_verify_forward_dev = cu_spec_verify_forward_dev;
     vt3.mla_attend_dev = cu_mla_attend_dev;
+    vt3.mla_kv_pack_q4 = cu_mla_kv_pack_q4_hook;
+    vt3.mla_attend_paged_q4 = cu_mla_attend_paged_q4_hook;
+    vt3.sparse_indexer_scores = cu_sparse_indexer_scores_hook;
+    vt3.moe_expert_cache_init = cu_moe_expert_cache_init_hook;
+    vt3.moe_expert_exec_slot = cu_moe_expert_exec_slot_hook;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

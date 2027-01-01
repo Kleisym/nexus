@@ -1,16 +1,18 @@
-// NEXUS v58.0 SUPERNOVA Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
-// Uses 27 build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
+// NEXUS v59.0 FRONTIER Vulkan Compute Backend Plugin (ABI v3.1 + v2, default OFF).
+// Uses 31 build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
-//   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, scratch_ids, scratch_argmax_parts, d_e8_lut)
+//   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, scratch_ids, scratch_argmax_parts, d_e8_lut, d_iq1_grid)
 //   - Reusable command buffer + fence (replaces per-dispatch alloc/free + vkQueueWaitIdle)
 //   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
 //   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
-//     IQ4_XS (23), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
+//     IQ4_XS (23), IQ1_M (29), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
 //   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, qkv_norm_rope_kv,
 //     gqa_attention, deltanet_recur, argmax_rows, batch_argmax, ple_combine_norm, res_norm_chain_scaled,
-//     ple_tail_chain, row_argmax_prob, kv_write_k8v4_rot, gqa_swa_attend_k8v4_rot
+//     ple_tail_chain, row_argmax_prob, kv_write_k8v4_rot, gqa_swa_attend_k8v4_rot,
+//     mla_kv_pack_q4, mla_attend_paged_q4, sparse_indexer_scores, iq1_m_gemv_w64
 
 #include "cloud/nexus_gpu_plugin_abi.h"
+#include "kernels/nexus_iq_tables.hpp"
 #include "kernels/nexus_nxq_tables.hpp"
 
 #include <vulkan/vulkan.h>
@@ -43,6 +45,10 @@
 #include "row_argmax_prob_spv.hpp"
 #include "kv_write_k8v4_rot_spv.hpp"
 #include "gqa_swa_attend_k8v4_rot_spv.hpp"
+#include "mla_kv_pack_q4_spv.hpp"
+#include "mla_attend_paged_q4_spv.hpp"
+#include "sparse_indexer_scores_spv.hpp"
+#include "iq1_m_gemv_w64_spv.hpp"
 #endif
 
 #include <algorithm>
@@ -63,7 +69,7 @@
 
 namespace {
 
-// v58.0 SUPERNOVA compute shader registry (27 shaders total; compiled at build time, zero committed .spv).
+// v59.0 FRONTIER compute shader registry (31 shaders total; compiled at build time, zero committed .spv).
 [[maybe_unused]] constexpr const char* kVkShaderRegistry[] = {
     "q4_0_gemv", "q8_0_gemv", "bf16_gemv", "f16_gemv",
     "q4_k_gemv", "q6_k_gemv", "iq4_xs_gemv", "q3_k_gemv",
@@ -73,10 +79,12 @@ namespace {
     "argmax", "batch_argmax",
     "ple_combine_norm", "res_norm_chain_scaled",
     "ple_tail_chain", "row_argmax_prob",
-    "kv_write_k8v4_rot", "gqa_swa_attend_k8v4_rot"
+    "kv_write_k8v4_rot", "gqa_swa_attend_k8v4_rot",
+    "mla_kv_pack_q4", "mla_attend_paged_q4",
+    "sparse_indexer_scores", "iq1_m_gemv_w64"
 };
-static_assert(sizeof(kVkShaderRegistry) / sizeof(kVkShaderRegistry[0]) == 27u,
-              "NEXUS v58.0 SUPERNOVA Vulkan plugin must register 27 shaders");
+static_assert(sizeof(kVkShaderRegistry) / sizeof(kVkShaderRegistry[0]) == 31u,
+              "NEXUS v59.0 FRONTIER Vulkan plugin must register 31 shaders");
 
 static void set_err(char* err_buf, uint32_t err_cap, const std::string& msg) noexcept {
     if (!err_buf || err_cap == 0u) return;
@@ -95,6 +103,7 @@ static inline uint64_t vk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept
     if (qtype == 12) return static_cast<uint64_t>(cols / 256u) * 144ull;
     if (qtype == 14) return static_cast<uint64_t>(cols / 256u) * 210ull;
     if (qtype == 23) return static_cast<uint64_t>(cols / 256u) * 136ull;
+    if (qtype == 29) return static_cast<uint64_t>(cols / 256u) * 56ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
     return 0ull;
 }
@@ -105,7 +114,7 @@ static inline bool vk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) {
         return (cols % 32u) == 0u;
     }
-    if (qtype == 11 || qtype == 12 || qtype == 14 || qtype == 23) {
+    if (qtype == 11 || qtype == 12 || qtype == 14 || qtype == 23 || qtype == 29) {
         return cols >= 256u && (cols % 256u) == 0u;
     }
     return false;
@@ -124,6 +133,21 @@ struct VkQuantTensor {
     uint32_t rows = 0u;
     uint32_t cols = 0u;
     VkBuf storage{};
+};
+
+struct VkMoeExpertCache {
+    uint32_t num_slots = 0u;
+    uint32_t H = 0u;
+    uint32_t F = 0u;
+    int32_t gate_up_qtype = 0;
+    int32_t down_qtype = 0;
+    size_t slot_gu_bytes = 0u;
+    size_t slot_down_bytes = 0u;
+    size_t total_bytes = 0u;
+    std::vector<VkBuf> gate_slots;
+    std::vector<VkBuf> up_slots;
+    std::vector<VkBuf> down_slots;
+    std::vector<uint8_t> populated;
 };
 
 struct VkPipe {
@@ -161,11 +185,15 @@ struct VulkanCtx {
     VkPipe p_ple_combine_norm{}, p_res_norm_chain_scaled{};
     VkPipe p_ple_tail_chain{}, p_row_argmax_prob{};
     VkPipe p_kv_write_k8v4_rot{}, p_gqa_swa_attend_k8v4_rot{};
-    VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, scratch_argmax_parts{}, d_e8_lut{};
+    VkPipe p_mla_kv_pack_q4{}, p_mla_attend_paged_q4{};
+    VkPipe p_sparse_indexer_scores{}, p_iq1_m{};
+    VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, scratch_argmax_parts{}, d_e8_lut{}, d_iq1_grid{};
+    VkBuf scratch_gate{}, scratch_up{}, scratch_act{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
     std::unordered_map<uint64_t, VkBuf> bf16_bufs;
     std::unordered_map<uint64_t, VkBuf> u32_bufs;
+    std::unordered_map<uint64_t, VkMoeExpertCache> moe_caches;
 
     void destroy_buf(VkBuf& b) noexcept {
         if (device == VK_NULL_HANDLE) return;
@@ -682,12 +710,22 @@ struct VulkanCtx {
             bf16_bufs.clear();
             for (auto& kv : u32_bufs) destroy_buf(kv.second);
             u32_bufs.clear();
+            for (auto& kv : moe_caches) {
+                for (auto& b : kv.second.gate_slots) destroy_buf(b);
+                for (auto& b : kv.second.up_slots) destroy_buf(b);
+                for (auto& b : kv.second.down_slots) destroy_buf(b);
+            }
+            moe_caches.clear();
             destroy_buf(scratch_x);
             destroy_buf(scratch_y);
             destroy_buf(scratch_x_rot);
             destroy_buf(scratch_ids);
             destroy_buf(scratch_argmax_parts);
+            destroy_buf(scratch_gate);
+            destroy_buf(scratch_up);
+            destroy_buf(scratch_act);
             destroy_buf(d_e8_lut);
+            destroy_buf(d_iq1_grid);
             destroy_pipe(p_q4); destroy_pipe(p_q8); destroy_pipe(p_rms); destroy_pipe(p_silu);
             destroy_pipe(p_add); destroy_pipe(p_fwht); destroy_pipe(p_nxq4); destroy_pipe(p_nxq2);
             destroy_pipe(p_nxq2_e8); destroy_pipe(p_rope); destroy_pipe(p_gqa); destroy_pipe(p_argmax);
@@ -697,6 +735,8 @@ struct VulkanCtx {
             destroy_pipe(p_ple_combine_norm); destroy_pipe(p_res_norm_chain_scaled);
             destroy_pipe(p_ple_tail_chain); destroy_pipe(p_row_argmax_prob);
             destroy_pipe(p_kv_write_k8v4_rot); destroy_pipe(p_gqa_swa_attend_k8v4_rot);
+            destroy_pipe(p_mla_kv_pack_q4); destroy_pipe(p_mla_attend_paged_q4);
+            destroy_pipe(p_sparse_indexer_scores); destroy_pipe(p_iq1_m);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -720,7 +760,10 @@ struct VulkanCtx {
 static uint64_t vk_caps() noexcept {
     uint64_t caps = NEXUS_GPU_CAP_U32_BUF;
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
-    caps |= NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8;
+    caps |= NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H |
+            NEXUS_GPU_CAP_NXQ2_E8 | NEXUS_GPU_CAP_MLA_PAGED_Q4 |
+            NEXUS_GPU_CAP_SPARSE_INDEXER | NEXUS_GPU_CAP_MOE_EXPERT_CACHE |
+            NEXUS_GPU_CAP_IQ1_M_NATIVE;
 #endif
     return caps;
 }
@@ -811,6 +854,8 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->ensure_scratch(c->scratch_ids, 4096u);
     (void)c->create_device_buf_staged(sizeof(nexus::nxq::kNxq2E8Lut512.e8),
                                       nexus::nxq::kNxq2E8Lut512.e8, c->d_e8_lut);
+    (void)c->create_device_buf_staged(sizeof(nexus::iq::kIq1SGrid),
+                                      nexus::iq::kIq1SGrid, c->d_iq1_grid);
 
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
     (void)c->create_pipe(nexus::vk_spv::k_q4_0_gemv_spv, sizeof(nexus::vk_spv::k_q4_0_gemv_spv), 3u, 16u, c->p_q4);
@@ -840,6 +885,10 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_row_argmax_prob_spv, sizeof(nexus::vk_spv::k_row_argmax_prob_spv), 3u, 16u, c->p_row_argmax_prob);
     (void)c->create_pipe(nexus::vk_spv::k_kv_write_k8v4_rot_spv, sizeof(nexus::vk_spv::k_kv_write_k8v4_rot_spv), 6u, 20u, c->p_kv_write_k8v4_rot);
     (void)c->create_pipe(nexus::vk_spv::k_gqa_swa_attend_k8v4_rot_spv, sizeof(nexus::vk_spv::k_gqa_swa_attend_k8v4_rot_spv), 7u, 36u, c->p_gqa_swa_attend_k8v4_rot);
+    (void)c->create_pipe(nexus::vk_spv::k_mla_kv_pack_q4_spv, sizeof(nexus::vk_spv::k_mla_kv_pack_q4_spv), 3u, 16u, c->p_mla_kv_pack_q4);
+    (void)c->create_pipe(nexus::vk_spv::k_mla_attend_paged_q4_spv, sizeof(nexus::vk_spv::k_mla_attend_paged_q4_spv), 8u, 36u, c->p_mla_attend_paged_q4);
+    (void)c->create_pipe(nexus::vk_spv::k_sparse_indexer_scores_spv, sizeof(nexus::vk_spv::k_sparse_indexer_scores_spv), 4u, 28u, c->p_sparse_indexer_scores);
+    (void)c->create_pipe(nexus::vk_spv::k_iq1_m_gemv_w64_spv, sizeof(nexus::vk_spv::k_iq1_m_gemv_w64_spv), 4u, 16u, c->p_iq1_m);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {
@@ -1007,6 +1056,10 @@ static bool vk_dispatch_quant_locked(VulkanCtx* c, const VkQuantTensor& qt, cons
     else if (qt.qtype == 12) ok = c->dispatch3(c->p_q4k, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 14) ok = c->dispatch3(c->p_q6k, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 23) ok = c->dispatch3(c->p_iq4xs, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 29) {
+        const VkBuf* bs[4]{&qt.storage, x_use, &by, &c->d_iq1_grid};
+        ok = c->dispatch_n(c->p_iq1_m, bs, 4u, pc, sizeof(pc), N, M, 1u);
+    }
     else if (qt.qtype == 30) ok = c->dispatch3(c->p_bf16, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 40) ok = c->dispatch3(c->p_nxq4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 41) ok = c->dispatch3(c->p_nxq2, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
@@ -1122,6 +1175,302 @@ static int32_t vk_argmax_rows_dev(void* r, uint64_t dlogits, uint32_t M, uint32_
     const VkBuf* bs[2]{&il->second, &c->scratch_ids};
     if (!c->dispatch_n(c->p_argmax, bs, 2u, pc, sizeof(pc), M, 1u, 1u)) return 0;
     std::memcpy(out_ids, c->scratch_ids.mapped, static_cast<size_t>(M) * sizeof(int32_t));
+    return 1;
+}
+
+static int32_t vk_mla_kv_pack_q4(void* r, uint64_t d_ckv_in, uint64_t d_slab_q4,
+                                 uint64_t d_slot_mapping, uint32_t M, uint32_t d_latent,
+                                 uint32_t page_size, uint32_t slab_stride_bytes,
+                                 char* e, uint32_t ec) {
+    (void)page_size;
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || d_latent == 0u || (d_latent & 31u) != 0u) {
+        set_err(e, ec, "Vulkan mla_kv_pack_q4: invalid args");
+        return 0;
+    }
+    const uint32_t n_blk = d_latent >> 5u;
+    const uint32_t min_stride = n_blk * 18u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) {
+        set_err(e, ec, "Vulkan mla_kv_pack_q4: slab_stride_bytes too small");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ic = c->f32_bufs.find(d_ckv_in);
+    auto is = c->u32_bufs.find(d_slab_q4);
+    if (!c->ready || c->p_mla_kv_pack_q4.pipe == VK_NULL_HANDLE ||
+        ic == c->f32_bufs.end() || is == c->u32_bufs.end()) {
+        return vk_unimpl(e, ec, "mla_kv_pack_q4");
+    }
+    if (ic->second.bytes < static_cast<size_t>(M) * d_latent * sizeof(float)) {
+        set_err(e, ec, "Vulkan mla_kv_pack_q4: input buffer too small");
+        return 0;
+    }
+    const bool has_sm = (d_slot_mapping != 0ull);
+    const VkBuf* sm_buf = &is->second;
+    if (has_sm) {
+        auto im = c->u32_bufs.find(d_slot_mapping);
+        if (im == c->u32_bufs.end() || im->second.bytes < static_cast<size_t>(M) * sizeof(uint32_t)) {
+            set_err(e, ec, "Vulkan mla_kv_pack_q4: invalid slot_mapping");
+            return 0;
+        }
+        sm_buf = &im->second;
+    } else if (is->second.bytes < static_cast<size_t>(M) * stride) {
+        set_err(e, ec, "Vulkan mla_kv_pack_q4: slab buffer too small");
+        return 0;
+    }
+    const uint32_t pc[4]{M, d_latent, stride, has_sm ? 1u : 0u};
+    const VkBuf* bs[3]{&ic->second, sm_buf, &is->second};
+    if (!c->dispatch_n(c->p_mla_kv_pack_q4, bs, 3u, pc, sizeof(pc), n_blk, M, 1u)) {
+        set_err(e, ec, "Vulkan mla_kv_pack_q4 dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_mla_attend_paged_q4(void* r, uint64_t d_q_nope, uint64_t d_q_pe,
+                                      uint64_t d_slab_q4, uint64_t d_kpe,
+                                      uint64_t d_block_table, uint64_t d_seq_lens,
+                                      uint64_t d_out, uint32_t M, uint32_t n_heads,
+                                      uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                      uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                      float scale, uint64_t d_tree_mask, int32_t io_bf16,
+                                      char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || n_heads == 0u || d_latent == 0u || (d_latent & 31u) != 0u ||
+        d_latent > 1024u || page_size == 0u) {
+        set_err(e, ec, "Vulkan mla_attend_paged_q4: invalid args");
+        return 0;
+    }
+    const uint32_t min_stride = (d_latent >> 5u) * 18u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) {
+        set_err(e, ec, "Vulkan mla_attend_paged_q4: slab_stride_bytes too small");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iqn = c->f32_bufs.find(d_q_nope);
+    auto islab = c->u32_bufs.find(d_slab_q4);
+    auto iout = c->f32_bufs.find(d_out);
+    if (!c->ready || c->p_mla_attend_paged_q4.pipe == VK_NULL_HANDLE ||
+        iqn == c->f32_bufs.end() || islab == c->u32_bufs.end() || iout == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "mla_attend_paged_q4");
+    }
+    const VkBuf* b_qp = &iqn->second;
+    const VkBuf* b_kp = &iqn->second;
+    if (d_rope > 0u) {
+        auto iqp = c->f32_bufs.find(d_q_pe);
+        auto ikp = c->f32_bufs.find(d_kpe);
+        if (iqp == c->f32_bufs.end() || ikp == c->f32_bufs.end()) {
+            set_err(e, ec, "Vulkan mla_attend_paged_q4: missing q_pe/kpe");
+            return 0;
+        }
+        b_qp = &iqp->second;
+        b_kp = &ikp->second;
+    }
+    const bool has_bt = (d_block_table != 0ull && c->u32_bufs.count(d_block_table) != 0u);
+    const bool has_sl = (d_seq_lens != 0ull && c->u32_bufs.count(d_seq_lens) != 0u);
+    const bool has_tm = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask) != 0u);
+    const VkBuf* b_bt = has_bt ? &c->u32_bufs[d_block_table] : &islab->second;
+    const VkBuf* b_sl = has_sl ? &c->u32_bufs[d_seq_lens] : &islab->second;
+    const VkBuf* b_tm = has_tm ? &c->u32_bufs[d_tree_mask] : &islab->second;
+    const uint32_t flags = (has_bt ? 1u : 0u) | (has_sl ? 2u : 0u) | (has_tm ? 4u : 0u) | (io_bf16 ? 8u : 0u);
+    struct PushParams {
+        uint32_t M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, slab_stride_bytes;
+        float scale;
+        uint32_t flags;
+    } pc{M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, stride, scale, flags};
+    static_assert(sizeof(PushParams) == 36u, "mla_attend_paged_q4 push constants must be 36 bytes");
+    const VkBuf* bs[8]{&iqn->second, b_qp, &islab->second, b_kp, b_bt, b_sl, b_tm, &iout->second};
+    if (!c->dispatch_n(c->p_mla_attend_paged_q4, bs, 8u, &pc, sizeof(pc), n_heads, M, 1u)) {
+        set_err(e, ec, "Vulkan mla_attend_paged_q4 dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_sparse_indexer_scores(void* r, uint64_t d_q_idx, uint64_t d_k_idx,
+                                        uint64_t d_weights, uint64_t d_scores,
+                                        uint32_t M, uint32_t n_idx_heads, uint32_t d_idx,
+                                        uint32_t kv_len, uint32_t seq_offset, float scale,
+                                        int32_t causal, char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || n_idx_heads == 0u || d_idx == 0u || kv_len == 0u) {
+        set_err(e, ec, "Vulkan sparse_indexer_scores: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q_idx);
+    auto ik = c->f32_bufs.find(d_k_idx);
+    auto iw = c->f32_bufs.find(d_weights);
+    auto isc = c->f32_bufs.find(d_scores);
+    if (!c->ready || c->p_sparse_indexer_scores.pipe == VK_NULL_HANDLE ||
+        iq == c->f32_bufs.end() || ik == c->f32_bufs.end() ||
+        iw == c->f32_bufs.end() || isc == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "sparse_indexer_scores");
+    }
+    if (iq->second.bytes < static_cast<size_t>(M) * n_idx_heads * d_idx * sizeof(float) ||
+        ik->second.bytes < static_cast<size_t>(kv_len) * d_idx * sizeof(float) ||
+        iw->second.bytes < static_cast<size_t>(M) * n_idx_heads * sizeof(float) ||
+        isc->second.bytes < static_cast<size_t>(M) * kv_len * sizeof(float)) {
+        set_err(e, ec, "Vulkan sparse_indexer_scores: buffer too small");
+        return 0;
+    }
+    struct PushParams {
+        uint32_t M, n_idx_heads, d_idx, kv_len, seq_offset;
+        float scale;
+        uint32_t causal;
+    } pc{M, n_idx_heads, d_idx, kv_len, seq_offset, scale, causal ? 1u : 0u};
+    static_assert(sizeof(PushParams) == 28u, "sparse_indexer_scores push constants must be 28 bytes");
+    const VkBuf* bs[4]{&iq->second, &ik->second, &iw->second, &isc->second};
+    if (!c->dispatch_n(c->p_sparse_indexer_scores, bs, 4u, &pc, sizeof(pc), (kv_len + 3u) / 4u, M, 1u)) {
+        set_err(e, ec, "Vulkan sparse_indexer_scores dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_moe_expert_cache_init(void* r, uint64_t cache_id, uint32_t num_slots,
+                                        uint32_t H, uint32_t F, int32_t gate_up_qtype,
+                                        int32_t down_qtype, uint64_t slot_bytes_hint,
+                                        char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || cache_id == 0ull || num_slots == 0u || H == 0u || F == 0u ||
+        (H & 31u) != 0u || (F & 31u) != 0u ||
+        (gate_up_qtype != 2 && gate_up_qtype != 8) ||
+        (down_qtype != 2 && down_qtype != 8)) {
+        set_err(e, ec, "Vulkan moe_expert_cache_init: invalid args");
+        return 0;
+    }
+    const size_t min_gu = static_cast<size_t>(F) * static_cast<size_t>(vk_quant_row_bytes(gate_up_qtype, H));
+    const size_t min_dn = static_cast<size_t>(H) * static_cast<size_t>(vk_quant_row_bytes(down_qtype, F));
+    const size_t slot_gu = (slot_bytes_hint >= min_gu) ? static_cast<size_t>(slot_bytes_hint) : min_gu;
+    const size_t slot_dn = (slot_bytes_hint >= min_dn) ? static_cast<size_t>(slot_bytes_hint) : min_dn;
+    const size_t total = (slot_gu * 2u + slot_dn) * static_cast<size_t>(num_slots);
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (!c->ready) { set_err(e, ec, "Vulkan backend not initialized"); return 0; }
+    uint64_t old_b = 0ull;
+    auto old = c->moe_caches.find(cache_id);
+    if (old != c->moe_caches.end()) old_b = old->second.total_bytes;
+    const uint64_t net = (c->vram_used >= old_b) ? (c->vram_used - old_b) : 0ull;
+    if (net + total > c->vram_budget) {
+        set_err(e, ec, "Vulkan moe_expert_cache_init: VRAM budget exceeded");
+        return 0;
+    }
+    VkMoeExpertCache mc{};
+    mc.num_slots = num_slots;
+    mc.H = H;
+    mc.F = F;
+    mc.gate_up_qtype = gate_up_qtype;
+    mc.down_qtype = down_qtype;
+    mc.slot_gu_bytes = slot_gu;
+    mc.slot_down_bytes = slot_dn;
+    mc.total_bytes = total;
+    mc.gate_slots.resize(num_slots);
+    mc.up_slots.resize(num_slots);
+    mc.down_slots.resize(num_slots);
+    mc.populated.assign(num_slots, 0u);
+    bool ok = true;
+    for (uint32_t s = 0u; s < num_slots && ok; ++s) {
+        ok = c->create_host_buf(slot_gu, nullptr, mc.gate_slots[s]) &&
+             c->create_host_buf(slot_gu, nullptr, mc.up_slots[s]) &&
+             c->create_host_buf(slot_dn, nullptr, mc.down_slots[s]);
+    }
+    if (!ok) {
+        for (auto& b : mc.gate_slots) c->destroy_buf(b);
+        for (auto& b : mc.up_slots) c->destroy_buf(b);
+        for (auto& b : mc.down_slots) c->destroy_buf(b);
+        set_err(e, ec, "Vulkan moe_expert_cache_init: buffer alloc failed");
+        return 0;
+    }
+    if (old != c->moe_caches.end()) {
+        for (auto& b : old->second.gate_slots) c->destroy_buf(b);
+        for (auto& b : old->second.up_slots) c->destroy_buf(b);
+        for (auto& b : old->second.down_slots) c->destroy_buf(b);
+        c->moe_caches.erase(old);
+    }
+    c->moe_caches.emplace(cache_id, std::move(mc));
+    c->vram_used = net + total;
+    return 1;
+}
+
+static int32_t vk_moe_expert_exec_slot(void* r, uint64_t cache_id, uint32_t slot_idx,
+                                       uint64_t d_x, uint64_t d_y, uint32_t H, uint32_t F,
+                                       int32_t act_kind, int32_t add_to_y, float route_weight,
+                                       const uint8_t* opt_gate, uint64_t opt_gate_bytes,
+                                       const uint8_t* opt_up, uint64_t opt_up_bytes,
+                                       const uint8_t* opt_down, uint64_t opt_down_bytes,
+                                       char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c) return 0;
+    if (act_kind != 0) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot supports act_kind=0 (SwiGLU) only");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ic = c->moe_caches.find(cache_id);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || ic == c->moe_caches.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot: missing cache or buffer");
+        return 0;
+    }
+    auto& mc = ic->second;
+    if (slot_idx >= mc.num_slots || H != mc.H || F != mc.F) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot: slot or shape mismatch");
+        return 0;
+    }
+    if (opt_gate || opt_up || opt_down) {
+        if (!opt_gate || !opt_up || !opt_down) {
+            set_err(e, ec, "Vulkan moe_expert_exec_slot: partial host weight upload rejected");
+            return 0;
+        }
+        const size_t min_gu = static_cast<size_t>(F) * static_cast<size_t>(vk_quant_row_bytes(mc.gate_up_qtype, H));
+        const size_t min_dn = static_cast<size_t>(H) * static_cast<size_t>(vk_quant_row_bytes(mc.down_qtype, F));
+        if (opt_gate_bytes < min_gu || opt_up_bytes < min_gu || opt_down_bytes < min_dn ||
+            min_gu > mc.slot_gu_bytes || min_dn > mc.slot_down_bytes) {
+            set_err(e, ec, "Vulkan moe_expert_exec_slot: host weight size mismatch");
+            return 0;
+        }
+        std::memcpy(mc.gate_slots[slot_idx].mapped, opt_gate, min_gu);
+        std::memcpy(mc.up_slots[slot_idx].mapped, opt_up, min_gu);
+        std::memcpy(mc.down_slots[slot_idx].mapped, opt_down, min_dn);
+        mc.populated[slot_idx] = 1u;
+    } else if (!mc.populated[slot_idx]) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot: slot not populated");
+        return 0;
+    }
+    const VkPipe& p_gu = (mc.gate_up_qtype == 2) ? c->p_q4 : c->p_q8;
+    const VkPipe& p_dn = (mc.down_qtype == 2) ? c->p_q4 : c->p_q8;
+    if (p_gu.pipe == VK_NULL_HANDLE || p_dn.pipe == VK_NULL_HANDLE || c->p_silu.pipe == VK_NULL_HANDLE) {
+        return vk_unimpl(e, ec, "moe_expert_exec_slot");
+    }
+    const size_t f_b = static_cast<size_t>(F) * sizeof(float);
+    const size_t h_b = static_cast<size_t>(H) * sizeof(float);
+    if (!c->ensure_scratch(c->scratch_gate, f_b) ||
+        !c->ensure_scratch(c->scratch_up, f_b) ||
+        !c->ensure_scratch(c->scratch_act, f_b) ||
+        !c->ensure_scratch(c->scratch_y, h_b)) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot: scratch alloc failed");
+        return 0;
+    }
+    const uint32_t pc_gu[4]{1u, F, H, 0u};
+    const uint32_t pc_dn[4]{1u, H, F, 0u};
+    if (!c->dispatch3(p_gu, mc.gate_slots[slot_idx], ix->second, c->scratch_gate, pc_gu, sizeof(pc_gu), F, 1u, 1u) ||
+        !c->dispatch3(p_gu, mc.up_slots[slot_idx], ix->second, c->scratch_up, pc_gu, sizeof(pc_gu), F, 1u, 1u) ||
+        !c->dispatch3(c->p_silu, c->scratch_gate, c->scratch_up, c->scratch_act, &F, sizeof(F), (F + 127u) / 128u, 1u, 1u) ||
+        !c->dispatch3(p_dn, mc.down_slots[slot_idx], c->scratch_act, c->scratch_y, pc_dn, sizeof(pc_dn), H, 1u, 1u)) {
+        set_err(e, ec, "Vulkan moe_expert_exec_slot: dispatch failed");
+        return 0;
+    }
+    const auto* src = static_cast<const float*>(c->scratch_y.mapped);
+    auto* dst = static_cast<float*>(iy->second.mapped);
+    if (add_to_y) {
+        for (uint32_t h = 0u; h < H; ++h) dst[h] += src[h] * route_weight;
+    } else {
+        for (uint32_t h = 0u; h < H; ++h) dst[h] = src[h] * route_weight;
+    }
+    c->gemm_calls++;
     return 1;
 }
 
@@ -1245,6 +1594,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.silu_mul_dev = vk_silu_mul_dev;
     vt3.add_inplace_dev = vk_add_inplace_dev;
     vt3.argmax_rows_dev = vk_argmax_rows_dev;
+    vt3.mla_kv_pack_q4 = vk_mla_kv_pack_q4;
+    vt3.mla_attend_paged_q4 = vk_mla_attend_paged_q4;
+    vt3.sparse_indexer_scores = vk_sparse_indexer_scores;
+    vt3.moe_expert_cache_init = vk_moe_expert_cache_init;
+    vt3.moe_expert_exec_slot = vk_moe_expert_exec_slot;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

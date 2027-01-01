@@ -1,9 +1,9 @@
-"""NEXUS v58.0 SUPERNOVA — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v59.0 FRONTIER — Direct C++20 Native Streaming Chat Backend.
 
-Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional GPU V5/V4/V3/V2/V1
-hooks (`NexusStreamGpuHooksV5C` / `V4C` / `V3C` / `V2C` / `C`) behind an async, thread-safe
-interface matching `nexus.api.server` (`generate_chat`, `generate_stream`,
-`embed`, `rerank`, `stats`, `close`).
+Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional `NativeVisionMmproj`
++ optional GPU V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV6C` .. `C`) behind
+an async, thread-safe interface matching `nexus.api.server` (`generate_chat`,
+`generate_stream`, `embed`, `rerank`, `stats`, `close`).
 
 Key features:
   - Opens `.gguf`, `.safetensors`, `.safetensors.index.json`, or HF directories.
@@ -44,6 +44,7 @@ from ..native_ffi import (
     NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR,
     NativeStreamingRuntime,
     NativeTokenizer,
+    NativeVisionMmproj,
     NexusCancelledError,
     NexusCloudHandle,
     _resolve_embed_pooling_mode,
@@ -53,12 +54,19 @@ from ..native_ffi import (
     _stream_gpu_stats_v5_to_dict,
     _stream_gpu_stats_v6_to_dict,
     _stream_gpu_stats_v7_to_dict,
+    _stream_gpu_stats_v8_to_dict,
     cloud_available,
     load_cloud_lib,
     load_core_lib,
     make_stream_gpu_hooks_v4,
     make_stream_gpu_hooks_v5,
+    make_stream_gpu_hooks_v6,
     streaming_runtime_extract_embedding_f32,
+)
+from .tool_parser import (
+    StreamingToolCallState,
+    parse_tool_calls_universal,
+    split_thinking_blocks,
 )
 from .format_bridge import ResolvedModelSource, resolve_native_model_source
 from .prefix_vault import (
@@ -541,6 +549,13 @@ class NativeStreamingBackend:
         format_cache_dir: str | os.PathLike[str] | None = None,
         first_read_max_tokens: int | None = None,
         draft_model_path: str | os.PathLike[str] | None = None,
+        reasoning_loop_recovery: str | None = None,
+        engram_path: str | os.PathLike[str] | None = None,
+        mmproj_path: str | os.PathLike[str] | None = None,
+        vision_mode: str = "cpu",
+        expert_profile_path: str | os.PathLike[str] | None = None,
+        mla_kv_mode: str = "auto",
+        disk_slot_min: int | None = None,
     ) -> None:
         self._closed = False
         self._thread_lock = threading.Lock()
@@ -578,9 +593,31 @@ class NativeStreamingBackend:
         self.use_sanitizer = bool(use_sanitizer)
         self.sanitizer_max_buffer_chars = max(16, int(sanitizer_max_buffer_chars))
 
+        env_dsm = os.environ.get("NEXUS_DISK_SLOT_MIN", "512").strip()
+        try:
+            default_dsm = int(env_dsm) if env_dsm else 512
+        except ValueError:
+            default_dsm = 512
+        self.disk_slot_min: int = max(1, int(disk_slot_min if disk_slot_min is not None else default_dsm))
+        self.mla_kv_mode: str = str(mla_kv_mode or os.environ.get("NEXUS_MLA_KV_MODE", "auto")).strip().lower()
+        self.engram_path: Optional[str] = str(engram_path) if engram_path else (os.environ.get("NEXUS_ENGRAM_PATH", "").strip() or None)
+        self.mmproj_path: Optional[str] = str(mmproj_path) if mmproj_path else (os.environ.get("NEXUS_MMPROJ_PATH", "").strip() or None)
+        self.vision_mode: str = str(vision_mode or os.environ.get("NEXUS_VISION_MODE", "cpu")).strip().lower()
+        self.expert_profile_path: Optional[str] = (
+            str(expert_profile_path)
+            if expert_profile_path
+            else (os.environ.get("NEXUS_EXPERT_PROFILE", "").strip() or None)
+        )
+        eff_recovery = (
+            str(reasoning_loop_recovery).strip().lower()
+            if reasoning_loop_recovery is not None
+            else str(os.environ.get("NEXUS_REASONING_LOOP_RECOVERY", "recover")).strip().lower()
+        )
+        self.reasoning_loop_recovery: str = eff_recovery if eff_recovery in ("stop", "recover", "raise") else "recover"
+
         self.has_degeneration_guard = self.use_guard
         self.degeneration_guard: Optional[DegenerationGuard] = (
-            DegenerationGuard(recovery="stop") if self.use_guard else None
+            DegenerationGuard(recovery=self.reasoning_loop_recovery) if self.use_guard else None
         )
 
         # Telemetry and prefix cache state
@@ -592,10 +629,14 @@ class NativeStreamingBackend:
         self._tokens_generated_total: int = 0
         self._requests_total: int = 0
         self._prefill_cancellations_total: int = 0
+        self._dsml_tool_calls_parsed_total: int = 0
+        self._reasoning_loop_recoveries_total: int = 0
+        self._last_cached_tokens: int = 0
         self._active_cancel_event: Optional[threading.Event] = None
         self._last_ttft_ms: float = 0.0
         self._last_tok_per_s: float = 0.0
 
+        self._gpu_v6_attached: bool = False
         self._gpu_v5_attached: bool = False
         self._gpu_v4_attached: bool = False
         self._gpu_v3_attached: bool = False
@@ -608,6 +649,9 @@ class NativeStreamingBackend:
         self._cloud: Optional[NexusCloudHandle] = None
         self._rt: Optional[NativeStreamingRuntime] = None
         self._tok: Optional[NativeTokenizer] = None
+        self._mmproj: Optional[NativeVisionMmproj] = None
+        self.has_vision: bool = False
+        self.modalities: list[str] = ["text"]
         self._json_vocab_cache: Optional[dict[str, Any]] = None
         self._json_vocab_cache_ready: bool = False
         self.draft_model_path: Optional[str] = (
@@ -680,6 +724,37 @@ class NativeStreamingBackend:
             else:
                 self._tok = NativeTokenizer.load_hf_json(tok_src)
 
+            # v59.0 FRONTIER optional direct-IO Engram, expert profile, and mmproj vision
+            if self._rt is not None and self.engram_path:
+                try:
+                    self._rt.attach_engram_source(self.engram_path, direct_io=True)
+                except Exception:
+                    pass
+            if self._rt is not None and self.expert_profile_path and Path(self.expert_profile_path).is_file():
+                try:
+                    self._rt.load_expert_profile(self.expert_profile_path)
+                except Exception:
+                    pass
+            if self.mmproj_path:
+                mm_p = Path(self.mmproj_path)
+                if mm_p.is_file():
+                    self.modalities = ["text", "image"]
+                    try:
+                        mm_vram_b = (
+                            0
+                            if self.vision_mode == "cpu"
+                            else max(0, target_vram_mb * 1024 * 1024 // 4)
+                        )
+                        self._mmproj = NativeVisionMmproj.open(
+                            mm_p,
+                            vision_mode=self.vision_mode,
+                            vram_budget_bytes=mm_vram_b,
+                        )
+                        self.has_vision = True
+                    except Exception:
+                        self._mmproj = None
+                        self.has_vision = False
+
             if attempt_gpu:
                 self._try_attach_gpu(
                     endpoint=gpu_endpoint,
@@ -708,6 +783,11 @@ class NativeStreamingBackend:
                         format_cache_dir=format_cache_dir,
                         draft_model_path=None,
                     )
+                    if self._rt is not None and getattr(self._draft_backend, "_rt", None) is not None:
+                        try:
+                            self._rt.attach_companion_draft(self._draft_backend._rt)
+                        except Exception:
+                            pass
                     self._spec_runner = SpeculativePairRunner(
                         target_backend=self,
                         draft_backend=self._draft_backend,
@@ -779,6 +859,42 @@ class NativeStreamingBackend:
         cloud: Optional[NexusCloudHandle] = None
         try:
             cloud = NexusCloudHandle(endpoints=endpoint)
+            if (
+                hasattr(cloud, "fill_stream_gpu_hooks_v3")
+                and getattr(self._rt, "_fn_attach_gpu_v6", None) is not None
+                and getattr(cloud, "has_gpu_v6", False)
+            ):
+                try:
+                    hooks_v3 = cloud.fill_stream_gpu_hooks_v3(vram_budget_bytes, stream_vram_cap_bytes)
+                    hooks_v4 = make_stream_gpu_hooks_v4(cloud)
+                    hooks_v5 = make_stream_gpu_hooks_v5(cloud)
+                    hooks_v6 = make_stream_gpu_hooks_v6(cloud)
+                    if hooks_v3 is not None and hooks_v6 is not None:
+                        self._rt.attach_gpu_v6(
+                            hooks_v3.v2.base,
+                            hooks_v3.v2,
+                            hooks_v3,
+                            hooks_v4,
+                            hooks_v5,
+                            hooks_v6,
+                            cloud_owner=cloud,
+                        )
+                        self._cloud = cloud
+                        self._gpu_v6_attached = True
+                        self._gpu_v5_attached = False
+                        self._gpu_v4_attached = False
+                        self._gpu_v3_attached = False
+                        self._gpu_v2_attached = False
+                        self._gpu_v1_attached = False
+                        self._gpu_hook_tier = "v6"
+                        self._gpu_flags = int(hooks_v3.v2.flags)
+                        self._uma_zero_copy = bool(
+                            self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                        )
+                        self._min_gpu_m = max(1, int(hooks_v3.v2.min_gpu_m))
+                        return
+                except Exception:
+                    pass
             if (
                 hasattr(cloud, "fill_stream_gpu_hooks_v3")
                 and getattr(self._rt, "_fn_attach_gpu_v5", None) is not None
@@ -927,11 +1043,18 @@ class NativeStreamingBackend:
         add_generation_prompt: bool = True,
         tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         norm_msgs = [
             {"role": str(m.get("role", "user")), "content": _flatten_content(m.get("content", ""))}
             for m in messages
         ]
+        eff_think = enable_thinking
+        eff_r = str(reasoning_effort).strip().lower() if reasoning_effort is not None else None
+        if eff_r in ("none", "off", "disabled"):
+            eff_think = False
+        elif eff_think is None and os.environ.get("NEXUS_DEFAULT_THINKING", "").strip().lower() in ("off", "false", "0", "none"):
+            eff_think = False
         if self._jinja_tmpl is not None:
             render_kw: dict[str, Any] = {
                 "messages": norm_msgs,
@@ -939,8 +1062,10 @@ class NativeStreamingBackend:
             }
             if tools is not None:
                 render_kw["tools"] = list(tools)
-            if enable_thinking is not None:
-                render_kw["enable_thinking"] = bool(enable_thinking)
+            if eff_think is not None:
+                render_kw["enable_thinking"] = bool(eff_think)
+            if eff_r is not None:
+                render_kw["reasoning_effort"] = eff_r
             try:
                 return str(self._jinja_tmpl.render(**render_kw))
             except TypeError:
@@ -958,7 +1083,10 @@ class NativeStreamingBackend:
         if self._has_chatml:
             parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in norm_msgs]
             if add_generation_prompt:
-                parts.append("<|im_start|>assistant\n")
+                if eff_think is False:
+                    parts.append("<|im_start|>assistant\n<think>\n\n</think>\n")
+                else:
+                    parts.append("<|im_start|>assistant\n")
             return "".join(parts)
         parts = [f"{m['role']}: {m['content']}\n" for m in norm_msgs]
         if add_generation_prompt:
@@ -2058,6 +2186,28 @@ class NativeStreamingBackend:
                             stopped_early = True
                             finish_reason = "guard"
                             break
+                        if getattr(gv, "recovered", False):
+                            self._reasoning_loop_recoveries_total += 1
+                            inject = str(getattr(gv, "inject_text", "") or "\n</think>\n")
+                            if inject:
+                                yield inject
+                            if step + 1 >= eff_max_new:
+                                finish_reason = "length"
+                                break
+                            if len(prompt_ids) + len(generated_ids) >= self.max_seq_len:
+                                finish_reason = "length"
+                                break
+                            try:
+                                last_logits = await asyncio.to_thread(self._step_decode_sync, next_tok)
+                            except (asyncio.CancelledError, GeneratorExit):
+                                eff_cancel.set()
+                                if self._rt is not None:
+                                    try:
+                                        self._rt.set_cancel(True)
+                                    except Exception:
+                                        pass
+                                raise
+                            continue
 
                     if stops and clean_piece:
                         pending_stop_buf += clean_piece
@@ -2185,38 +2335,95 @@ class NativeStreamingBackend:
         cancel_event: Optional[threading.Event] = None,
         tools: Sequence[Mapping[str, Any]] | None = None,
         enable_thinking: bool | None = None,
+        reasoning_effort: str | None = None,
+        thinking: Mapping[str, Any] | None = None,
+        reasoning_loop_recovery: str | None = None,
         response_format: Mapping[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Generate a complete chat response by consuming `_generate_stream_impl`."""
+        """Generate a complete chat response with universal DSML/XML tool parsing & thinking split."""
         del kwargs
+        eff_think = enable_thinking
+        think_budget: int | None = None
+        if isinstance(thinking, Mapping):
+            t_type = str(thinking.get("type", "")).strip().lower()
+            if t_type == "enabled":
+                eff_think = True
+                if thinking.get("budget_tokens") is not None:
+                    try:
+                        think_budget = max(1, int(thinking["budget_tokens"]))
+                    except (TypeError, ValueError):
+                        think_budget = None
+            elif t_type == "disabled":
+                eff_think = False
+        eff_r = str(reasoning_effort).strip().lower() if reasoning_effort is not None else None
+        if eff_r in ("none", "off", "disabled"):
+            eff_think = False
+        elif eff_think is None and os.environ.get("NEXUS_DEFAULT_THINKING", "").strip().lower() in ("off", "false", "0", "none"):
+            eff_think = False
+
+        # Reserve answer room when thinking budget is active so reasoning never starves output.
+        eff_max_tokens = max(1, int(max_tokens))
+        if think_budget is not None and eff_max_tokens > 32:
+            answer_room = min(max(16, eff_max_tokens // 4), 256)
+            think_budget = min(think_budget, max(16, eff_max_tokens - answer_room))
+
+        prev_recovery = None
+        if reasoning_loop_recovery is not None and self.degeneration_guard is not None:
+            cand_rec = str(reasoning_loop_recovery).strip().lower()
+            if cand_rec in ("stop", "recover", "raise"):
+                prev_recovery = self.degeneration_guard.recovery
+                self.degeneration_guard.recovery = cand_rec
+
         parts: list[str] = []
         meta: dict[str, Any] = {}
-        async for delta in self._generate_stream_impl(
-            messages,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            top_k=top_k,
-            top_p=top_p,
-            min_p=min_p,
-            repetition_penalty=repetition_penalty,
-            seed=seed,
-            stop=stop,
-            cancel_event=cancel_event,
-            tools=tools,
-            enable_thinking=enable_thinking,
-            response_format=response_format,
-            meta_out=meta,
-        ):
-            parts.append(delta)
+        try:
+            async for delta in self._generate_stream_impl(
+                messages,
+                max_tokens=eff_max_tokens,
+                temperature=temperature,
+                top_k=top_k,
+                top_p=top_p,
+                min_p=min_p,
+                repetition_penalty=repetition_penalty,
+                seed=seed,
+                stop=stop,
+                cancel_event=cancel_event,
+                tools=tools,
+                enable_thinking=eff_think,
+                response_format=response_format,
+                meta_out=meta,
+            ):
+                parts.append(delta)
+        finally:
+            if prev_recovery is not None and self.degeneration_guard is not None:
+                self.degeneration_guard.recovery = prev_recovery
+
+        raw_text = "".join(parts)
+        visible_text, reasoning_text = split_thinking_blocks(raw_text)
+        if eff_think is False:
+            reasoning_text = ""
+        reasoning_toks = len(reasoning_text.split()) if reasoning_text else 0
+        tool_calls: list[dict[str, Any]] = []
+        if tools or "DSML" in visible_text or "<tool_call>" in visible_text:
+            visible_text, tool_calls = parse_tool_calls_universal(visible_text, strip_thinking=True)
+            if tool_calls:
+                self._dsml_tool_calls_parsed_total += len(tool_calls)
+
         tok_ids = list(meta.get("token_ids", ()))
+        finish_reason = str(meta.get("finish_reason", "stop"))
+        if tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
         return {
-            "text": "".join(parts),
+            "text": visible_text,
+            "reasoning_content": reasoning_text,
+            "reasoning_tokens": int(reasoning_toks),
+            "cached_tokens": int(meta.get("cached_tokens", self._last_cached_tokens)),
             "token_ids": tok_ids,
             "tokens_generated": int(meta.get("tokens_generated", len(tok_ids))),
             "prompt_tokens": int(meta.get("prompt_tokens", 0)),
-            "finish_reason": str(meta.get("finish_reason", "stop")),
-            "tool_calls": [],
+            "finish_reason": finish_reason,
+            "tool_calls": tool_calls,
             "stats": self.stats(),
         }
 
@@ -2283,6 +2490,24 @@ class NativeStreamingBackend:
                     v6_base = _stream_gpu_stats_v6_to_dict(None)
             return _stream_gpu_stats_v7_to_dict(None, v6_base=v6_base)
 
+    def gpu_stats_v8(self) -> dict[str, Any]:
+        """Read v59.0 GPU V8 telemetry with graceful fallback to V7 counters."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return _stream_gpu_stats_v8_to_dict(None)
+            if callable(getattr(self._rt, "gpu_stats_v8", None)):
+                try:
+                    return self._rt.gpu_stats_v8()
+                except Exception:
+                    pass
+            v7_base: dict[str, Any] = _stream_gpu_stats_v7_to_dict(None)
+            if callable(getattr(self._rt, "get_gpu_stats_v7", None)):
+                try:
+                    v7_base = self._rt.get_gpu_stats_v7()
+                except Exception:
+                    v7_base = _stream_gpu_stats_v7_to_dict(None)
+            return _stream_gpu_stats_v8_to_dict(None, v7_base=v7_base)
+
     def stats(self) -> dict[str, Any]:
         with self._thread_lock:
             rt_stats: dict[str, Any] = {}
@@ -2292,6 +2517,7 @@ class NativeStreamingBackend:
             gpu_v5: dict[str, Any] = _stream_gpu_stats_v5_to_dict(None, v4_base=gpu_v4)
             gpu_v6: dict[str, Any] = _stream_gpu_stats_v6_to_dict(None, v5_base=gpu_v5)
             gpu_v7: dict[str, Any] = _stream_gpu_stats_v7_to_dict(None, v6_base=gpu_v6)
+            gpu_v8: dict[str, Any] = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
             if not self._closed and self._rt is not None:
                 try:
                     rt_stats = self._rt.get_stats()
@@ -2336,7 +2562,14 @@ class NativeStreamingBackend:
                         gpu_v7 = _stream_gpu_stats_v7_to_dict(None, v6_base=gpu_v6)
                 else:
                     gpu_v7 = _stream_gpu_stats_v7_to_dict(None, v6_base=gpu_v6)
-                if self._gpu_v3_attached or self._gpu_v4_attached or self._gpu_v5_attached:
+                if callable(getattr(self._rt, "gpu_stats_v8", None)):
+                    try:
+                        gpu_v8 = self._rt.gpu_stats_v8()
+                    except Exception:
+                        gpu_v8 = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
+                else:
+                    gpu_v8 = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
+                if self._gpu_v3_attached or self._gpu_v4_attached or self._gpu_v5_attached or self._gpu_v6_attached:
                     gpu_v2 = {k: int(gpu_v3.get(k, 0)) for k in gpu_v2}
 
             dm_stats = self._doc_memory.stats()
@@ -2352,7 +2585,7 @@ class NativeStreamingBackend:
             )
 
             resident_graph = {
-                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5"),
+                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5", "v6"),
                 "layers": int(gpu_v3.get("resident_graph_layers", 0)),
                 "calls": int(gpu_v3.get("resident_graph_calls", 0)),
                 "syncs_saved": int(gpu_v3.get("resident_syncs_saved", 0)),
@@ -2412,6 +2645,7 @@ class NativeStreamingBackend:
                     "native_format": self._native_format,
                     "format_from_cache": bool(self._format_from_cache),
                     "gpu_hook_tier": self._gpu_hook_tier,
+                    "gpu_v6_attached": bool(self._gpu_v6_attached),
                     "gpu_v5_attached": bool(self._gpu_v5_attached),
                     "gpu_v4_attached": bool(self._gpu_v4_attached),
                     "gpu_v3_attached": bool(self._gpu_v3_attached),
@@ -2442,6 +2676,25 @@ class NativeStreamingBackend:
                     "gpu_stats_v5": dict(gpu_v5),
                     "gpu_stats_v6": dict(gpu_v6),
                     "gpu_stats_v7": dict(gpu_v7),
+                    "gpu_stats_v8": dict(gpu_v8),
+                    "mla_kv_mode": int(gpu_v8.get("mla_kv_mode", 0)),
+                    "mla_kv_bytes_allocated": int(gpu_v8.get("mla_kv_bytes_allocated", 0)),
+                    "mla_kv_bytes_saved_vs_fp32": int(gpu_v8.get("mla_kv_bytes_saved_vs_fp32", 0)),
+                    "mla_kv_pages_active": int(gpu_v8.get("mla_kv_pages_active", 0)),
+                    "engram_direct_io_lookups": int(gpu_v8.get("engram_direct_io_lookups", 0)),
+                    "engram_direct_io_bytes_v59": int(gpu_v8.get("engram_direct_io_bytes_v59", 0)),
+                    "engram_ram_saved_bytes_v59": int(gpu_v8.get("engram_ram_saved_bytes_v59", 0)),
+                    "expert_profile_prewarmed_slots": int(gpu_v8.get("expert_profile_prewarmed_slots", 0)),
+                    "companion_draft_proposals": int(gpu_v8.get("companion_draft_proposals", 0)),
+                    "companion_draft_accepted": int(gpu_v8.get("companion_draft_accepted", 0)),
+                    "vision_mmproj_calls": int(gpu_v8.get("vision_mmproj_calls", 0)),
+                    "vision_vram_bytes_used": int(gpu_v8.get("vision_vram_bytes_used", 0)),
+                    "dsml_tool_calls_parsed_total": int(self._dsml_tool_calls_parsed_total),
+                    "reasoning_loop_recoveries_total": int(self._reasoning_loop_recoveries_total),
+                    "has_vision": bool(self.has_vision),
+                    "modalities": list(self.modalities),
+                    "disk_slot_min": int(self.disk_slot_min),
+                    "reasoning_loop_recovery": str(self.reasoning_loop_recovery),
                     "multi_bus_cpu_stream_calls": int(gpu_v4.get("multi_bus_cpu_stream_calls", 0)),
                     "pcie_bytes_avoided": int(gpu_v4.get("pcie_bytes_avoided", 0)),
                     "mtp_layers_loaded": int(gpu_v4.get("mtp_layers_loaded", 0)),
@@ -2504,21 +2757,37 @@ class NativeStreamingBackend:
             rt = self._rt
             cloud = self._cloud
             tok = self._tok
+            mmproj = self._mmproj
             guard = self.degeneration_guard
+            exp_prof = self.expert_profile_path
             self._spec_runner = None
             self._draft_backend = None
             self._rt = None
             self._cloud = None
             self._tok = None
+            self._mmproj = None
             self.degeneration_guard = None
             self._live_token_ids.clear()
             self._last_logits = None
+            self._gpu_v6_attached = False
             self._gpu_v5_attached = False
             self._gpu_v4_attached = False
             self._gpu_v3_attached = False
             self._gpu_v2_attached = False
             self._gpu_v1_attached = False
             self._gpu_hook_tier = "cpu"
+            self.has_vision = False
+
+        if rt is not None and exp_prof:
+            try:
+                rt.save_expert_profile(exp_prof)
+            except Exception:
+                pass
+        if mmproj is not None:
+            try:
+                mmproj.close()
+            except Exception:
+                pass
 
         if spec is not None:
             try:

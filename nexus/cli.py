@@ -1,10 +1,11 @@
-"""NEXUS v58.0 SUPERNOVA Command-Line Interface.
+"""NEXUS v59.0 FRONTIER Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   bus-probe             Probe RAM, sequential disk, and optional GPU bandwidth.
-  auto-profile <model>  Compute SupernovaAutoProfile (KV/MTP/4-lane partition/roofline).
-  launch <model>        Apply SupernovaAutoProfile env overrides & summarize or serve.
+  auto-profile <model>  Compute SupernovaAutoProfile / FrontierAutoProfile.
+  frontier-profile <m>  Compute FrontierAutoProfile (1M-ctx MLA KV, Engram, vision, draft).
+  launch <model>        Apply FrontierAutoProfile env overrides & summarize or serve.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (GGUF, safetensors, HF dir).
   embed <model_path>    Compute embeddings using NativeStreamingBackend.embed().
@@ -124,6 +125,72 @@ def _format_auto_profile_table(profile_dict: dict[str, Any], target_label: str) 
     return "\n".join(lines)
 
 
+def _add_frontier_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--engram", default="", help="Optional direct-IO Engram lookup shard path")
+    p.add_argument("--mmproj", default="", help="Optional multimodal vision projector (mmproj) path")
+    p.add_argument("--vision-mode", default="cpu", choices=["cpu", "gpu", "auto"], help="Vision projector placement (cpu keeps 0 MiB VRAM)")
+    p.add_argument("--draft-gguf", default="", help="Optional companion draft GGUF model path")
+    p.add_argument("--expert-profile", default="", help="Optional hot-MoE expert routing profile path")
+    p.add_argument("--mla-kv-mode", default="auto", choices=["auto", "fp4", "q8", "fp32"], help="Compressed MLA KV cache mode")
+    p.add_argument("--slots-dir", default="", help="Optional disk KV slot vault directory")
+    p.add_argument("--max-context", type=int, default=0, help="Target max context length in tokens (0 = use --ctx/--max-seq-len)")
+    p.add_argument(
+        "--reasoning-loop-recovery",
+        default="recover",
+        choices=["recover", "stop", "raise"],
+        help="DegenerationGuard policy for reasoning loops",
+    )
+
+
+def _cmd_frontier_profile(args: argparse.Namespace) -> None:
+    from .core.bus_probe import compute_frontier_launch_profile
+
+    target = Path(args.model).expanduser().resolve(strict=False)
+    if not target.exists():
+        print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+        sys.exit(1)
+    ram_mb = int(getattr(args, "ram_mb", 0) or 0)
+    vram_mb = int(getattr(args, "vram_mb", 0) or 0)
+    max_ctx = int(getattr(args, "max_context", 0) or 0)
+    ctx = max(128, max_ctx if max_ctx > 0 else int(getattr(args, "ctx", 1048576) or 1048576))
+    prof = compute_frontier_launch_profile(
+        target,
+        ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
+        vram_budget_bytes=(vram_mb * 1024 * 1024 if vram_mb > 0 else None),
+        context_tokens=ctx,
+        mla_kv_mode=str(getattr(args, "mla_kv_mode", "auto") or "auto"),
+        mmproj_path=str(getattr(args, "mmproj", "") or "").strip() or None,
+        vision_mode=str(getattr(args, "vision_mode", "cpu") or "cpu"),
+        draft_path=str(getattr(args, "draft_gguf", "") or "").strip() or None,
+        expert_profile_path=str(getattr(args, "expert_profile", "") or "").strip() or None,
+    )
+    d = prof.to_dict()
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps({"ok": True, "model_path": str(target), **d}, indent=2))
+    else:
+        rows = [
+            ("Model", str(target)),
+            ("Version", f"{d['version']} {d['codename']}"),
+            ("Backbone / Engram NVMe", f"{d['backbone_bytes']} / {d['engram_nvme_bytes']} B (RAM Engram=0)"),
+            ("Context Tokens", str(d["context_tokens"])),
+            ("MLA KV Mode / Bytes", f"{d['mla_kv_mode']} / {d['mla_kv_bytes_selected']} B (saved {d['mla_kv_bytes_saved_vs_fp32']} B)"),
+            ("Dense Trunk VRAM", f"{d['dense_trunk_vram_bytes']} B"),
+            ("Hot MoE Expert Slots", str(d["hot_moe_expert_slots"])),
+            ("Companion Draft", f"{d['companion_draft_placement']} ({d['companion_draft_path'] or 'none'})"),
+            ("Vision Mode / VRAM", f"{d['vision_mode']} / {d['vision_vram_bytes']} B"),
+            ("Disk Slot Min", str(d["disk_slot_min"])),
+            ("Loop Recovery", str(d["reasoning_loop_recovery"])),
+            ("OOM Warnings", json.dumps(d["oom_warnings"])),
+        ]
+        w_k = max(len(k) for k, _ in rows)
+        sep = "-" * (w_k + 46)
+        lines = [f"{VERSION_LABEL} Frontier Profile", sep]
+        for k, v in rows:
+            lines.append(f"{k:<{w_k}} | {v}")
+        lines.append(sep)
+        print("\n".join(lines))
+
+
 def _cmd_auto_profile(args: argparse.Namespace) -> None:
     from .core.bus_probe import compute_auto_launch_profile
 
@@ -133,7 +200,8 @@ def _cmd_auto_profile(args: argparse.Namespace) -> None:
         sys.exit(1)
     ram_mb = int(getattr(args, "ram_mb", 0) or 0)
     vram_mb = int(getattr(args, "vram_mb", 0) or 0)
-    ctx = max(128, int(getattr(args, "ctx", 4096) or 4096))
+    max_ctx = int(getattr(args, "max_context", 0) or 0)
+    ctx = max(128, max_ctx if max_ctx > 0 else int(getattr(args, "ctx", 4096) or 4096))
     prof = compute_auto_launch_profile(
         target,
         ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
@@ -156,7 +224,8 @@ def _cmd_launch(args: argparse.Namespace) -> None:
         sys.exit(1)
     ram_mb = int(getattr(args, "ram_mb", 0) or 0)
     vram_mb = int(getattr(args, "vram_mb", 0) or 0)
-    ctx = max(128, int(getattr(args, "ctx", 4096) or 4096))
+    max_ctx = int(getattr(args, "max_context", 0) or 0)
+    ctx = max(128, max_ctx if max_ctx > 0 else int(getattr(args, "ctx", 4096) or 4096))
     prof = compute_auto_launch_profile(
         target,
         ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
@@ -186,6 +255,10 @@ def _cmd_launch(args: argparse.Namespace) -> None:
             "k8v4": "nxq2_e8_parseval",
             "stream": "disk_paged",
         }
+        draft_path = str(getattr(args, "draft_gguf", "") or "").strip() or str(getattr(args, "draft_model", "") or "").strip()
+        slots_dir_arg = str(getattr(args, "slots_dir", "") or "").strip()
+        max_ctx_arg = int(getattr(args, "max_context", 0) or 0)
+        eff_max_seq = max_ctx_arg if max_ctx_arg > 0 else int(getattr(args, "max_seq_len", 4096) or 4096)
         serve_ns = argparse.Namespace(
             host=str(getattr(args, "host", "127.0.0.1")),
             port=int(getattr(args, "port", 8080)),
@@ -200,7 +273,7 @@ def _cmd_launch(args: argparse.Namespace) -> None:
             api_key=None,
             device="auto",
             quality="auto",
-            disk_context="",
+            disk_context=slots_dir_arg,
             ram_pages=0,
             precision="auto",
             kv_mode=kv_serve_map.get(str(d["kv_mode"]), "fp32"),
@@ -208,8 +281,17 @@ def _cmd_launch(args: argparse.Namespace) -> None:
             ram_mb=ram_mb,
             vram_mb=vram_mb,
             stream_vram_mb=0,
-            draft_model="",
-            max_seq_len=ctx,
+            draft_model=draft_path,
+            max_seq_len=eff_max_seq,
+            engram=str(getattr(args, "engram", "") or ""),
+            mmproj=str(getattr(args, "mmproj", "") or ""),
+            vision_mode=str(getattr(args, "vision_mode", "cpu") or "cpu"),
+            draft_gguf=str(getattr(args, "draft_gguf", "") or ""),
+            expert_profile=str(getattr(args, "expert_profile", "") or ""),
+            mla_kv_mode=str(getattr(args, "mla_kv_mode", "auto") or "auto"),
+            slots_dir=slots_dir_arg,
+            max_context=max_ctx_arg,
+            reasoning_loop_recovery=str(getattr(args, "reasoning_loop_recovery", "recover") or "recover"),
         )
         _cmd_serve(serve_ns)
         return
@@ -646,27 +728,43 @@ def _build_server_app(args: argparse.Namespace) -> Any:
                     if kv_str in kv_mode_int_map
                     else (3 if kv_disk_str else 0)
                 )
+                max_ctx_arg = int(getattr(args, "max_context", 0) or 0)
+                eff_max_seq = max_ctx_arg if max_ctx_arg > 0 else int(getattr(args, "max_seq_len", 4096) or 4096)
+                slots_dir_arg = str(getattr(args, "slots_dir", "") or "").strip()
                 backend_kw: dict[str, Any] = {
                     "ram_budget_mb": ram_mb_arg,
                     "vram_budget_mb": vram_mb_arg,
                     "stream_vram_cap_mb": (stream_vram_mb_arg if stream_vram_mb_arg > 0 else 256),
                     "use_gpu": use_gpu_arg,
-                    "max_seq_len": int(getattr(args, "max_seq_len", 4096) or 4096),
+                    "max_seq_len": eff_max_seq,
                     "prefill_chunk_size": int(os.environ.get("NEXUS_PREFILL_CHUNK_SIZE", "512") or "512"),
-                    "snapshot_dir": None,
+                    "snapshot_dir": (slots_dir_arg or None),
                     "kv_mode": kv_mode_int,
-                    "kv_disk_dir": kv_disk_str,
+                    "kv_disk_dir": (slots_dir_arg or kv_disk_str),
                 }
-                draft_model_arg = str(getattr(args, "draft_model", "") or "").strip() or None
-                if draft_model_arg is not None:
-                    try:
-                        nb_params = inspect.signature(NativeStreamingBackend.__init__).parameters
-                        if "draft_model_path" in nb_params or any(
-                            p.kind == inspect.Parameter.VAR_KEYWORD for p in nb_params.values()
-                        ):
-                            backend_kw["draft_model_path"] = draft_model_arg
-                    except (TypeError, ValueError):
-                        pass
+                draft_model_arg = (
+                    str(getattr(args, "draft_gguf", "") or "").strip()
+                    or str(getattr(args, "draft_model", "") or "").strip()
+                    or None
+                )
+                try:
+                    nb_params = inspect.signature(NativeStreamingBackend.__init__).parameters
+                    has_vkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in nb_params.values())
+                    optional_pairs = {
+                        "draft_model_path": draft_model_arg,
+                        "engram_path": str(getattr(args, "engram", "") or "").strip() or None,
+                        "mmproj_path": str(getattr(args, "mmproj", "") or "").strip() or None,
+                        "vision_mode": str(getattr(args, "vision_mode", "cpu") or "cpu"),
+                        "expert_profile_path": str(getattr(args, "expert_profile", "") or "").strip() or None,
+                        "mla_kv_mode": str(getattr(args, "mla_kv_mode", "auto") or "auto"),
+                        "reasoning_loop_recovery": str(getattr(args, "reasoning_loop_recovery", "recover") or "recover"),
+                    }
+                    for k_opt, v_opt in optional_pairs.items():
+                        if v_opt is not None and (k_opt in nb_params or has_vkw):
+                            backend_kw[k_opt] = v_opt
+                except (TypeError, ValueError):
+                    if draft_model_arg is not None:
+                        backend_kw["draft_model_path"] = draft_model_arg
                 backend = NativeStreamingBackend(args.model, **backend_kw)
                 model_name = str(getattr(backend, "model_name", "") or Path(args.model).name)
             except Exception as exc:
@@ -2198,6 +2296,7 @@ def _add_server_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--vram-mb", type=int, default=0, help="Device VRAM budget cap in MiB (0 means auto)")
     p.add_argument("--stream-vram-mb", type=int, default=0, help="Per-tensor streaming VRAM scratch cap in MiB (0 means auto)")
     p.add_argument("--draft-model", default="", help="Optional paired draft model path for SpeculativePairRunner")
+    _add_frontier_args(p)
 
 
 def _cmd_worker(extra_argv: list[str]) -> None:
@@ -2428,16 +2527,25 @@ def main(argv: list[str] | None = None) -> None:
     p_bp.add_argument("--probe-dir", default="", help="Optional directory for sequential disk probe")
     p_bp.add_argument("--gpu", action="store_true", help="Also probe OpenCL GPU VRAM/PCIe bandwidth")
 
-    p_ap = sub.add_parser("auto-profile", help="Compute SupernovaAutoProfile for any model format")
+    p_ap = sub.add_parser("auto-profile", help="Compute SupernovaAutoProfile / FrontierAutoProfile for any model format")
     p_ap.add_argument("model", help="Path to local model file or directory")
     p_ap.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
     p_ap.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
     p_ap.add_argument("--ctx", type=int, default=4096, help="Target context window tokens")
+    _add_frontier_args(p_ap)
     p_ap.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
-    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v58.0 environment and summarize or serve")
+    p_fp = sub.add_parser("frontier-profile", help="Compute NEXUS v59.0 FRONTIER launch profile (1M-ctx MLA KV, Engram, vision)")
+    p_fp.add_argument("model", help="Path to local model file or directory")
+    p_fp.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
+    p_fp.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
+    p_fp.add_argument("--ctx", type=int, default=1048576, help="Target context window tokens")
+    _add_frontier_args(p_fp)
+    p_fp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v59.0 environment and summarize or serve")
     p_ln.add_argument("model", help="Path to local model file or directory")
-    p_ln.add_argument("--auto", action="store_true", default=True, help="Apply SupernovaAutoProfile recommended env vars")
+    p_ln.add_argument("--auto", action="store_true", default=True, help="Apply FrontierAutoProfile recommended env vars")
     p_ln.add_argument("--kv", default="", choices=["", "fp32", "q8", "k8v4", "stream"], help="Override KV mode")
     p_ln.add_argument("--mtp-k", type=int, default=None, help="Override MTP chain max draft length K")
     p_ln.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
@@ -2446,6 +2554,7 @@ def main(argv: list[str] | None = None) -> None:
     p_ln.add_argument("--host", default="127.0.0.1", help="API server bind host (used with --serve)")
     p_ln.add_argument("--port", type=int, default=8080, help="API server bind port (used with --serve)")
     p_ln.add_argument("--serve", action="store_true", help="Launch HTTP API server after applying auto-profile")
+    _add_frontier_args(p_ln)
     p_ln.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON summary when not serving")
 
     p_ins = sub.add_parser("inspect", help="Inspect model checkpoint without full RAM load")
@@ -2497,6 +2606,7 @@ def main(argv: list[str] | None = None) -> None:
         default="",
         help="Optional directory for cross-platform disk-paged KV slab files",
     )
+    _add_frontier_args(p_run)
     p_run.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output with stats")
 
     p_em = sub.add_parser("embed", help="Compute embeddings via NativeStreamingBackend")
@@ -2584,6 +2694,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_bus_probe(args)
     elif args.cmd == "auto-profile":
         _cmd_auto_profile(args)
+    elif args.cmd == "frontier-profile":
+        _cmd_frontier_profile(args)
     elif args.cmd == "launch":
         _cmd_launch(args)
     elif args.cmd == "inspect":
