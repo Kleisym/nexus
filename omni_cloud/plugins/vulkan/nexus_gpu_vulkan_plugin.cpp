@@ -1,4 +1,4 @@
-// NEXUS v55.0 TITAN Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v56.0 OLYMPUS Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
 // Uses build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
 //   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, d_e8_lut)
@@ -6,8 +6,8 @@
 //   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
 //   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
 //     IQ4_XS (23), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
-//   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, gqa_attention,
-//     deltanet_recur, argmax_rows
+//   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, qkv_norm_rope_kv,
+//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_nxq_tables.hpp"
@@ -31,9 +31,11 @@
 #include "nxq2_h_gemv_spv.hpp"
 #include "nxq2_e8_gemv_spv.hpp"
 #include "rope_kv_spv.hpp"
+#include "qkv_norm_rope_kv_spv.hpp"
 #include "gqa_attn_spv.hpp"
 #include "deltanet_recur_spv.hpp"
 #include "argmax_spv.hpp"
+#include "batch_argmax_spv.hpp"
 #endif
 
 #include <algorithm>
@@ -132,6 +134,7 @@ struct VulkanCtx {
     VkPipe p_q4{}, p_q8{}, p_rms{}, p_silu{}, p_add{}, p_fwht{};
     VkPipe p_nxq4{}, p_nxq2{}, p_nxq2_e8{}, p_rope{}, p_gqa{}, p_argmax{};
     VkPipe p_bf16{}, p_f16{}, p_q4k{}, p_q6k{}, p_iq4xs{}, p_q3k{}, p_deltanet{};
+    VkPipe p_qkv_norm_rope_kv{}, p_batch_argmax{};
     VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, d_e8_lut{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
@@ -376,6 +379,66 @@ struct VulkanCtx {
         return dispatch_n(p_deltanet, bs, 10u, &pc, sizeof(pc), nv, 1u, 1u);
     }
 
+    bool dispatch_qkv_norm_rope_kv(const VkBuf& q, const VkBuf& k, const VkBuf& v,
+                                   const VkBuf* q_norm_w, const VkBuf* k_norm_w, const VkBuf* v_norm_w,
+                                   const VkBuf* cos_tbl, const VkBuf* sin_tbl,
+                                   const VkBuf& k_cache, const VkBuf& v_cache,
+                                   uint32_t M, uint32_t pos_offset, uint32_t n_heads, uint32_t n_kv_heads,
+                                   uint32_t head_dim, uint32_t max_seq, uint32_t rope_dim, uint32_t rope_stride,
+                                   float eps, float rope_theta, bool interleaved,
+                                   bool apply_q_norm, bool apply_k_norm, bool apply_v_norm,
+                                   bool apply_rope, bool use_rope_tables) noexcept {
+        if (p_qkv_norm_rope_kv.pipe == VK_NULL_HANDLE || M == 0u || head_dim == 0u ||
+            n_kv_heads > (UINT32_MAX / 2u) || n_heads > (UINT32_MAX - 2u * n_kv_heads)) {
+            return false;
+        }
+        const uint32_t total_h = n_heads + 2u * n_kv_heads;
+        if (total_h == 0u || total_h > props.limits.maxComputeWorkGroupCount[0] ||
+            M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        const uint32_t eff_dim = (rope_dim > 0u && rope_dim <= head_dim) ? rope_dim : head_dim;
+        if (use_rope_tables && (!cos_tbl || !sin_tbl)) return false;
+        if (apply_rope && use_rope_tables && rope_stride < (eff_dim >> 1u)) return false;
+        const VkBuf& qnw = q_norm_w ? *q_norm_w : q;
+        const VkBuf& knw = k_norm_w ? *k_norm_w : k;
+        const VkBuf& vnw = v_norm_w ? *v_norm_w : v;
+        const VkBuf& ct = cos_tbl ? *cos_tbl : q;
+        const VkBuf& st = sin_tbl ? *sin_tbl : q;
+        const uint32_t flags =
+            (interleaved ? (1u << 0) : 0u) |
+            (apply_q_norm ? (1u << 1) : 0u) |
+            (apply_k_norm ? (1u << 2) : 0u) |
+            (apply_v_norm ? (1u << 3) : 0u) |
+            ((q_norm_w != nullptr) ? (1u << 4) : 0u) |
+            ((k_norm_w != nullptr) ? (1u << 5) : 0u) |
+            ((v_norm_w != nullptr) ? (1u << 6) : 0u) |
+            (apply_rope ? (1u << 7) : 0u) |
+            (use_rope_tables ? (1u << 8) : 0u);
+        struct PushParams {
+            uint32_t M, pos_offset, n_heads, n_kv_heads, head_dim, max_seq, rope_dim, rope_stride;
+            float eps, rope_theta;
+            uint32_t flags;
+        } pc{M, pos_offset, n_heads, n_kv_heads, head_dim, max_seq, rope_dim, rope_stride, eps, rope_theta, flags};
+        static_assert(sizeof(PushParams) == 44u, "qkv_norm_rope_kv push constants must be 44 bytes");
+        const VkBuf* bs[10]{&q, &k, &v, &qnw, &knw, &vnw, &ct, &st, &k_cache, &v_cache};
+        return dispatch_n(p_qkv_norm_rope_kv, bs, 10u, &pc, sizeof(pc), total_h, M, 1u);
+    }
+
+    bool dispatch_batch_argmax(const VkBuf& logits, const VkBuf& out_pairs, uint32_t M, uint32_t V) noexcept {
+        if (p_batch_argmax.pipe == VK_NULL_HANDLE || M == 0u || V == 0u ||
+            M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        if (static_cast<uint64_t>(out_pairs.bytes) < static_cast<uint64_t>(M) * 8ull ||
+            static_cast<uint64_t>(logits.bytes) < static_cast<uint64_t>(M) * static_cast<uint64_t>(V) * sizeof(float)) {
+            return false;
+        }
+        const uint32_t pc[2]{M, V};
+        const VkBuf* bs[2]{&logits, &out_pairs};
+        return dispatch_n(p_batch_argmax, bs, 2u, pc, sizeof(pc), 1u, M, 1u);
+    }
+
     void release_locked() noexcept {
         if (device != VK_NULL_HANDLE) {
             (void)vkDeviceWaitIdle(device);
@@ -397,6 +460,7 @@ struct VulkanCtx {
             destroy_pipe(p_nxq2_e8); destroy_pipe(p_rope); destroy_pipe(p_gqa); destroy_pipe(p_argmax);
             destroy_pipe(p_bf16); destroy_pipe(p_f16); destroy_pipe(p_q4k); destroy_pipe(p_q6k);
             destroy_pipe(p_iq4xs); destroy_pipe(p_q3k); destroy_pipe(p_deltanet);
+            destroy_pipe(p_qkv_norm_rope_kv); destroy_pipe(p_batch_argmax);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -529,9 +593,11 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_nxq2_h_gemv_spv, sizeof(nexus::vk_spv::k_nxq2_h_gemv_spv), 3u, 16u, c->p_nxq2);
     (void)c->create_pipe(nexus::vk_spv::k_nxq2_e8_gemv_spv, sizeof(nexus::vk_spv::k_nxq2_e8_gemv_spv), 4u, 16u, c->p_nxq2_e8);
     (void)c->create_pipe(nexus::vk_spv::k_rope_kv_spv, sizeof(nexus::vk_spv::k_rope_kv_spv), 5u, 28u, c->p_rope);
+    (void)c->create_pipe(nexus::vk_spv::k_qkv_norm_rope_kv_spv, sizeof(nexus::vk_spv::k_qkv_norm_rope_kv_spv), 10u, 44u, c->p_qkv_norm_rope_kv);
     (void)c->create_pipe(nexus::vk_spv::k_gqa_attn_spv, sizeof(nexus::vk_spv::k_gqa_attn_spv), 4u, 24u, c->p_gqa);
     (void)c->create_pipe(nexus::vk_spv::k_deltanet_recur_spv, sizeof(nexus::vk_spv::k_deltanet_recur_spv), 10u, 36u, c->p_deltanet);
     (void)c->create_pipe(nexus::vk_spv::k_argmax_spv, sizeof(nexus::vk_spv::k_argmax_spv), 2u, 8u, c->p_argmax);
+    (void)c->create_pipe(nexus::vk_spv::k_batch_argmax_spv, sizeof(nexus::vk_spv::k_batch_argmax_spv), 2u, 8u, c->p_batch_argmax);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {

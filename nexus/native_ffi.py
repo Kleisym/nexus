@@ -5182,6 +5182,18 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v56.0 OLYMPUS GPU RO/D2D/PCIe bandwidth probe v2
+    _bind_opt(
+        lib,
+        "nexus_cloud_probe_gpu_bandwidth_v2",
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double),
+        ],
+        ctypes.c_int32,
+    )
 
 
 def load_core_lib(
@@ -13612,6 +13624,67 @@ class NexusCloudHandle:
             "gpu_pcie_bw_gbps": float(pcie_gbps.value),
         }
 
+    def probe_gpu_bandwidth_v2(self) -> dict[str, float]:
+        """Probe GPU RO-VRAM, D2D-VRAM, and PCIe bandwidth via `nexus_cloud_probe_gpu_bandwidth_v2`.
+
+        Falls back cleanly to `probe_gpu_bandwidth()` (with `ro_vram_gbps=0.0`)
+        when the loaded cloud library does not export the v2 symbol.
+        """
+        if self._handle and hasattr(self._lib, "nexus_cloud_probe_gpu_bandwidth_v2"):
+            fn = _cfunc(
+                self._lib,
+                "nexus_cloud_probe_gpu_bandwidth_v2",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double),
+            )
+            if fn is not None:
+                ro_gbps = ctypes.c_double(0.0)
+                d2d_gbps = ctypes.c_double(0.0)
+                pcie_gbps = ctypes.c_double(0.0)
+                rc = int(
+                    fn(
+                        ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                        ctypes.byref(ro_gbps),
+                        ctypes.byref(d2d_gbps),
+                        ctypes.byref(pcie_gbps),
+                    )
+                )
+                if rc == 1:
+                    return {
+                        "ok": 1.0,
+                        "ro_vram_gbps": float(ro_gbps.value),
+                        "d2d_vram_gbps": float(d2d_gbps.value),
+                        "pcie_bw_gbps": float(pcie_gbps.value),
+                        "gpu_ro_vram_gbps": float(ro_gbps.value),
+                        "gpu_d2d_vram_gbps": float(d2d_gbps.value),
+                        "gpu_pcie_bw_gbps": float(pcie_gbps.value),
+                    }
+                return {
+                    "ok": 0.0,
+                    "ro_vram_gbps": 0.0,
+                    "d2d_vram_gbps": 0.0,
+                    "pcie_bw_gbps": 0.0,
+                    "gpu_ro_vram_gbps": 0.0,
+                    "gpu_d2d_vram_gbps": 0.0,
+                    "gpu_pcie_bw_gbps": 0.0,
+                }
+        v1 = self.probe_gpu_bandwidth()
+        d2d = float(v1.get("gpu_vram_bw_gbps", 0.0) or 0.0)
+        pcie = float(v1.get("gpu_pcie_bw_gbps", 0.0) or 0.0)
+        ok = 1.0 if bool(v1.get("ok", False)) else 0.0
+        return {
+            "ok": ok,
+            "ro_vram_gbps": 0.0,
+            "d2d_vram_gbps": d2d,
+            "pcie_bw_gbps": pcie,
+            "gpu_ro_vram_gbps": 0.0,
+            "gpu_d2d_vram_gbps": d2d,
+            "gpu_pcie_bw_gbps": pcie,
+        }
+
     def close(self) -> None:
         handle = getattr(self, "_handle", None)
         if handle and hasattr(self._lib, "nexus_cloud_destroy"):
@@ -20892,6 +20965,58 @@ def _stream_gpu_stats_v4_to_dict(
     return out
 
 
+class NexusStreamGpuStatsV5C(ctypes.Structure):
+    """Exact 304 B ABI mirror of C `NexusStreamGpuStatsV5` (v56.0 OLYMPUS)."""
+
+    _fields_ = [
+        ("v4", NexusStreamGpuStatsV4C),
+        ("dual_bus_split_calls", ctypes.c_uint64),
+        ("dual_bus_gpu_bytes", ctypes.c_uint64),
+        ("dual_bus_cpu_bytes", ctypes.c_uint64),
+        ("batched_gpu_argmax_waves", ctypes.c_uint64),
+        ("pcie_logits_bytes_saved", ctypes.c_uint64),
+        ("gpu_sparse_ffn_blocks_skipped", ctypes.c_uint64),
+        ("gpu_sparse_ffn_blocks_total", ctypes.c_uint64),
+        ("gpu_ro_vram_gbps_x100", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+    ]
+
+
+assert NexusStreamGpuStatsV5C.v4.offset == 0, "NexusStreamGpuStatsV5C.v4 must be at offset 0"
+assert NexusStreamGpuStatsV5C.dual_bus_split_calls.offset == 240, "dual_bus_split_calls must be at offset 240"
+assert NexusStreamGpuStatsV5C.gpu_ro_vram_gbps_x100.offset == 296, "gpu_ro_vram_gbps_x100 must be at offset 296"
+assert ctypes.sizeof(NexusStreamGpuStatsV5C) == 304, "NexusStreamGpuStatsV5C must be 304 B"
+
+
+_STREAM_GPU_STATS_V5_EXT_FIELDS: tuple[str, ...] = tuple(
+    name for name, _ctype in NexusStreamGpuStatsV5C._fields_ if name != "v4"
+)
+
+
+def _stream_gpu_stats_v5_to_dict(
+    st: Optional[NexusStreamGpuStatsV5C] = None,
+    *,
+    v4_base: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    if st is None:
+        out: dict[str, Any] = dict(v4_base) if v4_base is not None else _stream_gpu_stats_v4_to_dict(None)
+        for name in _STREAM_GPU_STATS_V2_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V3_EXT_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V4_EXT_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V5_EXT_FIELDS:
+            out[name] = 0
+        out["gpu_ro_vram_gbps"] = 0.0
+        return out
+    out = dict(_stream_gpu_stats_v4_to_dict(st.v4))
+    for name in _STREAM_GPU_STATS_V5_EXT_FIELDS:
+        out[name] = int(getattr(st, name))
+    out["gpu_ro_vram_gbps"] = round(float(st.gpu_ro_vram_gbps_x100) / 100.0, 2)
+    return out
+
+
 class NexusStreamingStatsC(ctypes.Structure):
     """Exact ABI mirror of C `NexusStreamingStats` (v51.0 INFINITY)."""
 
@@ -21294,6 +21419,18 @@ class NativeStreamingRuntime:
             if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v4", None) is not None
             else None
         )
+        # v56.0 OLYMPUS optional C-ABI bindings (degrade cleanly on older DLLs)
+        self._fn_get_gpu_stats_v5 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_get_gpu_stats_v5",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuStatsV5C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v5", None) is not None
+            else None
+        )
         self._fn_extract_embedding = (
             _cfunc(
                 lib,
@@ -21319,6 +21456,11 @@ class NativeStreamingRuntime:
     def has_gpu_v4(self) -> bool:
         """True if the loaded core library exports `nexus_streaming_runtime_get_gpu_stats_v4`."""
         return self._fn_get_gpu_stats_v4 is not None
+
+    @property
+    def has_gpu_v5(self) -> bool:
+        """True if the loaded core library exports `nexus_streaming_runtime_get_gpu_stats_v5`."""
+        return self._fn_get_gpu_stats_v5 is not None
 
     @property
     def has_extract_embedding(self) -> bool:
@@ -21622,6 +21764,19 @@ class NativeStreamingRuntime:
         if rc != 0:
             raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v4 failed rc={rc}")
         return _stream_gpu_stats_v4_to_dict(st)
+
+    def get_gpu_stats_v5(self) -> dict[str, Any]:
+        """Query all v56.0 GPU V5 offload & dual-bus/batched-argmax/sparse-FFN counters."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        if self._fn_get_gpu_stats_v5 is None:
+            v4_base = self.get_gpu_stats_v4()
+            return _stream_gpu_stats_v5_to_dict(None, v4_base=v4_base)
+        st = NexusStreamGpuStatsV5C()
+        rc = int(self._fn_get_gpu_stats_v5(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v5 failed rc={rc}")
+        return _stream_gpu_stats_v5_to_dict(st)
 
     def extract_embedding_f32(
         self,
@@ -22603,6 +22758,30 @@ def streaming_runtime_get_gpu_stats_v4(
     if rc != 0:
         raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v4 failed rc={rc}")
     return _stream_gpu_stats_v4_to_dict(st)
+
+
+def streaming_runtime_get_gpu_stats_v5(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> dict[str, Any]:
+    """Thin wrapper over `nexus_streaming_runtime_get_gpu_stats_v5`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.get_gpu_stats_v5()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_gpu_stats_v5",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuStatsV5C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return _stream_gpu_stats_v5_to_dict(None, v4_base=streaming_runtime_get_gpu_stats_v4(rt))
+    st = NexusStreamGpuStatsV5C()
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.byref(st)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v5 failed rc={rc}")
+    return _stream_gpu_stats_v5_to_dict(st)
 
 
 def streaming_runtime_extract_embedding_f32(

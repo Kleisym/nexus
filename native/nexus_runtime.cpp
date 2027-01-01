@@ -36,6 +36,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <list>
 #include <memory>
@@ -7831,6 +7832,20 @@ struct NexusStreamingRuntime {
     uint64_t stat_mtp_draft_proposed = 0ull;
     uint64_t stat_mtp_draft_accepted = 0ull;
 
+    // v56.0 OLYMPUS: Concurrent Dual-Bus Row-Split, GPU-MTP & Batched GPU Argmax telemetry
+    static constexpr uint64_t kDualBusLmHeadTid = 0xD0A1B05000000001ull;
+    bool dual_bus_lm_head_active = false;
+    uint32_t dual_bus_lm_head_split_rows = 0u;
+    uint64_t dual_bus_lm_head_gpu_bytes = 0ull;
+    std::atomic<uint64_t> stat_dual_bus_split_calls{0ull};
+    std::atomic<uint64_t> stat_dual_bus_gpu_bytes{0ull};
+    std::atomic<uint64_t> stat_dual_bus_cpu_bytes{0ull};
+    std::atomic<uint64_t> stat_batched_gpu_argmax_waves{0ull};
+    std::atomic<uint64_t> stat_pcie_logits_bytes_saved{0ull};
+    std::atomic<uint64_t> stat_gpu_sparse_ffn_blocks_skipped{0ull};
+    std::atomic<uint64_t> stat_gpu_sparse_ffn_blocks_total{0ull};
+    uint32_t gpu_ro_vram_gbps_x100 = 0u;
+
     std::atomic<int32_t> cancel_requested{0};
 
     // 3-tier MoE VRAM hot-expert pool (LRU-K2 promotion from RAM/NVMe)
@@ -8338,6 +8353,13 @@ struct NexusStreamingRuntime {
 
         clear_vram_moe_slots();
 
+        if (dual_bus_lm_head_active && gpu_attached && gpu_hooks.remove_tensor) {
+            gpu_hooks.remove_tensor(gpu_hooks.user_ctx, kDualBusLmHeadTid);
+        }
+        dual_bus_lm_head_active = false;
+        dual_bus_lm_head_split_rows = 0u;
+        dual_bus_lm_head_gpu_bytes = 0ull;
+
         if (gpu_attached && gpu_hooks.remove_tensor) {
             for (uint64_t tid : uploaded_gpu_tids) {
                 gpu_hooks.remove_tensor(gpu_hooks.user_ctx, tid);
@@ -8491,6 +8513,13 @@ struct NexusStreamingRuntime {
             stat_vram_moe_misses.store(0ull, std::memory_order_relaxed);
             stat_vram_moe_evictions.store(0ull, std::memory_order_relaxed);
             stat_vram_moe_slots_used.store(0ull, std::memory_order_relaxed);
+            stat_dual_bus_split_calls.store(0ull, std::memory_order_relaxed);
+            stat_dual_bus_gpu_bytes.store(0ull, std::memory_order_relaxed);
+            stat_dual_bus_cpu_bytes.store(0ull, std::memory_order_relaxed);
+            stat_batched_gpu_argmax_waves.store(0ull, std::memory_order_relaxed);
+            stat_pcie_logits_bytes_saved.store(0ull, std::memory_order_relaxed);
+            stat_gpu_sparse_ffn_blocks_skipped.store(0ull, std::memory_order_relaxed);
+            stat_gpu_sparse_ffn_blocks_total.store(0ull, std::memory_order_relaxed);
             if (!base_or_null) return 0;
             if (!base_or_null->linear_f32 && !base_or_null->stream_linear_f32) {
                 return -1;
@@ -9008,6 +9037,78 @@ struct NexusStreamingRuntime {
                     }
                     if (gpu_res_session == 0ull) {
                         res_f32_blobs.clear();
+                    }
+                }
+            }
+
+            // v56.0 OLYMPUS: Intra-projection concurrent Dual-Bus row-split for lm_head
+            // in hybrid GPU+CPU mode when lm_head is not already pinned full in VRAM.
+            const char* dual_bus_env = std::getenv("NEXUS_DUAL_BUS_SPLIT");
+            const bool dual_bus_enabled = (dual_bus_env == nullptr || dual_bus_env[0] != '0');
+            if (dual_bus_enabled &&
+                !is_uma &&
+                gpu_hooks.put_tensor &&
+                gpu_hooks.linear_f32 &&
+                gpu_hooks.remove_tensor &&
+                gpu_res_layers < num_layers &&
+                !gpu_res_lm_head_ok &&
+                lm_head_loc.present &&
+                lm_head_loc.gpu_tid == 0ull &&
+                lm_head_row_tileable &&
+                lm_head_loc.row_bytes > 0ull &&
+                vocab_size >= 2u &&
+                gpu_hooks.vram_budget_bytes > gpu_vram_bytes_used) {
+                const uint64_t rb = lm_head_loc.row_bytes;
+                const uint64_t spare = gpu_hooks.vram_budget_bytes - gpu_vram_bytes_used;
+                uint64_t min_spare = (std::max<uint64_t>)(
+                    rb * 8ull,
+                    (std::min<uint64_t>)(64ull << 20u, lm_head_loc.byte_size / 4ull));
+                if (const char* min_env = std::getenv("NEXUS_DUAL_BUS_SPLIT_MIN_BYTES")) {
+                    char* endp = nullptr;
+                    const unsigned long long parsed = std::strtoull(min_env, &endp, 10);
+                    if (endp != min_env) {
+                        min_spare = static_cast<uint64_t>(parsed);
+                    }
+                }
+                if (spare >= min_spare && spare >= rb) {
+                    const uint64_t fit_rows = spare / rb;
+                    uint64_t max_rows = (static_cast<uint64_t>(vocab_size) * 7ull) / 10ull;
+                    if (max_rows == 0ull) max_rows = 1ull;
+                    if (max_rows >= vocab_size) max_rows = vocab_size - 1u;
+                    uint64_t sr = (std::min)(fit_rows, max_rows);
+                    if (vocab_size >= 16u) {
+                        sr = (sr / 8ull) * 8ull;
+                        if (sr > vocab_size - 8u) sr = ((vocab_size - 8u) / 8ull) * 8ull;
+                        if (sr < 8u) sr = 0ull;
+                    } else if (sr >= vocab_size) {
+                        sr = vocab_size - 1u;
+                    }
+                    if (sr > 0ull && sr < vocab_size) {
+                        const uint64_t split_bytes = sr * rb;
+                        if (split_bytes <= max_sz && split_bytes <= spare) {
+                            std::vector<uint8_t> head_slice;
+                            const uint8_t* raw_src = nullptr;
+                            if (mmap_enabled && lm_head_loc.shard_idx < mmap_files.size()) {
+                                raw_src = mmap_files[lm_head_loc.shard_idx].slice_ptr(
+                                    lm_head_loc.file_offset, split_bytes);
+                            }
+                            if (!raw_src) {
+                                head_slice.resize(static_cast<size_t>(split_bytes));
+                                if (fg_files[lm_head_loc.shard_idx].read_at(
+                                        lm_head_loc.file_offset, head_slice.data(), head_slice.size(), nullptr)) {
+                                    raw_src = head_slice.data();
+                                }
+                            }
+                            if (raw_src && gpu_hooks.put_tensor(
+                                    gpu_hooks.user_ctx, kDualBusLmHeadTid, lm_head_loc.qtype,
+                                    raw_src, split_bytes, static_cast<uint32_t>(sr), hidden_dim) == 1) {
+                                dual_bus_lm_head_active = true;
+                                dual_bus_lm_head_split_rows = static_cast<uint32_t>(sr);
+                                dual_bus_lm_head_gpu_bytes = split_bytes;
+                                gpu_vram_bytes_used += split_bytes;
+                                head_full_cached = false;
+                            }
+                        }
                     }
                 }
             }
@@ -10423,6 +10524,13 @@ struct NexusStreamingRuntime {
         stat_pcie_bytes_avoided.store(0ull, std::memory_order_relaxed);
         stat_mtp_draft_proposed = 0ull;
         stat_mtp_draft_accepted = 0ull;
+        stat_dual_bus_split_calls.store(0ull, std::memory_order_relaxed);
+        stat_dual_bus_gpu_bytes.store(0ull, std::memory_order_relaxed);
+        stat_dual_bus_cpu_bytes.store(0ull, std::memory_order_relaxed);
+        stat_batched_gpu_argmax_waves.store(0ull, std::memory_order_relaxed);
+        stat_pcie_logits_bytes_saved.store(0ull, std::memory_order_relaxed);
+        stat_gpu_sparse_ffn_blocks_skipped.store(0ull, std::memory_order_relaxed);
+        stat_gpu_sparse_ffn_blocks_total.store(0ull, std::memory_order_relaxed);
         last_hidden_valid = false;
         cancel_requested.store(0, std::memory_order_release);
         stat_verify_waves = 0ull;
@@ -12210,27 +12318,49 @@ struct NexusStreamingRuntime {
         return true;
     }
 
-    int32_t apply_lm_head_tiled(const float* h_ptr, uint32_t M_eff, float* out_logits_f32) {
+    int32_t apply_lm_head_cpu_range(
+        uint32_t row_begin,
+        uint32_t row_end,
+        const float* h_ptr,
+        uint32_t M_eff,
+        float* out_logits_f32
+    ) {
         const uint32_t V = vocab_size;
         const uint32_t H = hidden_dim;
+        if (row_begin >= row_end || row_end > V) return -1;
+        const uint32_t span_rows = row_end - row_begin;
+        const uint64_t rb = lm_head_loc.row_bytes;
+        if (rb == 0ull) return -1;
+        const uint64_t span_bytes = static_cast<uint64_t>(span_rows) * rb;
+        const uint64_t span_off = lm_head_loc.file_offset + static_cast<uint64_t>(row_begin) * rb;
 
-        bool lm_head_uma_counted = false;
-        if (gpu_attached && lm_head_loc.gpu_tid != 0ull && gpu_hooks.linear_f32) {
-            if (!should_route_uma_cpu(M_eff)) {
-                if (gpu_hooks.linear_f32(
-                        gpu_hooks.user_ctx, lm_head_loc.gpu_tid, lm_head_loc.qtype,
-                        h_ptr, M_eff, V, H, out_logits_f32) == 1) {
-                    stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
-                    return 0;
-                }
-            } else {
-                lm_head_uma_counted = true;
+        if (const uint8_t* mapped_slice = mmap_slice_counted(lm_head_loc.shard_idx, span_off, span_bytes)) {
+            if (row_begin == 0u && row_end == V) {
+                return run_weight_f32(lm_head_loc, mapped_slice, V, H, h_ptr, M_eff, out_logits_f32);
             }
-        }
-
-        if (const uint8_t* mapped_head = mmap_slice_counted(
-                lm_head_loc.shard_idx, lm_head_loc.file_offset, lm_head_loc.byte_size)) {
-            return run_weight_f32(lm_head_loc, mapped_head, V, H, h_ptr, M_eff, out_logits_f32);
+            if (M_eff == 1u) {
+                const int32_t rc = apply_raw_weight_f32(
+                    lm_head_loc.qtype, mapped_slice, span_bytes, span_rows, H, nullptr, h_ptr, 1u, out_logits_f32 + row_begin);
+                if (rc == 0) stat_cpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+                return rc;
+            }
+            uint64_t ms_elems = 0ull;
+            if (!mul_u64_rt(static_cast<uint64_t>(M_eff), static_cast<uint64_t>(span_rows), ms_elems) ||
+                ms_elems > static_cast<uint64_t>((std::numeric_limits<size_t>::max)())) {
+                return -1;
+            }
+            ws_tile_logits.resize(static_cast<size_t>(ms_elems));
+            const int32_t rc = apply_raw_weight_f32(
+                lm_head_loc.qtype, mapped_slice, span_bytes, span_rows, H, nullptr, h_ptr, M_eff, ws_tile_logits.data());
+            if (rc != 0) return rc;
+            for (uint32_t m = 0u; m < M_eff; ++m) {
+                std::memcpy(
+                    out_logits_f32 + static_cast<size_t>(m) * V + row_begin,
+                    ws_tile_logits.data() + static_cast<size_t>(m) * span_rows,
+                    static_cast<size_t>(span_rows) * sizeof(float));
+            }
+            stat_cpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+            return 0;
         }
 
         RingReleaser shared_guard{};
@@ -12242,25 +12372,10 @@ struct NexusStreamingRuntime {
             tile_ptr = head_tile_buf.data();
             tile_cap = static_cast<uint64_t>(head_tile_buf.size());
         }
-        if (!tile_ptr || tile_cap == 0ull) return -1;
+        if (!tile_ptr || tile_cap < rb) return -1;
 
-        if (!lm_head_row_tileable) {
-            if (lm_head_loc.byte_size > tile_cap) return -1;
-            if (!head_full_cached) {
-                if (!read_slice_counted(fg_files, lm_head_loc.shard_idx, lm_head_loc.file_offset, lm_head_loc.byte_size, tile_ptr)) {
-                    return -1;
-                }
-                if (!head_uses_shared_buf) head_full_cached = true;
-            } else {
-                stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            return run_weight_f32(lm_head_loc, tile_ptr, V, H, h_ptr, M_eff, out_logits_f32);
-        }
-
-        const uint64_t rb = lm_head_loc.row_bytes;
-        if (rb == 0ull || tile_cap < rb) return -1;
         uint32_t eff_tile_rows = head_tile_rows;
-        const uint32_t max_rows_in_buf = static_cast<uint32_t>((std::min<uint64_t>)(V, tile_cap / rb));
+        const uint32_t max_rows_in_buf = static_cast<uint32_t>((std::min<uint64_t>)(span_rows, tile_cap / rb));
         if (eff_tile_rows == 0u || eff_tile_rows > max_rows_in_buf) {
             eff_tile_rows = max_rows_in_buf;
         }
@@ -12273,7 +12388,7 @@ struct NexusStreamingRuntime {
             return -1;
         }
 
-        if (!head_uses_shared_buf && eff_tile_rows >= V && head_full_cached) {
+        if (row_begin == 0u && row_end == V && !head_uses_shared_buf && eff_tile_rows >= V && head_full_cached) {
             stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
             return run_weight_f32(lm_head_loc, tile_ptr, V, H, h_ptr, M_eff, out_logits_f32);
         }
@@ -12286,11 +12401,9 @@ struct NexusStreamingRuntime {
             }
             ws_tile_logits.resize(static_cast<size_t>(mt_elems));
         }
-        if (lm_head_uma_counted) {
-            stat_uma_cpu_routed_calls.fetch_add(1ull, std::memory_order_relaxed);
-        }
-        for (uint32_t row0 = 0u; row0 < V; row0 += eff_tile_rows) {
-            const uint32_t nrows = (std::min<uint32_t>)(eff_tile_rows, V - row0);
+
+        for (uint32_t row0 = row_begin; row0 < row_end; row0 += eff_tile_rows) {
+            const uint32_t nrows = (std::min<uint32_t>)(eff_tile_rows, row_end - row0);
             const uint64_t nbytes = static_cast<uint64_t>(nrows) * rb;
             const uint64_t abs_off = lm_head_loc.file_offset + static_cast<uint64_t>(row0) * rb;
             if (!read_slice_counted(fg_files, lm_head_loc.shard_idx, abs_off, nbytes, tile_ptr)) {
@@ -12315,10 +12428,115 @@ struct NexusStreamingRuntime {
             }
             stat_cpu_calls.fetch_add(1ull, std::memory_order_relaxed);
         }
-        if (!head_uses_shared_buf && eff_tile_rows >= V) {
+        if (row_begin == 0u && row_end == V && !head_uses_shared_buf && eff_tile_rows >= V) {
             head_full_cached = true;
         }
         return 0;
+    }
+
+    int32_t apply_lm_head_tiled(
+        const float* h_ptr,
+        uint32_t M_eff,
+        float* out_logits_f32,
+        bool skip_gpu_full_lm_head = false
+    ) {
+        const uint32_t V = vocab_size;
+        const uint32_t H = hidden_dim;
+
+        bool lm_head_uma_counted = false;
+        if (gpu_attached && !skip_gpu_full_lm_head && lm_head_loc.gpu_tid != 0ull && gpu_hooks.linear_f32) {
+            if (!should_route_uma_cpu(M_eff)) {
+                if (gpu_hooks.linear_f32(
+                        gpu_hooks.user_ctx, lm_head_loc.gpu_tid, lm_head_loc.qtype,
+                        h_ptr, M_eff, V, H, out_logits_f32) == 1) {
+                    stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+                    return 0;
+                }
+            } else {
+                lm_head_uma_counted = true;
+            }
+        }
+
+        // v56.0 OLYMPUS: Concurrent Dual-Bus row-split lm_head (GPU [0, split_r) || CPU [split_r, V))
+        if (dual_bus_lm_head_active &&
+            gpu_attached &&
+            gpu_hooks.linear_f32 &&
+            lm_head_loc.gpu_tid == 0ull &&
+            lm_head_row_tileable &&
+            dual_bus_lm_head_split_rows > 0u &&
+            dual_bus_lm_head_split_rows < V &&
+            !should_route_uma_cpu(M_eff)) {
+            const uint32_t split_r = dual_bus_lm_head_split_rows;
+            const uint32_t cpu_r = V - split_r;
+            const uint64_t rb = lm_head_loc.row_bytes;
+            std::vector<float> gpu_out_scratch;
+            float* gpu_dst = out_logits_f32;
+            if (M_eff > 1u) {
+                gpu_out_scratch.resize(static_cast<size_t>(M_eff) * split_r);
+                gpu_dst = gpu_out_scratch.data();
+            }
+            auto gpu_fut = std::async(std::launch::async, [this, h_ptr, M_eff, split_r, H, gpu_dst]() -> int32_t {
+                return gpu_hooks.linear_f32(
+                    gpu_hooks.user_ctx, kDualBusLmHeadTid, lm_head_loc.qtype,
+                    h_ptr, M_eff, split_r, H, gpu_dst);
+            });
+            const int32_t cpu_rc = apply_lm_head_cpu_range(split_r, V, h_ptr, M_eff, out_logits_f32);
+            int32_t gpu_ok = 0;
+            try {
+                gpu_ok = gpu_fut.get();
+            } catch (...) {
+                gpu_ok = 0;
+            }
+            if (cpu_rc != 0) return cpu_rc;
+            if (gpu_ok == 1) {
+                if (M_eff > 1u) {
+                    for (uint32_t m = 0u; m < M_eff; ++m) {
+                        std::memcpy(
+                            out_logits_f32 + static_cast<size_t>(m) * V,
+                            gpu_out_scratch.data() + static_cast<size_t>(m) * split_r,
+                            static_cast<size_t>(split_r) * sizeof(float));
+                    }
+                }
+                stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+                stat_dual_bus_split_calls.fetch_add(1ull, std::memory_order_relaxed);
+                stat_dual_bus_gpu_bytes.fetch_add(static_cast<uint64_t>(split_r) * rb, std::memory_order_relaxed);
+                stat_dual_bus_cpu_bytes.fetch_add(static_cast<uint64_t>(cpu_r) * rb, std::memory_order_relaxed);
+                return 0;
+            }
+            return apply_lm_head_cpu_range(0u, split_r, h_ptr, M_eff, out_logits_f32);
+        }
+
+        if (const uint8_t* mapped_head = mmap_slice_counted(
+                lm_head_loc.shard_idx, lm_head_loc.file_offset, lm_head_loc.byte_size)) {
+            return run_weight_f32(lm_head_loc, mapped_head, V, H, h_ptr, M_eff, out_logits_f32);
+        }
+
+        if (!lm_head_row_tileable) {
+            RingReleaser shared_guard{};
+            uint8_t* tile_ptr = nullptr;
+            uint64_t tile_cap = 0ull;
+            if (head_uses_shared_buf) {
+                if (!acquire_shared_scratch_buf(shared_guard, tile_ptr, tile_cap)) return -1;
+            } else {
+                tile_ptr = head_tile_buf.data();
+                tile_cap = static_cast<uint64_t>(head_tile_buf.size());
+            }
+            if (!tile_ptr || tile_cap == 0ull || lm_head_loc.byte_size > tile_cap) return -1;
+            if (!head_full_cached) {
+                if (!read_slice_counted(fg_files, lm_head_loc.shard_idx, lm_head_loc.file_offset, lm_head_loc.byte_size, tile_ptr)) {
+                    return -1;
+                }
+                if (!head_uses_shared_buf) head_full_cached = true;
+            } else {
+                stat_cache_hits.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return run_weight_f32(lm_head_loc, tile_ptr, V, H, h_ptr, M_eff, out_logits_f32);
+        }
+
+        if (lm_head_uma_counted) {
+            stat_uma_cpu_routed_calls.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return apply_lm_head_cpu_range(0u, V, h_ptr, M_eff, out_logits_f32);
     }
 
     bool exec_tiled_stream_weight(const StreamTensorLoc& loc, const float* x_f32, uint32_t M, float* y_f32) {
@@ -12457,7 +12675,17 @@ struct NexusStreamingRuntime {
         if (nexus_rmsnorm_f32(ws_mtp_x.data(), mtp.shared_head_norm_f32.data(), 1u, H, rms_eps, ws_mtp_x_norm.data()) != 0) {
             return false;
         }
-        if (apply_lm_head_tiled(ws_mtp_x_norm.data(), 1u, ws_mtp_logits.data()) != 0) {
+        bool mtp_lm_head_ok = false;
+        if (gpu_attached && lm_head_loc.gpu_tid != 0ull && gpu_hooks.linear_f32 && !should_route_uma_cpu(1u)) {
+            if (gpu_hooks.linear_f32(
+                    gpu_hooks.user_ctx, lm_head_loc.gpu_tid, lm_head_loc.qtype,
+                    ws_mtp_x_norm.data(), 1u, V, H, ws_mtp_logits.data()) == 1) {
+                stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+                mtp_lm_head_ok = true;
+            }
+        }
+        if (!mtp_lm_head_ok &&
+            apply_lm_head_tiled(ws_mtp_x_norm.data(), 1u, ws_mtp_logits.data(), true) != 0) {
             return false;
         }
         int32_t best_id = -1;
@@ -12560,11 +12788,36 @@ struct NexusStreamingRuntime {
                         head_mode = 2;
                         logits_dst = last_row_only ? out_logits_f32 : (out_logits_f32 + static_cast<size_t>(m0) * V);
                     }
-                    int32_t ok_run = gpu_hooks_v3.run_resident_graph_f32(
-                        gpu_hooks.user_ctx, gpu_res_session,
-                        x_ptr, ple_ptr, mc, pos_offset + m0,
-                        update_kv, head_mode, only_last,
-                        logits_dst, aid_ptr, aval_ptr);
+                    int32_t ok_run = 0;
+                    const char* gmtp_hm4 = std::getenv("NEXUS_GPU_MTP");
+                    const bool want_hm4 = mtp.loaded && (
+                        (gmtp_hm4 != nullptr && gmtp_hm4[0] == '1') ||
+                        (gmtp_hm4 == nullptr && H <= 512u && V <= 8192u));
+                    if (want_hm4 && head_mode == 1 && only_last == 1 && aid_ptr != nullptr) {
+                        std::vector<float> x_backup(x_ptr, x_ptr + static_cast<size_t>(mc) * H);
+                        ok_run = gpu_hooks_v3.run_resident_graph_f32(
+                            gpu_hooks.user_ctx, gpu_res_session,
+                            x_ptr, ple_ptr, mc, pos_offset + m0,
+                            update_kv, 4, 1,
+                            logits_dst, aid_ptr, aval_ptr);
+                        if (ok_run == 1 && *aid_ptr >= 0 && static_cast<uint32_t>(*aid_ptr) < V) {
+                            ws_last_hidden_f32.assign(x_ptr, x_ptr + H);
+                            last_hidden_valid = true;
+                        } else {
+                            std::memcpy(x_ptr, x_backup.data(), x_backup.size() * sizeof(float));
+                            ok_run = gpu_hooks_v3.run_resident_graph_f32(
+                                gpu_hooks.user_ctx, gpu_res_session,
+                                x_ptr, ple_ptr, mc, pos_offset + m0,
+                                update_kv, 1, 1,
+                                logits_dst, aid_ptr, aval_ptr);
+                        }
+                    } else {
+                        ok_run = gpu_hooks_v3.run_resident_graph_f32(
+                            gpu_hooks.user_ctx, gpu_res_session,
+                            x_ptr, ple_ptr, mc, pos_offset + m0,
+                            update_kv, head_mode, only_last,
+                            logits_dst, aid_ptr, aval_ptr);
+                    }
                     if (ok_run != 1) {
                         if (m0 == 0u) {
                             chunk_ok = false;
@@ -12808,6 +13061,61 @@ struct NexusStreamingRuntime {
             }
         }
         return 0;
+    }
+
+    int32_t forward_batch_argmax_gpu(
+        const int32_t* token_ids,
+        uint32_t batch_m,
+        uint32_t pos_offset,
+        int32_t* out_ids,
+        float* out_vals
+    ) {
+        if (!token_ids || !out_ids || !out_vals || batch_m == 0u) return -1;
+        if (pos_offset > max_seq_len || batch_m > max_seq_len - pos_offset) return -1;
+        if (gpu_res_session == 0ull || gpu_res_layers != num_layers ||
+            !gpu_res_lm_head_ok || has_output_hc || loop_count > 1u ||
+            batch_m > gpu_res_max_batch_m || should_route_uma_cpu(batch_m)) {
+            return 0;
+        }
+        if (!ensure_workspace(batch_m)) return -1;
+        if (!gather_embeddings_f32(token_ids, batch_m, ws_x.data())) return -1;
+        if (has_ple && final_logit_softcapping > 0.0f) {
+            scale_vec_f32(ws_x.data(), std::sqrt(static_cast<float>(hidden_dim)), batch_m * hidden_dim);
+        }
+        if (has_ple && !compute_streamed_ple_inputs(token_ids, batch_m)) return -1;
+        if (host_state_dirty && !sync_host_state_to_gpu_if_dirty()) return -1;
+
+        std::fill(out_ids, out_ids + batch_m, -1);
+        std::fill(out_vals, out_vals + batch_m, 0.0f);
+        const int32_t ok_b = gpu_hooks_v3.run_resident_graph_f32(
+            gpu_hooks.user_ctx, gpu_res_session,
+            ws_x.data(),
+            has_ple ? ws_ple_inputs.data() : nullptr,
+            batch_m, pos_offset, 1, 1, 0,
+            nullptr, out_ids, out_vals);
+        if (ok_b != 1) return 0;
+        for (uint32_t j = 0u; j < batch_m; ++j) {
+            if (out_ids[j] < 0 || static_cast<uint32_t>(out_ids[j]) >= vocab_size ||
+                !std::isfinite(out_vals[j])) {
+                return 0;
+            }
+        }
+        cur_pos = pos_offset + batch_m;
+        gpu_state_dirty = true;
+        last_hidden_valid = false;
+        stat_resident_graph_calls.fetch_add(1ull, std::memory_order_relaxed);
+        stat_resident_syncs_saved.fetch_add(
+            static_cast<uint64_t>(num_layers) * (has_ple ? 5ull : 3ull),
+            std::memory_order_relaxed);
+        stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
+        stat_gpu_argmax_calls.fetch_add(static_cast<uint64_t>(batch_m), std::memory_order_relaxed);
+        stat_batched_gpu_argmax_waves.fetch_add(1ull, std::memory_order_relaxed);
+        const uint64_t full_bytes = static_cast<uint64_t>(batch_m) * static_cast<uint64_t>(vocab_size) * 4ull;
+        const uint64_t compact_bytes = static_cast<uint64_t>(batch_m) * 8ull;
+        if (full_bytes > compact_bytes) {
+            stat_pcie_logits_bytes_saved.fetch_add(full_bytes - compact_bytes, std::memory_order_relaxed);
+        }
+        return 1;
     }
 
     int32_t forward_internal(
@@ -15749,6 +16057,8 @@ NEXUS_API int32_t nexus_probe_hardware_bus_bw(
     return 0;
 }
 
+static_assert(sizeof(NexusStreamGpuStatsV5) == 304u, "NexusStreamGpuStatsV5 size mismatch");
+
 NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v4(
     const NexusStreamingRuntime* rt,
     NexusStreamGpuStatsV4* out_stats
@@ -15762,6 +16072,26 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v4(
     st.mtp_draft_proposed = rt->stat_mtp_draft_proposed;
     st.mtp_draft_accepted = rt->stat_mtp_draft_accepted;
     st.active_stream_gpu_min_m = rt->stream_gpu_min_m;
+    *out_stats = st;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v5(
+    NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV5* out_stats
+) {
+    if (!rt || !out_stats) return -1;
+    NexusStreamGpuStatsV5 st{};
+    if (nexus_streaming_runtime_get_gpu_stats_v4(rt, &st.v4) != 0) return -1;
+    st.dual_bus_split_calls = rt->stat_dual_bus_split_calls.load(std::memory_order_relaxed);
+    st.dual_bus_gpu_bytes = rt->stat_dual_bus_gpu_bytes.load(std::memory_order_relaxed);
+    st.dual_bus_cpu_bytes = rt->stat_dual_bus_cpu_bytes.load(std::memory_order_relaxed);
+    st.batched_gpu_argmax_waves = rt->stat_batched_gpu_argmax_waves.load(std::memory_order_relaxed);
+    st.pcie_logits_bytes_saved = rt->stat_pcie_logits_bytes_saved.load(std::memory_order_relaxed);
+    st.gpu_sparse_ffn_blocks_skipped = rt->stat_gpu_sparse_ffn_blocks_skipped.load(std::memory_order_relaxed);
+    st.gpu_sparse_ffn_blocks_total = rt->stat_gpu_sparse_ffn_blocks_total.load(std::memory_order_relaxed);
+    st.gpu_ro_vram_gbps_x100 = rt->gpu_ro_vram_gbps_x100;
+    st.reserved0 = 0u;
     *out_stats = st;
     return 0;
 }
@@ -16058,16 +16388,27 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
         rt->last_hidden_valid = false;
         rt->clear_kv_and_ssm_states();
 
-        const bool can_draft = (rt->cfg.enable_ngram_draft != 0u && max_draft_len > 0u);
-        if (can_draft) {
+        const char* gmtp_env = std::getenv("NEXUS_GPU_MTP");
+        const bool mtp_gpu_allowed = (rt->gpu_res_session == 0ull)
+            ? (gmtp_env == nullptr || gmtp_env[0] != '0')
+            : ((gmtp_env != nullptr && gmtp_env[0] == '1') ||
+               (gmtp_env == nullptr && rt->hidden_dim <= 512u && rt->vocab_size <= 8192u));
+        const bool can_ngram_draft = (rt->cfg.enable_ngram_draft != 0u && max_draft_len > 0u);
+        const bool can_mtp_draft = (rt->mtp.loaded && mtp_gpu_allowed && max_draft_len > 0u && params.temperature <= 0.0f);
+        const bool can_draft = (can_ngram_draft || can_mtp_draft);
+        if (can_ngram_draft) {
             rt->drafter.seed_from(rt->history);
         }
         const char* mtp_prio_env = std::getenv("NEXUS_MTP_PRIORITY");
-        const bool mtp_priority = (mtp_prio_env != nullptr && mtp_prio_env[0] == '1');
+        const bool mtp_priority = can_mtp_draft && (
+            (mtp_prio_env != nullptr && mtp_prio_env[0] == '1') ||
+            (mtp_prio_env == nullptr));
 
         uint64_t rng_state = (params.seed != 0ull) ? params.seed : 0x517CC1B727220A95ull;
         std::vector<float> logits(V);
         std::vector<float> batch_logits;
+        std::vector<int32_t> batch_argmax_ids;
+        std::vector<float> batch_argmax_vals;
         std::vector<float> scratch_logits;
         std::vector<std::pair<float, int32_t>> scratch_pairs;
         std::vector<int32_t> draft_buf;
@@ -16104,7 +16445,7 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
             out_tokens[emitted++] = tok;
             rt->stat_tokens_emitted += 1ull;
             rt->history.push_back(tok);
-            if (can_draft) rt->drafter.observe_tail(rt->history);
+            if (can_ngram_draft) rt->drafter.observe_tail(rt->history);
             if (guard) {
                 NexusGuardResult gr{};
                 if (nexus_guard_observe_one(guard.get(), static_cast<int64_t>(tok), 1, nullptr, 0u, &gr) == 0 &&
@@ -16135,11 +16476,11 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
                 const uint32_t max_k = (std::min<uint32_t>)(
                     (std::min<uint32_t>)(max_draft_len, 64u),
                     (std::min<uint32_t>)(rem_gen - 1u, rem_seq - 1u));
-                if (!mtp_priority) {
+                if (!mtp_priority && can_ngram_draft) {
                     draft_buf.resize(max_k);
                     k = rt->drafter.propose(rt->history, max_k, draft_buf.data());
                 }
-                if (k == 0u && rt->mtp.loaded && params.temperature <= 0.0f) {
+                if (k == 0u && can_mtp_draft) {
                     int32_t mtp_tok = -1;
                     if (rt->propose_mtp_token(pending, mtp_tok)) {
                         draft_buf.resize(1u);
@@ -16186,18 +16527,44 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
                 batch_buf[0] = pending;
                 for (uint32_t j = 0u; j < k; ++j) batch_buf[j + 1u] = draft_buf[j];
                 const uint32_t batch_m = 1u + k;
-                batch_logits.resize(static_cast<size_t>(batch_m) * V);
-                if (rt->forward_internal(batch_buf.data(), batch_m, pos, 1, false, batch_logits.data()) != 0) {
-                    return -1;
+                bool used_batched_gpu_argmax = false;
+                if (use_gpu_argmax &&
+                    rt->gpu_res_session != 0ull &&
+                    rt->gpu_res_layers == rt->num_layers &&
+                    rt->gpu_res_lm_head_ok &&
+                    !rt->has_output_hc &&
+                    rt->loop_count <= 1u &&
+                    batch_m <= rt->gpu_res_max_batch_m) {
+                    batch_argmax_ids.resize(batch_m);
+                    batch_argmax_vals.resize(batch_m);
+                    const int32_t b_rc = rt->forward_batch_argmax_gpu(
+                        batch_buf.data(), batch_m, pos,
+                        batch_argmax_ids.data(), batch_argmax_vals.data());
+                    if (b_rc < 0) return -1;
+                    if (b_rc == 1) {
+                        used_batched_gpu_argmax = true;
+                    } else if (gpu_ssm_snapped) {
+                        if (rt->gpu_hooks_v3.restore_resident_ssm(
+                                rt->gpu_hooks.user_ctx, rt->gpu_res_session) != 1) {
+                            return -1;
+                        }
+                    }
+                }
+                if (!used_batched_gpu_argmax) {
+                    batch_logits.resize(static_cast<size_t>(batch_m) * V);
+                    if (rt->forward_internal(batch_buf.data(), batch_m, pos, 1, false, batch_logits.data()) != 0) {
+                        return -1;
+                    }
                 }
                 rt->stat_verify_waves += 1ull;
 
                 uint32_t accepted = 0u;
                 bool rejected = false;
                 for (uint32_t j = 0u; j < k; ++j) {
-                    const float* l_j = batch_logits.data() + static_cast<size_t>(j) * V;
-                    const int32_t target_tok = sample_logits_f32(
-                        l_j, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+                    const float* l_j = used_batched_gpu_argmax ? nullptr : (batch_logits.data() + static_cast<size_t>(j) * V);
+                    const int32_t target_tok = used_batched_gpu_argmax
+                        ? batch_argmax_ids[j]
+                        : sample_logits_f32(l_j, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
                     if (target_tok == draft_buf[j]) {
                         ++accepted;
                         rt->stat_draft_accepted += 1ull;
@@ -16215,9 +16582,10 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
                     }
                 }
                 if (!stopped && !rejected) {
-                    const float* l_bonus = batch_logits.data() + static_cast<size_t>(k) * V;
-                    const int32_t bonus_tok = sample_logits_f32(
-                        l_bonus, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
+                    const float* l_bonus = used_batched_gpu_argmax ? nullptr : (batch_logits.data() + static_cast<size_t>(k) * V);
+                    const int32_t bonus_tok = used_batched_gpu_argmax
+                        ? batch_argmax_ids[k]
+                        : sample_logits_f32(l_bonus, V, params, rt->history, rng_state, scratch_logits, scratch_pairs);
                     if (!check_and_emit(l_bonus, bonus_tok)) {
                         stopped = true;
                     }

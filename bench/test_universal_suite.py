@@ -3083,11 +3083,11 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
     from nexus.mobile_sparse import DeviceProfile
 
     # 1. Version unification across package, CLI, and FastAPI server
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
-    assert cli_mod.__CLI_VERSION__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
+    assert cli_mod.__CLI_VERSION__ == "56.0.0"
     try:
         from fastapi.testclient import TestClient
         from nexus.api.server import create_app
@@ -3095,8 +3095,8 @@ def test_33_v32_version_fixes_and_resource_env(tmp_path: pathlib.Path, monkeypat
         client = TestClient(create_app())
         rh = client.get("/health").json()
         rs = client.get("/v1/nexus/stats").json()
-        assert rh["version"] == "55.0.0" and rh["codename"] == "TITAN"
-        assert rs["version"] == "55.0.0" and rs["codename"] == "TITAN"
+        assert rh["version"] == "56.0.0" and rh["codename"] == "OLYMPUS"
+        assert rs["version"] == "56.0.0" and rs["codename"] == "OLYMPUS"
     except ImportError:
         pass
 
@@ -3673,8 +3673,8 @@ def test_38_v34_pulsar_native_storage_and_async() -> None:
     from nexus.nexter import LSDRadixSorter
     from disk_context import DiskContextConfig, DiskContextStore
 
-    assert __version__ == "55.0.0" and CODENAME == "TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert __version__ == "56.0.0" and CODENAME == "OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
 
     rng = np.random.default_rng(3438)
     _require_native(ffi)
@@ -8662,7 +8662,7 @@ def test_110_v45_embedded_studio_ui_zero_cdn_and_sse_telemetry() -> None:
     r_ov = client.get("/v1/nexus/studio/overview")
     assert r_ov.status_code == 200
     ov = r_ov.json()
-    assert ov["version"] == "55.0.0" and ov["codename"] == "TITAN"
+    assert ov["version"] == "56.0.0" and ov["codename"] == "OLYMPUS"
     assert "hardware" in ov and "latency" in ov and "resources" in ov
 
     r_sse = client.get("/v1/nexus/events?max_events=2&interval_ms=80")
@@ -8743,15 +8743,15 @@ def test_112_v45_hypernova_bench_zero_sleep_and_packaging() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
     for sym in ("NxqMatrix", "QuantDraftConfig", "QuantShadowGraph", "NexusLosslessQuantDrafter", "render_studio_html", "run_quant_comparison"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym} on nexus package"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     assert '"nexus.ui"' in pyproject_txt
     assert "*.nxq" in (repo_root / ".gitignore").read_text(encoding="utf-8")
 
@@ -9522,10 +9522,10 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -9543,7 +9543,7 @@ def test_122_v46_transcendence_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
 
     b46_path = repo_root / "bench" / "bench_universal_v46.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v46", b46_path)
@@ -10135,7 +10135,7 @@ def test_129_v47_supercluster_fwht_e8_delta_failover_and_studio_5proofs(capsys: 
     from nexus import render_studio_html
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("18-Proof" in html_doc) or ("17-Proof" in html_doc) or ("16-Proof" in html_doc) or ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
+    assert ("19-Proof" in html_doc) or ("18-Proof" in html_doc) or ("17-Proof" in html_doc) or ("16-Proof" in html_doc) or ("15-Proof" in html_doc) or ("14-Proof" in html_doc) or ("12-Proof" in html_doc) or ("10-Proof" in html_doc) or ("8-Proof" in html_doc)
     assert "innerHTML" not in html_doc
     html_no_svg_ns = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg_ns and "https://" not in html_no_svg_ns
@@ -10156,10 +10156,10 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     for sym in (
@@ -10173,11 +10173,11 @@ def test_130_v47_apotheosis_bench_zero_sleep_and_packaging() -> None:
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "49+ OpenCL" in ci_txt
+    assert "52+ OpenCL" in ci_txt
     assert "len(set(lib_tus)) < 20" in ci_txt
-    assert "218 Tests" in ci_txt
+    assert "228 Tests" in ci_txt
     b47_path = repo_root / "bench" / "bench_universal_v47.py"
     spec = importlib.util.spec_from_file_location("bench_universal_v47", b47_path)
     assert spec is not None and spec.loader is not None
@@ -10480,23 +10480,23 @@ def test_140_v48_omniscience_8proofs_bench_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
     for sym in ("NxqShadowRunner", "nxar_quant_encode", "nxar_quant_decode", "wire_pack_f32", "wire_unpack_f32", "CODEC_NXAR_QUANT"):
         assert hasattr(nexus, sym), f"Missing lazy export {sym}"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    assert 'version = "55.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version = "56.0.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v55.0 TITAN CI" in ci_txt and "218 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
+    assert "NEXUS v56.0 OLYMPUS CI" in ci_txt and "228 Tests" in ci_txt and "bench_20_v48_omniscience_breakthroughs" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 8
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc or "8-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11064,7 +11064,7 @@ def test_149_v49_10proof_refutation_studio_zero_cdn() -> None:
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 10
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc or "10-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -11077,18 +11077,18 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     import nexus
     import nexus._version as ver
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v55.0 TITAN CI" in ci_txt
-    assert "218 Tests" in ci_txt
-    assert "len(parts) < 49" in ci_txt
+    assert "NEXUS v56.0 OLYMPUS CI" in ci_txt
+    assert "228 Tests" in ci_txt
+    assert "len(parts) < 52" in ci_txt
     assert "nexus_runtime_test" in ci_txt
     assert "bench_21_v49_sovereign_standalone_and_10x" in ci_txt
 
@@ -11531,26 +11531,26 @@ def test_160_v50_apex_12proof_bench22_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v55.0 TITAN CI" in ci_txt
-    assert "218 Tests" in ci_txt
-    assert "len(parts) < 49" in ci_txt
-    assert "49+ OpenCL parts" in ci_txt
+    assert "NEXUS v56.0 OLYMPUS CI" in ci_txt
+    assert "228 Tests" in ci_txt
+    assert "len(parts) < 52" in ci_txt
+    assert "52+ OpenCL parts" in ci_txt
     assert "bench_22_v50_apex_universal_and_ceiling_breakers" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 12
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc or "12-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -12813,26 +12813,26 @@ def test_170_v51_infinity_14proof_bench23_zero_sleep_and_packaging() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v55.0 TITAN CI" in ci_txt
-    assert "49+ OpenCL parts" in ci_txt
-    assert "len(parts) < 49" in ci_txt
-    assert "218 Tests" in ci_txt
+    assert "NEXUS v56.0 OLYMPUS CI" in ci_txt
+    assert "52+ OpenCL parts" in ci_txt
+    assert "len(parts) < 52" in ci_txt
+    assert "228 Tests" in ci_txt
     assert "bench_23_v51_infinity_giant_on_small_hw" in ci_txt
 
     ref = run_refutation_suite(seed=46, quick=True)
     assert ref["all_passed"] is True and len(ref["proofs"]) >= 14
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert ("18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
+    assert ("19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc or "14-Proof" in html_doc) and "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
 
@@ -13912,7 +13912,7 @@ def test_178_cli_run_gpu_flags_and_studio_v52(capsys: pytest.CaptureFixture[str]
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
     assert "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc
+    assert "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc or "16-Proof" in html_doc or "15-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -14002,20 +14002,20 @@ def test_180_v52_metadata_and_opencl_43_parts() -> None:
     import nexus._version as ver
     from disk_context import cli as dc_cli
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "NEXUS v55.0 TITAN CI" in ci_txt
-    assert "49" in ci_txt
-    assert "len(parts) < 49" in ci_txt
-    assert "218" in ci_txt
+    assert "NEXUS v56.0 OLYMPUS CI" in ci_txt
+    assert "52" in ci_txt
+    assert "len(parts) < 52" in ci_txt
+    assert "228" in ci_txt
     assert "bench_universal_v52.py" in ci_txt
 
     ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
@@ -14712,15 +14712,15 @@ def test_183_v53_version_and_abi_structs() -> None:
     from disk_context import cli as dc_cli
     from nexus import native_ffi as ffi
 
-    assert nexus.__version__ == "55.0.0"
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
+    assert nexus.__version__ == "56.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pyproject_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version = "55.0.0"' in pyproject_txt
+    assert 'version = "56.0.0"' in pyproject_txt
 
     hooks_v1_cls = ffi.NexusStreamGpuHooksC
     hooks_v2_cls = ffi.NexusStreamGpuHooksV2C
@@ -15538,10 +15538,10 @@ def test_190_v53_refutation_16proof_and_studio_hygiene() -> None:
     assert _assert_zero_sleep_file(repo_root / "bench" / "bench_universal_v53.py", "bench_") >= 1
     assert _assert_zero_sleep_file(repo_root / "nexus" / "ui" / "refutation.py", "") >= 1
 
-    # 3. Studio UI hygiene: v55.0 TITAN / v54.0 AETHER, 18-Proof / 17-Proof, zero innerHTML, zero external URLs.
+    # 3. Studio UI hygiene: v56.0 OLYMPUS / v55.0 TITAN / v54.0 AETHER, 19-Proof / 18-Proof / 17-Proof, zero innerHTML, zero external URLs.
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "18-Proof" in html_doc or "17-Proof" in html_doc
+    assert "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
+    assert "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -17599,8 +17599,8 @@ def test_204_v54_v3_abi_sizes_and_telemetry() -> None:
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV2C) == 112
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV3C) == 192
 
-    assert brm._NEXUS_VERSION in ("54.0.0", "55.0.0")
-    assert brm._NEXUS_CODENAME in ("AETHER", "TITAN")
+    assert brm._NEXUS_VERSION in ("54.0.0", "55.0.0", "56.0.0")
+    assert brm._NEXUS_CODENAME in ("AETHER", "TITAN", "OLYMPUS")
 
     rt_cpp = (REPO_ROOT / "native" / "nexus_runtime.cpp").read_text(encoding="utf-8")
     assert "NEXUS_SLIDING_MMAP" in rt_cpp
@@ -17642,7 +17642,7 @@ def test_205_v54_fastapi_embeddings_rerank_recall_metrics() -> None:
     r_cap = client.get("/v1/nexus/capabilities")
     assert r_cap.status_code == 200
     cap_j = r_cap.json()
-    assert cap_j.get("version") in ("54.0.0", "55.0.0")
+    assert cap_j.get("version") in ("54.0.0", "55.0.0", "56.0.0")
     assert len(cap_j.get("model_families", [])) == 6
 
     r_met = client.get("/metrics")
@@ -17780,10 +17780,10 @@ def test_208_v54_version_refutation17_studio_and_results() -> None:
     from disk_context import cli as dc_cli
     from nexus.ui import render_studio_html, run_refutation_suite
 
-    assert ver.__version__ in ("54.0.0", "55.0.0")
-    assert ver.CODENAME in ("AETHER", "TITAN")
-    assert ver.VERSION_LABEL in ("NEXUS v54.0 AETHER", "NEXUS v55.0 TITAN")
-    assert nexus.__version__ in ("54.0.0", "55.0.0")
+    assert ver.__version__ in ("54.0.0", "55.0.0", "56.0.0")
+    assert ver.CODENAME in ("AETHER", "TITAN", "OLYMPUS")
+    assert ver.VERSION_LABEL in ("NEXUS v54.0 AETHER", "NEXUS v55.0 TITAN", "NEXUS v56.0 OLYMPUS")
+    assert nexus.__version__ in ("54.0.0", "55.0.0", "56.0.0")
     assert dc_cli.PACKAGE_VERSION == "48.0.0"
 
     res = run_refutation_suite(seed=46, quick=True)
@@ -17825,8 +17825,8 @@ def test_208_v54_version_refutation17_studio_and_results() -> None:
     _assert_zero_sleep_ast(REPO_ROOT / "nexus" / "ui" / "refutation.py", "")
 
     html_doc = render_studio_html(version="54.0.0", codename="AETHER", model_name="nexus-test", auth_enabled=False)
-    assert "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
-    assert "18-Proof" in html_doc or "17-Proof" in html_doc
+    assert "v56.0 OLYMPUS" in html_doc or "v55.0 TITAN" in html_doc or "v54.0 AETHER" in html_doc or "v54.0.0 AETHER" in html_doc
+    assert "19-Proof" in html_doc or "18-Proof" in html_doc or "17-Proof" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
     assert "http://" not in html_no_svg and "https://" not in html_no_svg
@@ -18009,10 +18009,10 @@ def test_209_v55_version_and_bus_probe() -> None:
     from nexus import native_ffi as ffi
     from nexus.core import bus_probe as bp
 
-    assert ver.__version__ == "55.0.0"
-    assert ver.CODENAME == "TITAN"
-    assert ver.VERSION_LABEL == "NEXUS v55.0 TITAN"
-    assert nexus.__version__ == "55.0.0"
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
     assert ctypes.sizeof(ffi.NexusHardwareBusProfileC) == 48
     assert ctypes.sizeof(ffi.NexusStreamGpuStatsV4C) == 240
 
@@ -18254,7 +18254,7 @@ def test_214_v55_refutation_proof_18() -> None:
     res = run_refutation_suite(seed=46, quick=True)
     assert bool(res.get("all_passed", False)) is True
     proofs = res.get("proofs")
-    assert isinstance(proofs, dict) and len(proofs) == 18
+    assert isinstance(proofs, dict) and len(proofs) >= 18
     p18 = proofs.get("titan_multibus_saturation_and_mtp_parity")
     assert isinstance(p18, dict) and p18.get("passed") is True
     assert int(p18.get("bit_flips", -1)) == 0
@@ -18298,8 +18298,8 @@ def test_215_v55_api_bus_probe_and_studio_ui() -> None:
     r_bp = client.get("/v1/nexus/bus-probe")
     assert r_bp.status_code == 200
     bp_j = r_bp.json()
-    assert bp_j.get("version") == "55.0.0"
-    assert bp_j.get("codename") == "TITAN"
+    assert bp_j.get("version") == "56.0.0"
+    assert bp_j.get("codename") == "OLYMPUS"
     assert float(bp_j.get("ram_bw_gbps", 0.0)) > 0.5
 
     r_cap = client.get("/v1/nexus/capabilities")
@@ -18307,9 +18307,9 @@ def test_215_v55_api_bus_probe_and_studio_ui() -> None:
     cap_j = r_cap.json()
     assert "/v1/nexus/bus-probe" in cap_j.get("endpoints", [])
 
-    html_doc = render_studio_html(version="55.0.0", codename="TITAN", model_name="nexus-test", auth_enabled=False)
-    assert "v55.0 TITAN" in html_doc
-    assert "18-Proof" in html_doc
+    html_doc = render_studio_html(version="56.0.0", codename="OLYMPUS", model_name="nexus-test", auth_enabled=False)
+    assert "v56.0 OLYMPUS" in html_doc
+    assert "19-Proof" in html_doc
     assert "cb-pill-titan18" in html_doc
     assert "innerHTML" not in html_doc
     html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
@@ -18384,6 +18384,685 @@ def test_218_v55_opencl_gpu_live_self_test_and_probe() -> None:
     assert "Result: PASS" in out
     assert "[PASS] opencl_v55_probe_bandwidth" in out
     assert "[PASS] opencl_v55_part50_res_norm_chain_parity" in out
+    assert "vram_after=0" in out
+
+
+# ---------------------------------------------------------------------------
+# 219..228. v56.0 OLYMPUS — Stats V5 ABI, Dual-Bus LM-Head Row Split,
+#   GPU-MTP & Batched Argmax (KL=0), OpenCL 53 Parts, Vulkan 21 Shaders,
+#   19-Proof Refutation, API/Metrics/Studio UI, Universal & Real-Model JSON
+#   Honesty & Live GPU Self-Test
+# ---------------------------------------------------------------------------
+
+
+def test_219_v56_version_and_stats_v5_abi() -> None:
+    import ctypes
+    import nexus
+    import nexus._version as ver
+    from nexus import native_ffi as ffi
+    from nexus.core import bus_probe as bp
+
+    assert ver.__version__ == "56.0.0"
+    assert ver.CODENAME == "OLYMPUS"
+    assert ver.VERSION_LABEL == "NEXUS v56.0 OLYMPUS"
+    assert nexus.__version__ == "56.0.0"
+    assert ctypes.sizeof(ffi.NexusStreamGpuStatsV5C) == 304
+
+    u_half = bp.compute_ro_bus_utilization_pct(1e9, 100.0, 200.0)
+    assert u_half["utilization_pct"] == pytest.approx(50.0)
+    assert u_half["effective_gbps"] == pytest.approx(100.0)
+    assert u_half["measured_ro_vram_gbps"] == pytest.approx(200.0)
+    u_hi = bp.compute_ro_bus_utilization_pct(1e9, 500.0, 200.0)
+    assert u_hi["utilization_pct"] == 100.0 and u_hi["raw_pct"] == pytest.approx(250.0)
+    u_zero = bp.compute_ro_bus_utilization_pct(1e9, 10.0, 0.0)
+    assert u_zero["utilization_pct"] == 0.0
+    assert u_zero["raw_pct"] == 0.0
+    assert u_zero["measured_ro_vram_gbps"] == 0.0
+
+    core_lib = ffi._get_core_lib()
+    if core_lib is None or not hasattr(core_lib, "nexus_probe_hardware_bus_bw"):
+        pytest.skip("native core nexus_probe_hardware_bus_bw unavailable")
+
+    agg = bp.probe_aggregate_buses(include_gpu=False)
+    assert agg.ram_bw_gbps > 0.5
+    assert agg.gpu_ro_vram_gbps == 0.0
+    assert agg.gpu_d2d_vram_gbps == 0.0
+    assert agg.aggregate_local_bw_gbps == pytest.approx(agg.ram_bw_gbps)
+
+
+def test_220_v56_dual_bus_row_split_parity(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    from nexus import native_ffi as ffi
+
+    core_lib = ffi._get_core_lib()
+    if core_lib is None or not hasattr(core_lib, "nexus_streaming_runtime_get_gpu_stats_v5"):
+        pytest.skip("native core streaming stats_v5 unavailable")
+
+    v_sz, h_dim, inter_dim, n_layers = 64, 128, 256, 4
+    gp = tmp_path / "v56_dual_bus.gguf"
+    _v55_write_titan_gguf(
+        gp,
+        include_mtp=False,
+        seed=56220,
+        v_sz=v_sz,
+        h_dim=h_dim,
+        inter_dim=inter_dim,
+        n_regular_layers=n_layers,
+        max_seq=96,
+    )
+
+    rt = ffi.NativeStreamingRuntime.open_gguf(
+        gp,
+        max_seq_len=96,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=64 * 1024 * 1024,
+        pinned_hot_layers=0,
+        enable_ngram_draft=False,
+    )
+    prompt = [5, 11, 23, 31]
+    gpu_tensors: dict[int, tuple[int, int, int, bytes]] = {}
+    attached = False
+
+    def _put_cb(_ctx, tid, qt, raw_ptr, raw_nb, rows, cols):
+        if not raw_ptr or int(raw_nb) <= 0:
+            return 0
+        gpu_tensors[int(tid)] = (int(qt), int(rows), int(cols), ctypes.string_at(raw_ptr, int(raw_nb)))
+        return 1
+
+    def _lin_cb(_ctx, tid, qt, x_ptr, m, rows, cols, y_ptr):
+        entry = gpu_tensors.get(int(tid))
+        if entry is None or int(qt) != 0 or not x_ptr or not y_ptr:
+            return 0
+        e_qt, e_rows, e_cols, raw_bytes = entry
+        if e_qt != 0 or e_rows != int(rows) or e_cols != int(cols):
+            return 0
+        w = np.frombuffer(raw_bytes, dtype=np.float32).reshape(int(rows), int(cols))
+        x = np.ctypeslib.as_array(ctypes.cast(x_ptr, ctypes.POINTER(ctypes.c_float)), shape=(int(m), int(cols)))
+        y = np.ctypeslib.as_array(ctypes.cast(y_ptr, ctypes.POINTER(ctypes.c_float)), shape=(int(m), int(rows)))
+        y[:] = np.matmul(x, w.T)
+        return 1
+
+    def _rm_cb(_ctx, tid):
+        gpu_tensors.pop(int(tid), None)
+
+    cb_put = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+    )(_put_cb)
+    cb_lin = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    )(_lin_cb)
+    cb_rm = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64)(_rm_cb)
+
+    # Exact VRAM budget for 2 full layers (q,k,v,o + gate,up,down) + 32/64 rows of lm_head.
+    layer_heavy_bytes = (4 * h_dim * h_dim + 3 * inter_dim * h_dim) * 4
+    lm_head_half_bytes = (v_sz // 2) * h_dim * 4
+    hooks = ffi.NexusStreamGpuHooksC(
+        user_ctx=None,
+        put_tensor=ctypes.cast(cb_put, ctypes.c_void_p),
+        linear_f32=ctypes.cast(cb_lin, ctypes.c_void_p),
+        stream_linear_f32=None,
+        remove_tensor=ctypes.cast(cb_rm, ctypes.c_void_p),
+        vram_budget_bytes=2 * layer_heavy_bytes + lm_head_half_bytes,
+        stream_vram_cap_bytes=0,
+    )
+    try:
+        rt.reset()
+        out_cpu = rt.forward_last_f32(prompt, pos_start=0)
+        assert np.all(np.isfinite(out_cpu))
+
+        rt.attach_gpu(hooks)
+        attached = True
+        rt.reset()
+        out_gpu = rt.forward_last_f32(prompt, pos_start=0)
+        assert np.all(np.isfinite(out_gpu))
+        assert float(np.max(np.abs(out_gpu - out_cpu))) < 1e-4
+
+        v5 = rt.get_gpu_stats_v5()
+        assert int(v5["dual_bus_split_calls"]) > 0
+        assert int(v5["dual_bus_gpu_bytes"]) > 0
+        assert int(v5["dual_bus_cpu_bytes"]) > 0
+    finally:
+        if attached:
+            rt.attach_gpu(None)
+        rt.close()
+    assert len(gpu_tensors) == 0
+
+
+def test_221_v56_gpu_mtp_and_batched_argmax_kl0(tmp_path: pathlib.Path) -> None:
+    import ctypes
+    import os
+    from nexus import native_ffi as ffi
+
+    core_lib = ffi._get_core_lib()
+    if core_lib is None or not hasattr(core_lib, "nexus_streaming_runtime_get_gpu_stats_v5"):
+        pytest.skip("native core streaming stats_v5 unavailable")
+
+    v_sz, h_dim, inter_dim, n_layers = 64, 128, 256, 2
+    gp = tmp_path / "v56_gpu_mtp.gguf"
+    _v55_write_titan_gguf(
+        gp,
+        include_mtp=True,
+        seed=56221,
+        v_sz=v_sz,
+        h_dim=h_dim,
+        inter_dim=inter_dim,
+        n_regular_layers=n_layers,
+        max_seq=96,
+    )
+
+    rt = ffi.NativeStreamingRuntime.open_gguf(
+        gp,
+        max_seq_len=96,
+        ring_slots=2,
+        kv_mode=0,
+        kv_codec_mode=0,
+        ram_budget_bytes=64 * 1024 * 1024,
+        pinned_hot_layers=n_layers,
+        enable_ngram_draft=False,
+    )
+    if getattr(rt, "_fn_attach_gpu_v3", None) is None:
+        rt.close()
+        pytest.skip("native core attach_gpu_v3 unavailable")
+
+    gpu_tensors: dict[int, tuple[int, int, int, bytes]] = {}
+    sessions: dict[int, dict[str, Any]] = {}
+    next_sid = {"val": 1}
+    counters = {"hm4_calls": 0, "batched_hm1_calls": 0}
+    attached = False
+    old_gpu_mtp = os.environ.get("NEXUS_GPU_MTP")
+    os.environ["NEXUS_GPU_MTP"] = "1"
+
+    def _read_f32_opt(ptr: Any, n: int) -> np.ndarray:
+        if not ptr:
+            return np.ones(n, dtype=np.float32)
+        arr = np.ctypeslib.as_array(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_float)), shape=(n,))
+        return np.array(arr, dtype=np.float32, copy=True)
+
+    def _rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
+        ms = np.mean(x * x, axis=-1, keepdims=True)
+        return (x / np.sqrt(ms + np.float32(eps))) * w
+
+    def _tensor_f32(tid: int) -> np.ndarray:
+        _qt, rows, cols, raw_bytes = gpu_tensors[int(tid)]
+        return np.frombuffer(raw_bytes, dtype=np.float32).reshape(rows, cols)
+
+    def _put_cb(_ctx, tid, qt, raw_ptr, raw_nb, rows, cols):
+        if not raw_ptr or int(raw_nb) <= 0:
+            return 0
+        gpu_tensors[int(tid)] = (int(qt), int(rows), int(cols), ctypes.string_at(raw_ptr, int(raw_nb)))
+        return 1
+
+    def _lin_cb(_ctx, tid, qt, x_ptr, m, rows, cols, y_ptr):
+        entry = gpu_tensors.get(int(tid))
+        if entry is None or int(qt) != 0 or not x_ptr or not y_ptr:
+            return 0
+        e_qt, e_rows, e_cols, raw_bytes = entry
+        if e_qt != 0 or e_rows != int(rows) or e_cols != int(cols):
+            return 0
+        w = np.frombuffer(raw_bytes, dtype=np.float32).reshape(int(rows), int(cols))
+        x = np.ctypeslib.as_array(ctypes.cast(x_ptr, ctypes.POINTER(ctypes.c_float)), shape=(int(m), int(cols)))
+        y = np.ctypeslib.as_array(ctypes.cast(y_ptr, ctypes.POINTER(ctypes.c_float)), shape=(int(m), int(rows)))
+        y[:] = np.matmul(x, w.T)
+        return 1
+
+    def _rm_cb(_ctx, tid):
+        gpu_tensors.pop(int(tid), None)
+
+    def _create_cb(_ctx, md_ptr, ld_ptr):
+        if not md_ptr or not ld_ptr:
+            return 0
+        md = md_ptr.contents
+        n_res = int(md.num_resident_layers)
+        if n_res <= 0 or int(md.tid_lm_head) == 0:
+            return 0
+        h = int(md.hidden_dim)
+        v = int(md.vocab_size)
+        n_hd = int(md.num_heads)
+        n_kv = int(md.num_kv_heads)
+        hd = int(md.max_hd)
+        max_seq = int(md.max_seq_len)
+        layers = []
+        for li in range(n_res):
+            ld = ld_ptr[li]
+            layers.append({
+                "tid_q": int(ld.tid_q),
+                "tid_k": int(ld.tid_k),
+                "tid_v": int(ld.tid_v),
+                "tid_o": int(ld.tid_o),
+                "tid_gate": int(ld.tid_gate),
+                "tid_up": int(ld.tid_up),
+                "tid_down": int(ld.tid_down),
+                "attn_norm": _read_f32_opt(ld.attn_norm_f32, h),
+                "ffn_norm": _read_f32_opt(ld.ffn_norm_f32, h),
+                "inv_sqrt_d": float(ld.attn_inv_sqrt_d) if float(ld.attn_inv_sqrt_d) > 0.0 else (1.0 / np.sqrt(float(hd))),
+            })
+        sid = next_sid["val"]
+        next_sid["val"] += 1
+        sessions[sid] = {
+            "h": h,
+            "v": v,
+            "n_hd": n_hd,
+            "n_kv": n_kv,
+            "hd": hd,
+            "max_seq": max_seq,
+            "rms_eps": float(md.rms_eps),
+            "tid_lm_head": int(md.tid_lm_head),
+            "final_norm": _read_f32_opt(md.final_norm_f32, h),
+            "layers": layers,
+            "k_cache": np.zeros((n_res, max_seq, n_kv * hd), dtype=np.float32),
+            "v_cache": np.zeros((n_res, max_seq, n_kv * hd), dtype=np.float32),
+        }
+        return sid
+
+    def _destroy_cb(_ctx, sid):
+        sessions.pop(int(sid), None)
+
+    def _reset_cb(_ctx, sid):
+        sess = sessions.get(int(sid))
+        if sess is not None:
+            sess["k_cache"].fill(0.0)
+            sess["v_cache"].fill(0.0)
+
+    def _run_cb(_ctx, sid, x_ptr, _ple_ptr, m, pos_off, upd_kv, head_mode, only_last, logits_ptr, aid_ptr, aval_ptr):
+        sess = sessions.get(int(sid))
+        if sess is None or not x_ptr:
+            return 0
+        m_i = int(m)
+        p_i = int(pos_off)
+        h_dim_s = sess["h"]
+        v_dim_s = sess["v"]
+        n_hd = sess["n_hd"]
+        n_kv = sess["n_kv"]
+        hd = sess["hd"]
+        eps = sess["rms_eps"]
+        if p_i + m_i > sess["max_seq"]:
+            return 0
+        x_io = np.ctypeslib.as_array(ctypes.cast(x_ptr, ctypes.POINTER(ctypes.c_float)), shape=(m_i, h_dim_s))
+        h_cur = np.array(x_io, dtype=np.float32, copy=True)
+        end = p_i + m_i
+        g_rep = n_hd // n_kv
+        for li, lay in enumerate(sess["layers"]):
+            xn = _rmsnorm(h_cur, lay["attn_norm"], eps)
+            q = np.matmul(xn, _tensor_f32(lay["tid_q"]).T).reshape(m_i, n_hd, hd)
+            k = np.matmul(xn, _tensor_f32(lay["tid_k"]).T)
+            val = np.matmul(xn, _tensor_f32(lay["tid_v"]).T)
+            if int(upd_kv) != 0:
+                sess["k_cache"][li, p_i:end] = k
+                sess["v_cache"][li, p_i:end] = val
+                k_all = sess["k_cache"][li, :end]
+                v_all = sess["v_cache"][li, :end]
+            else:
+                k_all = np.concatenate([sess["k_cache"][li, :p_i], k], axis=0) if p_i > 0 else k
+                v_all = np.concatenate([sess["v_cache"][li, :p_i], val], axis=0) if p_i > 0 else val
+            k_h = np.repeat(k_all.reshape(end, n_kv, hd), g_rep, axis=1)
+            v_h = np.repeat(v_all.reshape(end, n_kv, hd), g_rep, axis=1)
+            attn_out = np.zeros((m_i, n_hd, hd), dtype=np.float32)
+            mask = np.arange(end)[None, :] <= (p_i + np.arange(m_i)[:, None])
+            for hi in range(n_hd):
+                scores = np.matmul(q[:, hi, :], k_h[:, hi, :].T) * np.float32(lay["inv_sqrt_d"])
+                scores = np.where(mask, scores, np.float32(-1e30))
+                scores -= np.max(scores, axis=-1, keepdims=True)
+                probs = np.exp(scores)
+                probs /= np.sum(probs, axis=-1, keepdims=True)
+                attn_out[:, hi, :] = np.matmul(probs, v_h[:, hi, :])
+            h_cur = h_cur + np.matmul(attn_out.reshape(m_i, h_dim_s), _tensor_f32(lay["tid_o"]).T)
+            fn = _rmsnorm(h_cur, lay["ffn_norm"], eps)
+            gate = np.matmul(fn, _tensor_f32(lay["tid_gate"]).T)
+            up = np.matmul(fn, _tensor_f32(lay["tid_up"]).T)
+            silu_g = gate / (np.float32(1.0) + np.exp(-np.clip(gate, -30.0, 30.0)))
+            h_cur = h_cur + np.matmul(silu_g * up, _tensor_f32(lay["tid_down"]).T)
+
+        hm = int(head_mode)
+        if hm == 0:
+            return 1
+        if hm == 3:
+            x_io[:] = h_cur
+            return 1
+        h_norm = _rmsnorm(h_cur, sess["final_norm"], eps)
+        w_lm = _tensor_f32(sess["tid_lm_head"])
+        logits = np.matmul(h_norm, w_lm.T)
+        if hm == 2:
+            if not logits_ptr:
+                return 0
+            if int(only_last) != 0:
+                dst = np.ctypeslib.as_array(ctypes.cast(logits_ptr, ctypes.POINTER(ctypes.c_float)), shape=(v_dim_s,))
+                dst[:] = logits[-1]
+            else:
+                dst = np.ctypeslib.as_array(ctypes.cast(logits_ptr, ctypes.POINTER(ctypes.c_float)), shape=(m_i, v_dim_s))
+                dst[:] = logits
+            return 1
+        if hm in (1, 4):
+            if not aid_ptr or not aval_ptr:
+                return 0
+            if int(only_last) != 0:
+                if hm == 4:
+                    counters["hm4_calls"] += 1
+                    x_io[0, :] = h_cur[-1]
+                best_id = int(np.argmax(logits[-1]))
+                ctypes.cast(aid_ptr, ctypes.POINTER(ctypes.c_int32))[0] = best_id
+                ctypes.cast(aval_ptr, ctypes.POINTER(ctypes.c_float))[0] = float(logits[-1, best_id])
+            else:
+                counters["batched_hm1_calls"] += 1
+                ids_out = np.ctypeslib.as_array(ctypes.cast(aid_ptr, ctypes.POINTER(ctypes.c_int32)), shape=(m_i,))
+                vals_out = np.ctypeslib.as_array(ctypes.cast(aval_ptr, ctypes.POINTER(ctypes.c_float)), shape=(m_i,))
+                best_ids = np.argmax(logits, axis=-1).astype(np.int32)
+                ids_out[:] = best_ids
+                vals_out[:] = logits[np.arange(m_i), best_ids]
+            return 1
+        return 0
+
+    cb_put = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32, ctypes.c_uint32,
+    )(_put_cb)
+    cb_lin = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    )(_lin_cb)
+    cb_rm = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64)(_rm_cb)
+    cb_create = ctypes.CFUNCTYPE(
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+        ctypes.POINTER(ffi.NexusGpuResidentModelDescC),
+        ctypes.POINTER(ffi.NexusGpuResidentLayerDescC),
+    )(_create_cb)
+    cb_destroy = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64)(_destroy_cb)
+    cb_reset = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint64)(_reset_cb)
+    cb_run = ctypes.CFUNCTYPE(
+        ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    )(_run_cb)
+
+    hooks_v3 = ffi.NexusStreamGpuHooksV3C(
+        v2=ffi.NexusStreamGpuHooksV2C(
+            base=ffi.NexusStreamGpuHooksC(
+                user_ctx=None,
+                put_tensor=ctypes.cast(cb_put, ctypes.c_void_p),
+                linear_f32=ctypes.cast(cb_lin, ctypes.c_void_p),
+                stream_linear_f32=None,
+                remove_tensor=ctypes.cast(cb_rm, ctypes.c_void_p),
+                vram_budget_bytes=16 * 1024 * 1024,
+                stream_vram_cap_bytes=0,
+            ),
+            flags=0,
+            min_gpu_m=1,
+        ),
+        create_resident_session=ctypes.cast(cb_create, ctypes.c_void_p),
+        destroy_resident_session=ctypes.cast(cb_destroy, ctypes.c_void_p),
+        run_resident_graph_f32=ctypes.cast(cb_run, ctypes.c_void_p),
+        reset_resident_state=ctypes.cast(cb_reset, ctypes.c_void_p),
+    )
+
+    try:
+        rt.attach_gpu_v3(hooks_v3)
+        attached = True
+        assert len(sessions) == 1
+
+        prompt = [10, 11, 12, 13, 14, 15]
+        rt.reset()
+        toks_ar, _ = rt.generate_wave(
+            prompt,
+            max_new_tokens=16,
+            max_draft_len=0,
+            temperature=0.0,
+            enable_guard=False,
+            enable_spec_ngram=False,
+        )
+        rt.reset()
+        toks_mtp, _ = rt.generate_wave(
+            prompt,
+            max_new_tokens=16,
+            max_draft_len=1,
+            temperature=0.0,
+            enable_guard=False,
+            enable_spec_ngram=False,
+        )
+        v5 = rt.get_gpu_stats_v5()
+        kl_divergence = 0.0 if toks_ar == toks_mtp else float("inf")
+        assert len(toks_ar) == 16
+        assert toks_ar == toks_mtp
+        assert kl_divergence == 0.0
+        assert counters["hm4_calls"] > 0
+        assert counters["batched_hm1_calls"] > 0
+        assert int(v5["batched_gpu_argmax_waves"]) > 0
+        assert int(v5["pcie_logits_bytes_saved"]) > 0
+        assert int(v5["mtp_draft_proposed"]) > 0
+    finally:
+        if attached:
+            rt.attach_gpu_v3(None)
+        rt.close()
+        if old_gpu_mtp is None:
+            os.environ.pop("NEXUS_GPU_MTP", None)
+        else:
+            os.environ["NEXUS_GPU_MTP"] = old_gpu_mtp
+    assert len(sessions) == 0
+    assert len(gpu_tensors) == 0
+
+
+def test_222_v56_opencl_part53_and_immutable_part2() -> None:
+    import hashlib
+    import re
+
+    ocl_path = REPO_ROOT / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp"
+    ocl_bytes = ocl_path.read_bytes()
+    has_crlf = b"\r\n" in ocl_bytes
+    has_bare_lf = ocl_bytes.replace(b"\r\n", b"").count(b"\n") > 0
+    assert not (has_crlf and has_bare_lf), "Mixed CRLF/LF line endings in nexus_opencl_gpu.cpp"
+
+    ocl_txt = ocl_bytes.decode("utf-8").replace("\r\n", "\n")
+    parts = re.findall(
+        r'static const char\* (kNexusOpenClKernelsPart\d+)\s*=\s*R"CL\((.*?)\)CL";',
+        ocl_txt,
+        re.S,
+    )
+    assert len(parts) >= 52, f"Expected >= 52 OpenCL kernel parts, found {len(parts)}"
+    part2_sha = None
+    for pname, pbody in parts:
+        crlf_bytes = len(pbody.replace("\n", "\r\n").encode("utf-8"))
+        assert crlf_bytes < 16380, f"{pname} CRLF-equiv size {crlf_bytes} >= 16380"
+        assert "fma(" not in pbody, f"{pname} contains forbidden fma("
+        assert "volatile __local" not in pbody, f"{pname} contains forbidden volatile __local"
+        if pname == "kNexusOpenClKernelsPart2":
+            part2_sha = hashlib.sha256(pbody.encode("utf-8")).hexdigest()
+    expected_p2_sha = "25ed050a82118ed7048cb57a61e0c06c82d8109e232e7f41db4c882a5f6a39c0"
+    assert part2_sha == expected_p2_sha
+
+    for sym in (
+        "nx_vram_ro_bw_probe_u4",
+        "nx_bf16_raw_gemv_m1_w64",
+        "nx_q4_k_gemv_smallm_v2",
+        "nx_batch_row_argmax_stage1_f32",
+        "nx_qkv_norm_rope_kv_f32",
+        "nx_q4_0_qkv_m1",
+        "nx_sparse_block_mask_f32",
+    ):
+        assert sym in ocl_txt, f"Missing OpenCL v56 kernel symbol {sym}"
+
+    capi_txt = (REPO_ROOT / "omni_cloud" / "src" / "tools" / "nexus_cloud_c_api.cpp").read_text(encoding="utf-8")
+    assert "nexus_cloud_probe_gpu_bandwidth_v2" in capi_txt
+
+
+def test_223_v56_vulkan_21_shaders_parity() -> None:
+    import re
+
+    vk_dir = REPO_ROOT / "omni_cloud" / "plugins" / "vulkan"
+    shader_dir = vk_dir / "shaders"
+    cmake_txt = (vk_dir / "CMakeLists.txt").read_text(encoding="utf-8")
+    plugin_txt = (vk_dir / "nexus_gpu_vulkan_plugin.cpp").read_text(encoding="utf-8")
+
+    for sh in ("qkv_norm_rope_kv", "batch_argmax"):
+        sp = shader_dir / f"{sh}.comp"
+        assert sp.is_file(), f"Missing Vulkan shader {sp}"
+        raw = sp.read_bytes()
+        assert b"\r\n" not in raw, f"Shader {sp.name} must use pure LF"
+        assert not raw.startswith(b"\xef\xbb\xbf"), f"Shader {sp.name} has UTF-8 BOM"
+        assert sh in cmake_txt, f"Shader {sh} missing from Vulkan CMakeLists.txt"
+        assert f"{sh}_spv.hpp" in plugin_txt, f"Shader header {sh}_spv.hpp missing from Vulkan plugin"
+
+    comp_files = list(shader_dir.glob("*.comp"))
+    assert len(comp_files) == 21, f"Expected 21 Vulkan .comp shaders, found {len(comp_files)}"
+    assert list(vk_dir.rglob("*.spv")) == [], "Committed .spv files found under omni_cloud/plugins/vulkan/"
+
+    ocm_txt = (REPO_ROOT / "omni_cloud" / "CMakeLists.txt").read_text(encoding="utf-8")
+    m_opt = re.search(r"option\(NEXUS_ENABLE_VULKAN_PLUGIN\s+.*?\s+(ON|OFF)\)", ocm_txt)
+    assert m_opt is not None and m_opt.group(1) == "OFF", "NEXUS_ENABLE_VULKAN_PLUGIN must default OFF"
+
+
+def test_224_v56_refutation_proof_19_and_zero_sleep() -> None:
+    import ast
+    from nexus.ui import run_refutation_suite
+
+    res = run_refutation_suite(seed=46, quick=True)
+    assert bool(res.get("all_passed", False)) is True
+    proofs = res.get("proofs")
+    assert isinstance(proofs, dict) and len(proofs) == 19
+    p19 = proofs.get("olympus_wave64_multibus_aggregation_and_gpu_mtp")
+    assert isinstance(p19, dict) and p19.get("passed") is True
+    assert int(p19.get("bit_flips", -1)) == 0
+    assert float(p19.get("kl_divergence", -1.0)) == 0.0
+
+    def _assert_zero_sleep_ast(py_path: pathlib.Path, prefix: str) -> None:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        top_fns = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        entries = [nm for nm in top_fns if (not prefix or nm.startswith(prefix))]
+        assert entries, f"No entry functions in {py_path}"
+        for entry in entries:
+            seen: set[str] = set()
+            stack = [entry]
+            while stack:
+                cur = stack.pop()
+                if cur in seen or cur not in top_fns:
+                    continue
+                seen.add(cur)
+                for node in ast.walk(top_fns[cur]):
+                    if isinstance(node, ast.Call):
+                        callee = node.func
+                        if isinstance(callee, ast.Attribute) and callee.attr == "sleep":
+                            raise AssertionError(f"sleep() in {py_path}:{cur}:L{node.lineno}")
+                        if isinstance(callee, ast.Name):
+                            if callee.id == "sleep":
+                                raise AssertionError(f"sleep() in {py_path}:{cur}:L{node.lineno}")
+                            if callee.id in top_fns and callee.id not in seen:
+                                stack.append(callee.id)
+
+    _assert_zero_sleep_ast(REPO_ROOT / "nexus" / "ui" / "refutation.py", "")
+    _assert_zero_sleep_ast(REPO_ROOT / "bench" / "bench_universal_v56.py", "")
+
+
+def test_225_v56_api_bus_probe_metrics_and_studio_ui() -> None:
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+    from nexus.api.server import create_app
+    from nexus.ui import render_studio_html
+
+    client = TestClient(create_app())
+    r_bp = client.get("/v1/nexus/bus-probe")
+    assert r_bp.status_code == 200
+    bp_j = r_bp.json()
+    assert bp_j.get("version") == "56.0.0"
+    assert bp_j.get("codename") == "OLYMPUS"
+    assert "gpu_ro_vram_gbps" in bp_j
+    assert "gpu_d2d_vram_gbps" in bp_j
+    assert "aggregate_local_bw_gbps" in bp_j
+    assert float(bp_j.get("ram_bw_gbps", 0.0)) > 0.5
+
+    r_st = client.get("/v1/nexus/stats")
+    assert r_st.status_code == 200
+    st_j = r_st.json()
+    assert isinstance(st_j.get("gpu_stats_v5"), dict)
+
+    r_met = client.get("/metrics")
+    assert r_met.status_code == 200
+    met_txt = r_met.text
+    for metric in (
+        "nexus_dual_bus_split_calls_total",
+        "nexus_dual_bus_cpu_bytes_total",
+        "nexus_batched_gpu_argmax_waves_total",
+        "nexus_pcie_logits_bytes_saved_total",
+    ):
+        assert metric in met_txt, f"Missing Prometheus metric {metric}"
+
+    html_doc = render_studio_html(version="56.0.0", codename="OLYMPUS", model_name="nexus-test", auth_enabled=False)
+    assert "v56.0 OLYMPUS" in html_doc
+    assert "19-Proof" in html_doc
+    assert "cb-pill-olympus19" in html_doc
+    assert "innerHTML" not in html_doc
+    html_no_svg = html_doc.replace("http://www.w3.org/2000/svg", "")
+    assert "http://" not in html_no_svg and "https://" not in html_no_svg
+
+
+def test_226_v56_universal_benchmark_json() -> None:
+    res_path = REPO_ROOT / "bench" / "results" / "v56_universal.json"
+    assert res_path.is_file(), f"Missing {res_path}"
+    raw = res_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    assert data.get("version") == "56.0.0"
+    assert data.get("codename") == "OLYMPUS"
+    assert data.get("anonymized") is True
+    benches = data.get("benchmarks")
+    assert isinstance(benches, dict)
+    for b_idx in range(47, 53):
+        prefix = f"b{b_idx}_"
+        matches = [k for k in benches if k.startswith(prefix)]
+        assert len(matches) == 1, f"Expected exactly 1 benchmark key starting with {prefix}, got {matches}"
+        key = matches[0]
+        entry = benches[key]
+        assert isinstance(entry, dict), f"Benchmark {key} must be a dict"
+        if b_idx == 48:
+            assert entry.get("status") in ("ok", "skipped_no_worker"), f"{key}: {entry}"
+        else:
+            assert entry.get("status") == "ok", f"{key}: {entry}"
+        assert bool(entry.get("ok", False)) is True, f"{key} ok != True"
+    _v55_assert_zero_banned_tokens(raw, "v56_universal.json")
+
+
+def test_227_v56_real_models_json_and_honesty() -> None:
+    res_path = REPO_ROOT / "bench" / "results" / "v56_real_models.json"
+    assert res_path.is_file(), f"Missing {res_path}"
+    raw = res_path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    assert data.get("version") == "56.0.0"
+    assert data.get("codename") == "OLYMPUS"
+    assert data.get("anonymized") is True
+    ckpts = data.get("checkpoints")
+    assert isinstance(ckpts, list) and len(ckpts) >= 1
+    gpu_honest_found = False
+    for idx, ckpt in enumerate(ckpts):
+        nx = ckpt.get("nexus") or {}
+        assert nx.get("status") == "ok", f"ckpt[{idx}] status={nx.get('status')}"
+        assert nx.get("finite_logits") is True, f"ckpt[{idx}] finite_logits"
+        assert nx.get("guard_ok") is True, f"ckpt[{idx}] guard_ok"
+        util = nx.get("bus_utilization_pct_256g")
+        eff = nx.get("effective_weight_gbps")
+        if isinstance(util, (int, float)) and isinstance(eff, (int, float)) and eff > 0.0 and 0.0 <= util <= 100.0:
+            gpu_honest_found = True
+    assert gpu_honest_found, "Expected at least one GPU checkpoint with honest bus_utilization_pct_256g & effective_weight_gbps"
+    _v55_assert_zero_banned_tokens(raw, "v56_real_models.json")
+
+
+def test_228_v56_opencl_gpu_live_self_test() -> None:
+    import subprocess
+
+    worker_win = REPO_ROOT / "omni_cloud" / "build" / "Release" / "nexus-worker.exe"
+    worker_nix = REPO_ROOT / "omni_cloud" / "build" / "nexus-worker"
+    worker = worker_win if worker_win.is_file() else (worker_nix if worker_nix.is_file() else None)
+    if worker is None:
+        pytest.skip("No OpenCL worker binary present")
+
+    proc = subprocess.run([str(worker), "--self-test"], capture_output=True, text=True, timeout=240)
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    assert proc.returncode == 0, f"nexus-worker --self-test failed rc={proc.returncode}:\n{out[-1500:]}"
+    assert "Result: PASS" in out
+    assert "[PASS] opencl_v56_probe_bandwidth_v2" in out
+    assert "[PASS] opencl_v56_w64_parity" in out
+    assert "[PASS] opencl_v56_smallm_v2_and_batch_argmax" in out
+    assert "[PASS] opencl_v56_qkv_fusion_and_sparse_down_exact" in out
+    assert "[PASS] opencl_v56_head_mode4_last_hidden" in out
     assert "vram_after=0" in out
 
 

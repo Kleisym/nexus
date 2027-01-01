@@ -1,0 +1,84 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint V;
+} pc;
+
+struct ArgmaxPair {
+    int id;
+    float val;
+};
+
+layout(std430, binding = 0) readonly buffer Logits { float logits[]; };
+layout(std430, binding = 1) writeonly buffer Out   { ArgmaxPair out_pairs[]; };
+
+shared float s_val[256];
+shared int s_idx[256];
+shared int s_bad[256];
+
+void main() {
+    uint m = gl_WorkGroupID.y;
+    if (gl_WorkGroupID.x != 0u || m >= pc.M || pc.V == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint base = m * pc.V;
+
+    float best_v = 0.0;
+    int best_i = 0x7FFFFFFF;
+    int bad = 0;
+    float bad_v = 0.0;
+
+    for (uint i = tid; i < pc.V; i += 256u) {
+        float v = logits[base + i];
+        if (isnan(v) || isinf(v)) {
+            int cur = isnan(v) ? 2 : 1;
+            if (cur > bad) {
+                bad = cur;
+                bad_v = v;
+            }
+        } else if (bad == 0) {
+            if (best_i == 0x7FFFFFFF || v > best_v || (v == best_v && int(i) < best_i)) {
+                best_v = v;
+                best_i = int(i);
+            }
+        }
+    }
+
+    s_val[tid] = (bad != 0) ? bad_v : best_v;
+    s_idx[tid] = (bad != 0) ? -1 : best_i;
+    s_bad[tid] = bad;
+    barrier();
+
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+            int ba = s_bad[tid];
+            int bb = s_bad[tid + off];
+            bool take_b = false;
+            if (ba == 0 && bb == 0) {
+                int ia = s_idx[tid];
+                int ib = s_idx[tid + off];
+                if (ib != 0x7FFFFFFF &&
+                    (ia == 0x7FFFFFFF ||
+                     s_val[tid + off] > s_val[tid] ||
+                     (s_val[tid + off] == s_val[tid] && ib < ia))) {
+                    take_b = true;
+                }
+            } else if (bb > ba) {
+                take_b = true;
+            }
+            if (take_b) {
+                s_val[tid] = s_val[tid + off];
+                s_idx[tid] = s_idx[tid + off];
+                s_bad[tid] = bb;
+            }
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        out_pairs[m].id = (s_bad[0] != 0) ? -1 : s_idx[0];
+        out_pairs[m].val = s_val[0];
+    }
+}

@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v55.0 TITAN &bull; Offline Control Plane, Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0)</div>
+        <div class="brand-sub">NEXUS v56.0 OLYMPUS &bull; Offline Control Plane, Concurrent Dual-Bus Row-Split, Wave64 K-Quants, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0)</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v55.0 TITAN &mdash; Live 18-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v56.0 OLYMPUS &mdash; Live 19-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 18</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 19</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 18 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, and TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0) proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 19 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), and OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0) proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1211,6 +1211,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-titan18">Startup bus probe, Multi-Bus V4 M=1 PCIe avoidance, 50 OpenCL / 19 Vulkan shaders &amp; native NextN/MTP (KL=0)</div>
         <div class="mt-14" id="cb-chart-titan18"></div>
         <div class="kv-list mt-14" id="cb-kv-titan18"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">19. OLYMPUS Wave64, Multi-Bus &amp; GPU-MTP</span>
+          <span class="pill" id="cb-pill-olympus19">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-olympus19">-- <span class="hint">GB/s agg</span></div>
+        <div class="kpi-sub" id="cb-sub-olympus19">Aggregate bus probe, concurrent Dual-Bus row-split, Wave64 K-quants, GPU-Resident MTP &amp; batched GPU argmax (KL=0)</div>
+        <div class="mt-14" id="cb-chart-olympus19"></div>
+        <div class="kv-list mt-14" id="cb-kv-olympus19"></div>
       </div>
     </div>
 
@@ -2182,7 +2193,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (18 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (19 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2202,6 +2213,7 @@ details.think-box pre {{
     ["hyperion_coalesced_fused_gpu_and_native_server", "16. HYPERION 45-Part GPU, UMA & Native Server"],
     ["aether_gpu_resident_superblock_and_spec_pair", "17. AETHER GPU-Resident, Superblock & SpecPair"],
     ["titan_multibus_saturation_and_mtp_parity", "18. TITAN Multi-Bus, Vector K-Quants & MTP"],
+    ["olympus_wave64_multibus_aggregation_and_gpu_mtp", "19. OLYMPUS Wave64, Multi-Bus & GPU-MTP"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2763,6 +2775,29 @@ details.think-box pre {{
           ["OpenCL / Vulkan", `${{titan18.opencl_parts_count ?? 0}} parts (fma=${{titan18.opencl_cl_fma_count ?? 0}}, vol=${{titan18.opencl_cl_volatile_local_count ?? 0}}) | ${{titan18.vulkan_shaders_count ?? 0}} .comp`],
           ["NextN/MTP Head", `${{String(Boolean(titan18.mtp_ok))}} (loaded=${{titan18.mtp_layers_loaded ?? 0}}, prop=${{titan18.mtp_draft_proposed ?? 0}}, flips=${{titan18.bit_flips ?? "--"}})`],
           ["Elapsed", `${{Number(titan18.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const olympus19 = proofs.olympus_wave64_multibus_aggregation_and_gpu_mtp;
+      if (olympus19) {{
+        setProofPill("cb-pill-olympus19", Boolean(olympus19.passed));
+        $("cb-kpi-olympus19").replaceChildren(
+          document.createTextNode(Number(olympus19.aggregate_local_bw_gbps || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "GB/s agg")
+        );
+        $("cb-sub-olympus19").textContent = `RAM=${{Number(olympus19.ram_bw_gbps || 0).toFixed(2)}} GB/s | split_err=${{Number(olympus19.dual_bus_max_abs_err || 0).toExponential(1)}} | argmax_cut=${{Number(olympus19.pcie_logits_reduction_x || 0).toFixed(0)}}x | KL=${{Number(olympus19.kl_divergence || 0).toFixed(1)}}`;
+        renderCeilingChart("cb-chart-olympus19", [
+          {{ label: "RAM BW", value: olympus19.ram_bw_gbps || 0, color: "#22d3ee" }},
+          {{ label: "Disk Seq BW", value: olympus19.disk_seq_bw_gbps || 0, color: "#818cf8" }},
+          {{ label: "Aggregate Local BW", value: olympus19.aggregate_local_bw_gbps || 0, color: "#34d399" }},
+        ], (v) => v.toFixed(2) + " GB/s");
+        fillKv("cb-kv-olympus19", [
+          ["Aggregate Bus Probe", `${{String(Boolean(olympus19.bus_probe_ok))}} (RAM=${{Number(olympus19.ram_bw_gbps || 0).toFixed(2)}}, agg=${{Number(olympus19.aggregate_local_bw_gbps || 0).toFixed(2)}} GB/s, util=${{Number(olympus19.ro_util_pct_check || 0).toFixed(1)}}%)`],
+          ["Dual-Bus Row-Split", `${{String(Boolean(olympus19.dual_bus_ok))}} (rows=${{olympus19.dual_bus_split_rows ?? 0}}, gpu=${{fmtBytes(olympus19.dual_bus_gpu_bytes)}}, cpu=${{fmtBytes(olympus19.dual_bus_cpu_bytes)}})`],
+          ["Split Err / Flips", `${{Number(olympus19.dual_bus_max_abs_err || 0).toExponential(2)}} | flips=${{olympus19.dual_bus_bit_flips ?? "--"}}`],
+          ["Batched Argmax PCIe", `${{String(Boolean(olympus19.batched_argmax_ok))}} (saved=${{fmtBytes(olympus19.pcie_logits_bytes_saved)}}, ${{Number(olympus19.pcie_logits_reduction_x || 0).toFixed(0)}}x)`],
+          ["StatsV5 ABI", `sizeof=${{olympus19.stats_v5_sizeof ?? 0}} B | split_off=${{olympus19.stats_v5_dual_bus_offset ?? "--"}} | export=${{String(Boolean(olympus19.stats_v5_native_export_present))}}`],
+          ["Elapsed", `${{Number(olympus19.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

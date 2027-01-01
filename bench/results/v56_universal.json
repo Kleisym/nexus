@@ -1,0 +1,161 @@
+{
+  "version": "56.0.0",
+  "codename": "OLYMPUS",
+  "anonymized": true,
+  "quick": false,
+  "zero_sleep": true,
+  "num_proofs": 19,
+  "all_passed": true,
+  "summary": {
+    "ok": 6,
+    "total": 6
+  },
+  "elapsed_s": 230.36,
+  "benchmarks": {
+    "b47_aggregate_bus_probe": {
+      "status": "ok",
+      "ok": true,
+      "rc": 0,
+      "ram_bw_gbps": 13.089,
+      "disk_seq_bw_gbps": 0.0,
+      "aggregate_local_bw_gbps": 13.089,
+      "c_ram_bw_gbps": 9.559,
+      "c_disk_seq_bw_gbps": 0.0,
+      "recommended_stream_gpu_min_m": 24,
+      "recommended_ring_slots": 2,
+      "ro_util_check": {
+        "effective_gbps": 80.0,
+        "peak_gbps": 200.0,
+        "utilization_pct": 40.0,
+        "raw_pct": 40.0,
+        "measured_ro_vram_gbps": 200.0
+      },
+      "probe_py_ms": 47.434,
+      "probe_c_ms": 77.493
+    },
+    "b48_opencl_v56_wave64_self_test": {
+      "status": "ok",
+      "ok": true,
+      "worker_present": true,
+      "returncode": 0,
+      "result_pass": true,
+      "all_spill_zero": true,
+      "vram_after_zero": true,
+      "probe_vram_delta_zero": true,
+      "markers": {
+        "[PASS] opencl_v56_probe_bandwidth_v2": true,
+        "[PASS] opencl_v56_w64_parity": true,
+        "[PASS] opencl_v56_smallm_v2_and_batch_argmax": true,
+        "[PASS] opencl_v56_qkv_fusion_and_sparse_down_exact": true,
+        "[PASS] opencl_v56_head_mode4_last_hidden": true
+      },
+      "elapsed_ms": 56393.95,
+      "ro_vram_gbps": 144.0228,
+      "d2d_vram_gbps": 157.836361,
+      "pcie_gbps": 6.051441,
+      "q4k_w64_gbps": 42.71,
+      "q6k_w64_gbps": 59.12,
+      "iq4xs_w64_gbps": 30.16,
+      "bf16_w64_gbps": 120.24,
+      "q4k_8r_gbps": 46.13,
+      "q6k_8r_gbps": 74.73,
+      "iq4xs_8r_gbps": 51.75,
+      "bf16_8r_gbps": 103.29,
+      "f16_w64_gbps": 122.73,
+      "f16_8r_gbps": 70.25,
+      "smallm_m4_q4k_gbps": 38.2,
+      "smallm_m4_bf16_gbps": 87.2
+    },
+    "b49_dual_bus_row_split_stats_v5": {
+      "status": "ok",
+      "ok": true,
+      "max_abs_err_m1": 4.768e-07,
+      "max_abs_err_m3": 1.52e-06,
+      "vram_layers": 2,
+      "dual_bus_split_calls": 1,
+      "dual_bus_gpu_bytes": 16384,
+      "dual_bus_cpu_bytes": 16384,
+      "dual_bus_tid_calls": 2,
+      "vram_leak_bytes": 0,
+      "live_slots_after_detach": 0,
+      "put_ok": 15,
+      "remove_calls": 15
+    },
+    "b50_gpu_mtp_and_batched_argmax_kl0": {
+      "status": "ok",
+      "ok": true,
+      "max_new_tokens": 12,
+      "bit_flips": 0,
+      "kl_divergence": 0.0,
+      "mtp_layers_loaded": 1,
+      "mtp_draft_proposed": 4,
+      "mtp_draft_accepted": 4,
+      "batched_gpu_argmax_waves": 4,
+      "pcie_logits_bytes_saved": 960,
+      "head_mode4_calls": 4,
+      "batched_argmax_calls": 4,
+      "head_mode2_calls": 0,
+      "vram_leak_bytes": 0,
+      "live_slots_after_destroy": 0,
+      "session_balanced": true
+    },
+    "b51_api_olympus_and_studio_ui": {
+      "status": "ok",
+      "ok": true,
+      "bus_probe_status": 200,
+      "bus_probe_version": "56.0.0",
+      "bus_probe_codename": "OLYMPUS",
+      "bus_probe_has_aggregate_bw": true,
+      "stats_status": 200,
+      "stats_has_gpu_stats_v5": true,
+      "metrics_status": 200,
+      "metrics_present": {
+        "nexus_dual_bus_split_calls_total": true,
+        "nexus_dual_bus_cpu_bytes_total": true,
+        "nexus_batched_gpu_argmax_waves_total": true,
+        "nexus_pcie_logits_bytes_saved_total": true
+      },
+      "studio_inner_html_present": false,
+      "studio_external_cdn_count": 0,
+      "studio_card19_present": true
+    },
+    "b52_refutation_19_proofs": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 19,
+      "total_ms": 165187.088,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true,
+        "titan_multibus_saturation_and_mtp_parity": true,
+        "olympus_wave64_multibus_aggregation_and_gpu_mtp": true
+      },
+      "zero_sleep_bench": {
+        "verified": true,
+        "functions_checked": 15,
+        "hits": []
+      },
+      "zero_sleep_refutation": {
+        "verified": true,
+        "functions_checked": 58,
+        "hits": []
+      }
+    }
+  }
+}

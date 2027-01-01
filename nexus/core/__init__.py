@@ -4,7 +4,14 @@ Exports lossless speculative drafting, exact KL == 0 verification, online
 self-evolving drafters, spectral expert banks, and universal tier planning.
 """
 
-from .bus_probe import HardwareBusProbe, probe_hardware_buses
+from .bus_probe import (
+    AggregateBusProfile,
+    HardwareBusProbe,
+    compute_bus_utilization_pct,
+    compute_ro_bus_utilization_pct,
+    probe_aggregate_buses,
+    probe_hardware_buses,
+)
 from .evo import (
     HyperSamMemory,
     NexusInfinityRegistry,
@@ -67,6 +74,7 @@ from .verify import (
 
 __all__ = [
     "AdaptiveSpecRouter",
+    "AggregateBusProfile",
     "CoalesceCandidate",
     "HardwareBusProbe",
     "HardwareProfile",
@@ -105,10 +113,13 @@ __all__ = [
     "certified_gumbel_sample_exact",
     "coalesce_moe_tree",
     "compact_kv_indices",
+    "compute_bus_utilization_pct",
+    "compute_ro_bus_utilization_pct",
     "moe_spec_gate",
     "optimal_draft_horizon_dense",
     "optimal_moe_tree_budget",
     "pre_sampling_coalesce_proposal",
+    "probe_aggregate_buses",
     "probe_hardware_buses",
     "sigma_nx_phase",
     "solve_tier_lp",

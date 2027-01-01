@@ -1,4 +1,4 @@
-"""NEXUS v55.0 TITAN — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v56.0 OLYMPUS — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -188,6 +188,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # v55.0 TITAN lazy exports
     "HardwareBusProbe": (".core.bus_probe", "HardwareBusProbe"),
     "probe_hardware_buses": (".core.bus_probe", "probe_hardware_buses"),
+    # v56.0 OLYMPUS lazy exports
+    "AggregateBusProfile": (".core.bus_probe", "AggregateBusProfile"),
+    "probe_aggregate_buses": (".core.bus_probe", "probe_aggregate_buses"),
+    "compute_ro_bus_utilization_pct": (".core.bus_probe", "compute_ro_bus_utilization_pct"),
 }
 
 
@@ -394,4 +398,8 @@ __all__ = [
     # v55.0 TITAN exports
     "HardwareBusProbe",
     "probe_hardware_buses",
+    # v56.0 OLYMPUS exports
+    "AggregateBusProfile",
+    "probe_aggregate_buses",
+    "compute_ro_bus_utilization_pct",
 ]

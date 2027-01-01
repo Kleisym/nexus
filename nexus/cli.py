@@ -1,4 +1,4 @@
-"""NEXUS v55.0 TITAN Command-Line Interface.
+"""NEXUS v56.0 OLYMPUS Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
@@ -12,7 +12,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 18-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 19-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -61,7 +61,7 @@ __CLI_VERSION__ = __version__
 
 
 def _cmd_bus_probe(args: argparse.Namespace) -> None:
-    from .core.bus_probe import probe_hardware_buses
+    from .core.bus_probe import _probe_buses_both
     from .native_ffi import NexusCloudHandle, cloud_available, load_cloud_lib
 
     probe_dir = str(getattr(args, "probe_dir", "") or "").strip() or None
@@ -73,7 +73,7 @@ def _cmd_bus_probe(args: argparse.Namespace) -> None:
                 cloud_h = NexusCloudHandle()
             except Exception:
                 cloud_h = None
-        prof = probe_hardware_buses(
+        prof, agg = _probe_buses_both(
             probe_dir=probe_dir,
             include_gpu=want_gpu,
             cloud_handle=cloud_h,
@@ -84,7 +84,13 @@ def _cmd_bus_probe(args: argparse.Namespace) -> None:
                 cloud_h.close()
             except Exception:
                 pass
-    print(json.dumps({"version": __version__, "codename": CODENAME, **prof.to_dict()}, indent=2))
+    payload = {
+        "version": __version__,
+        "codename": CODENAME,
+        **prof.to_dict(),
+        **agg.to_dict(),
+    }
+    print(json.dumps(payload, indent=2))
 
 
 def _cmd_info() -> None:
@@ -2391,10 +2397,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 18-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 19-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 18)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 19)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")

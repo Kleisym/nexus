@@ -1,4 +1,4 @@
-# NEXUS v55.0 TITAN — Android ARM64 Build
+# NEXUS v56.0 OLYMPUS — Android ARM64 Build
 
 Cross-compiles standalone `nexus_core` (`17` base native TUs + optional `I8MM` ISA TU = `nexus_xplane.cpp`,
 `nexus_quant_kernels.cpp`, `nexus_kv_kernels.cpp`, `nexus_nexter.cpp`, `nexus_guard.cpp`,
@@ -80,9 +80,10 @@ adb push android/build_arm64/nexus_tests_arm64 /data/local/tmp/
 adb shell "chmod +x /data/local/tmp/nexus_tests_arm64 && LD_LIBRARY_PATH=/data/local/tmp /data/local/tmp/nexus_tests_arm64"
 ```
 
-## Streaming Portability & Mobile Bandwidth Reality (`v55.0 TITAN`)
+## Streaming Portability & Mobile Bandwidth Reality (`v56.0 OLYMPUS`)
 
-- **Portable Streaming & NDK Safety (`v55.0 TITAN` + `v54.0`/`v53.0`/`v52.0` + Wave 1.5 Audit):**
+- **Portable Streaming & NDK Safety (`v56.0 OLYMPUS` + `v55.0`/`v54.0`/`v53.0`/`v52.0` + Wave 1.5 Audit):**
+  - **`v56.0 OLYMPUS` additions:** `NexusStreamGpuStatsV5` (`304 B`) + `nexus_streaming_runtime_get_gpu_stats_v5`, concurrent Dual-Bus row-split `lm_head` (`std::async`, `vram_after=0`), adaptive GPU-MTP break-even gate (`NEXUS_GPU_MTP`) + `head_mode=4` hidden return + batched GPU argmax (`KL == 0.0`, `8*M` B vs `4*M*V` B), `53` OpenCL parts (`Part51`–`Part53`, Wave64 LDS-`X`, `smallm_v2`, bit-exact block-sparse `FFN_DOWN` `tau=0.0`, `0 B` spill across `281` kernels, immutable `Part2` SHA-256), `21`-shader Vulkan parity plugin (`OFF` default, zero `.spv` committed), `AggregateBusProfile` (`probe_aggregate_buses`), `4` v56 Prometheus metrics, and `19-Proof` Lab (`981/981` `nexus_runtime_test` Tests `1`–`32`, `228` pytest tests, `29/29` `disk_context`, `11/11` `resource_limiter`). Standalone `disk_context` remains at `48.0.0`.
   - **`v55.0 TITAN` additions:** `NexusHardwareBusProfile` (`48 B`) + `nexus_probe_hardware_bus_bw` (`<20 ms` RAM/optional disk probe calibrating `recommended_stream_gpu_min_m`), `NexusStreamGpuStatsV4` (`240 B`) + multi-bus router (default `stream_gpu_min_m=32`, `NEXUS_STREAM_GPU_MIN_M=<int|auto>`), 3-bus prefetch overlap, native `NextN`/`MTP` speculative head (`KL == 0.0`, `bit_flips=0`), `50` OpenCL parts (`Part48`–`Part50`, `0 B` spill, immutable `Part2` SHA-256), `19`-shader Vulkan parity plugin (`OFF` default, zero `.spv` committed), `GET /v1/nexus/bus-probe`, `nexus bus-probe`, and `18-Proof` Lab (`947/947` `nexus_runtime_test` Tests `1`–`30`, `218` pytest tests, `29/29` `disk_context`, `11/11` `resource_limiter`). Standalone `disk_context` remains at `48.0.0`.
   - `NexusStreamingRuntime` (direct sharded `.gguf` v2/v3 via `nexus_streaming_runtime_open_gguf` and direct `.safetensors`/HF directories via `nexus_streaming_runtime_open_safetensors`, `ring_slots=2..4`, `NEXUS_RT_KV_DISK_PAGED`), `nexus_tokenizer_load_hf_json` (sibling `config.json` `bos`/`eos` precedence), and `NexusMoeDiskStreamer` (per-expert demand-paged LRU reads incl. `Q2_K`/`Q3_K`) use POSIX `pread` on Android ARM64 NDK (no mmap exhaustion of virtual address space on oversized multi-GB checkpoints, clean prefetch worker drain on `nexus_streaming_runtime_reset`).
   - **`v54.0 AETHER` ARM64 streaming portability additions:**

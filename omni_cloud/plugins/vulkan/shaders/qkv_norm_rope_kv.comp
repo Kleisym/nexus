@@ -1,0 +1,201 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint pos_offset;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_seq;
+    uint rope_dim;
+    uint rope_stride;
+    float eps;
+    float rope_theta;
+    uint flags;
+} pc;
+
+// Bit flags in pc.flags:
+//   bit 0 (1u):   interleaved RoPE pairs (x[2k], x[2k+1]) vs half-split (x[k], x[k + half_d])
+//   bit 1 (2u):   apply_q_norm
+//   bit 2 (4u):   apply_k_norm
+//   bit 3 (8u):   apply_v_norm
+//   bit 4 (16u):  has_q_norm_w
+//   bit 5 (32u):  has_k_norm_w
+//   bit 6 (64u):  has_v_norm_w
+//   bit 7 (128u): apply_rope
+//   bit 8 (256u): use_rope_tables (read cos_tbl/sin_tbl instead of computing from rope_theta)
+
+layout(std430, binding = 0) buffer QBuf             { float q_vals[]; };
+layout(std430, binding = 1) buffer KBuf             { float k_vals[]; };
+layout(std430, binding = 2) buffer VBuf             { float v_vals[]; };
+layout(std430, binding = 3) readonly buffer QNormW  { float q_norm_w[]; };
+layout(std430, binding = 4) readonly buffer KNormW  { float k_norm_w[]; };
+layout(std430, binding = 5) readonly buffer VNormW  { float v_norm_w[]; };
+layout(std430, binding = 6) readonly buffer CosTbl  { float cos_tbl[]; };
+layout(std430, binding = 7) readonly buffer SinTbl  { float sin_tbl[]; };
+layout(std430, binding = 8) writeonly buffer KCache { float kc_vals[]; };
+layout(std430, binding = 9) writeonly buffer VCache { float vc_vals[]; };
+
+shared float s_red[64];
+
+float reduce_sum64(uint lid, float val) {
+    s_red[lid] = val;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red[lid] += s_red[lid + s];
+        barrier();
+    }
+    return s_red[0];
+}
+
+float safe_eps_value(float eps) {
+    return (!(eps > 0.0) || isinf(eps)) ? 1e-6 : max(eps, 1e-12);
+}
+
+void compute_cos_sin(uint pos, uint k, uint eff_even, bool use_tbl, out float cs, out float sn) {
+    if (use_tbl) {
+        uint roff = pos * pc.rope_stride;
+        cs = cos_tbl[roff + k];
+        sn = sin_tbl[roff + k];
+    } else {
+        float theta = (!(pc.rope_theta > 0.0) || isinf(pc.rope_theta)) ? 10000.0 : pc.rope_theta;
+        float ang = float(pos) * pow(theta, -2.0 * float(k) / float(eff_even));
+        cs = cos(ang);
+        sn = sin(ang);
+    }
+}
+
+void main() {
+    uint wg_x = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (m >= pc.M || pc.head_dim == 0u) return;
+
+    bool interleaved  = (pc.flags & 1u) != 0u;
+    bool apply_q_norm = (pc.flags & 2u) != 0u;
+    bool apply_k_norm = (pc.flags & 4u) != 0u;
+    bool apply_v_norm = (pc.flags & 8u) != 0u;
+    bool has_q_norm_w = (pc.flags & 16u) != 0u;
+    bool has_k_norm_w = (pc.flags & 32u) != 0u;
+    bool has_v_norm_w = (pc.flags & 64u) != 0u;
+    bool apply_rope   = (pc.flags & 128u) != 0u;
+    bool use_tbl      = (pc.flags & 256u) != 0u;
+
+    float eps = safe_eps_value(pc.eps);
+    uint eff = (pc.rope_dim > 0u && pc.rope_dim <= pc.head_dim) ? pc.rope_dim : pc.head_dim;
+    uint half_d = eff >> 1u;
+    uint eff_even = half_d << 1u;
+    uint pos = pc.pos_offset + m;
+    bool pos_ok = (pos >= pc.pos_offset) && (pos < pc.max_seq);
+    bool tbl_ok = !use_tbl || (pos_ok && pc.rope_stride >= half_d);
+    bool do_rope = apply_rope && (half_d > 0u) && tbl_ok;
+
+    if (wg_x < pc.n_heads) {
+        uint h = wg_x;
+        uint base = (m * pc.n_heads + h) * pc.head_dim;
+        if (apply_q_norm) {
+            float ss = 0.0;
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float v = q_vals[base + d];
+                ss += v * v;
+            }
+            float tot = reduce_sum64(lid, ss);
+            float inv = inversesqrt(tot / float(pc.head_dim) + eps);
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float w = has_q_norm_w ? q_norm_w[d] : 1.0;
+                q_vals[base + d] *= inv * w;
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        if (do_rope) {
+            for (uint k = lid; k < half_d; k += 64u) {
+                float cs, sn;
+                compute_cos_sin(pos, k, eff_even, use_tbl, cs, sn);
+                uint i0 = interleaved ? (k << 1u) : k;
+                uint i1 = interleaved ? (i0 + 1u) : (k + half_d);
+                float x0 = q_vals[base + i0];
+                float x1 = q_vals[base + i1];
+                q_vals[base + i0] = x0 * cs - x1 * sn;
+                q_vals[base + i1] = x0 * sn + x1 * cs;
+            }
+        }
+        return;
+    }
+
+    uint rel = wg_x - pc.n_heads;
+    if (rel < pc.n_kv_heads) {
+        uint kv = rel;
+        uint src_base = (m * pc.n_kv_heads + kv) * pc.head_dim;
+        uint dst_base = pos_ok ? ((kv * pc.max_seq + pos) * pc.head_dim) : 0u;
+        if (apply_k_norm) {
+            float ss = 0.0;
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float v = k_vals[src_base + d];
+                ss += v * v;
+            }
+            float tot = reduce_sum64(lid, ss);
+            float inv = inversesqrt(tot / float(pc.head_dim) + eps);
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float w = has_k_norm_w ? k_norm_w[d] : 1.0;
+                k_vals[src_base + d] *= inv * w;
+            }
+            memoryBarrierBuffer();
+            barrier();
+        }
+        if (do_rope) {
+            for (uint k = lid; k < half_d; k += 64u) {
+                float cs, sn;
+                compute_cos_sin(pos, k, eff_even, use_tbl, cs, sn);
+                uint i0 = interleaved ? (k << 1u) : k;
+                uint i1 = interleaved ? (i0 + 1u) : (k + half_d);
+                float x0 = k_vals[src_base + i0];
+                float x1 = k_vals[src_base + i1];
+                float r0 = x0 * cs - x1 * sn;
+                float r1 = x0 * sn + x1 * cs;
+                k_vals[src_base + i0] = r0;
+                k_vals[src_base + i1] = r1;
+                if (pos_ok) {
+                    kc_vals[dst_base + i0] = r0;
+                    kc_vals[dst_base + i1] = r1;
+                }
+            }
+            if (pos_ok) {
+                for (uint d = eff_even + lid; d < pc.head_dim; d += 64u) {
+                    kc_vals[dst_base + d] = k_vals[src_base + d];
+                }
+            }
+        } else if (pos_ok) {
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                kc_vals[dst_base + d] = k_vals[src_base + d];
+            }
+        }
+        return;
+    }
+
+    uint vh = rel - pc.n_kv_heads;
+    if (vh < pc.n_kv_heads) {
+        uint src_base = (m * pc.n_kv_heads + vh) * pc.head_dim;
+        uint dst_base = pos_ok ? ((vh * pc.max_seq + pos) * pc.head_dim) : 0u;
+        if (apply_v_norm) {
+            float ss = 0.0;
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float v = v_vals[src_base + d];
+                ss += v * v;
+            }
+            float tot = reduce_sum64(lid, ss);
+            float inv = inversesqrt(tot / float(pc.head_dim) + eps);
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                float w = has_v_norm_w ? v_norm_w[d] : 1.0;
+                float nv = v_vals[src_base + d] * inv * w;
+                v_vals[src_base + d] = nv;
+                if (pos_ok) vc_vals[dst_base + d] = nv;
+            }
+        } else if (pos_ok) {
+            for (uint d = lid; d < pc.head_dim; d += 64u) {
+                vc_vals[dst_base + d] = v_vals[src_base + d];
+            }
+        }
+    }
+}

@@ -1,4 +1,4 @@
-"""NEXUS v55.0 TITAN — Production Universal FastAPI Server.
+"""NEXUS v56.0 OLYMPUS — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .._version import CODENAME, VERSION_LABEL, __version__
-from ..native_ffi import isa_name, native_available
+from ..native_ffi import _stream_gpu_stats_v5_to_dict, isa_name, native_available
 
 try:
     import torch as _torch  # type: ignore[import-not-found]
@@ -76,8 +76,21 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("pcie_bytes_avoided", "nexus_pcie_bytes_avoided_total", "counter", "Total PCIe transfer bytes avoided by multi-bus routing."),
     ("mtp_draft_proposed", "nexus_mtp_draft_proposed_total", "counter", "Total native NextN/MTP speculative draft tokens proposed."),
     ("mtp_draft_accepted", "nexus_mtp_draft_accepted_total", "counter", "Total native NextN/MTP speculative draft tokens accepted."),
+    ("dual_bus_split_calls", "nexus_dual_bus_split_calls_total", "counter", "Total dual-bus GPU+CPU layer split calls in native streaming runtime."),
+    ("dual_bus_cpu_bytes", "nexus_dual_bus_cpu_bytes_total", "counter", "Total weight bytes streamed on host CPU RAM bus during dual-bus splits."),
+    ("batched_gpu_argmax_waves", "nexus_batched_gpu_argmax_waves_total", "counter", "Total batched GPU argmax speculative verification waves."),
+    ("pcie_logits_bytes_saved", "nexus_pcie_logits_bytes_saved_total", "counter", "Total PCIe logits download bytes saved by batched GPU argmax."),
+)
+_ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
+    {
+        "dual_bus_split_calls",
+        "dual_bus_cpu_bytes",
+        "batched_gpu_argmax_waves",
+        "pcie_logits_bytes_saved",
+    }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v5",
     "gpu_stats_v4",
     "gpu_stats_v3",
     "gpu_stats_v2",
@@ -3071,11 +3084,11 @@ def create_app(
             f"nexus_e2e_speedup_vs_ar {rt['e2e_speedup_vs_ar']:.6f}",
         ]
         for ns_key, ns_prom, ns_type, ns_help in _NATIVE_STREAM_TELEMETRY_SPEC:
-            if ns_key in rt:
+            if ns_key in rt or ns_key in _ALWAYS_EXPORT_V56_TELEMETRY_KEYS:
                 lines.extend([
                     f"# HELP {ns_prom} {ns_help}",
                     f"# TYPE {ns_prom} {ns_type}",
-                    f"{ns_prom} {int(rt[ns_key])}",
+                    f"{ns_prom} {int(rt.get(ns_key, 0))}",
                 ])
         active_pool: NexusModelPool | None = app.state.pool
         sched_running = 0
@@ -3455,6 +3468,10 @@ def create_app(
         be_stats = out.get("text_backend") if isinstance(out.get("text_backend"), dict) else {}
         if isinstance(be_stats.get("gpu_stats_v4"), Mapping):
             out["gpu_stats_v4"] = dict(be_stats["gpu_stats_v4"])
+        if isinstance(be_stats.get("gpu_stats_v5"), Mapping):
+            out["gpu_stats_v5"] = dict(be_stats["gpu_stats_v5"])
+        else:
+            out["gpu_stats_v5"] = _stream_gpu_stats_v5_to_dict(None)
         be_pv = be_stats.get("prefix_vault") if isinstance(be_stats.get("prefix_vault"), Mapping) else None
         if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
             try:
@@ -4178,11 +4195,11 @@ def create_app(
 
     @app.get("/v1/nexus/bus-probe")
     async def nexus_bus_probe(probe_dir: str | None = None) -> dict[str, Any]:
-        from ..core.bus_probe import probe_hardware_buses
+        from ..core.bus_probe import _probe_buses_both
 
         be = getattr(app.state, "backend", None)
         cloud_h = getattr(be, "_cloud", None) if be is not None else None
-        probe = probe_hardware_buses(
+        probe, agg = _probe_buses_both(
             probe_dir=probe_dir,
             include_gpu=cloud_h is not None,
             cloud_handle=cloud_h,
@@ -4191,6 +4208,10 @@ def create_app(
             "version": __version__,
             "codename": CODENAME,
             **probe.to_dict(),
+            "gpu_ro_vram_gbps": agg.gpu_ro_vram_gbps,
+            "gpu_d2d_vram_gbps": agg.gpu_d2d_vram_gbps,
+            "aggregate_local_bw_gbps": agg.aggregate_local_bw_gbps,
+            "honest_note": agg.honest_note,
         }
 
     @app.get("/v1/nexus/bandwidth/report")

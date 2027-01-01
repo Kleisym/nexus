@@ -748,6 +748,8 @@ public:
 
     // v55.0 TITAN: Probe effective D2D VRAM and H2D PCIe bandwidth in GB/s (frees temp buffers).
     bool probe_bandwidth(double* out_vram_gbps, double* out_pcie_gbps);
+    // v56.0 OLYMPUS: Probe real RO GDDR5 streaming BW (uint4), D2D copy BW, and H2D PCIe BW in GB/s (frees temp buffers).
+    bool probe_bandwidth_v2(double* out_ro_gbps, double* out_d2d_gbps, double* out_pcie_gbps);
 
     void flush() noexcept override;
     void finish() noexcept override;

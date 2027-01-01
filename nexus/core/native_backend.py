@@ -1,4 +1,4 @@
-"""NEXUS v55.0 TITAN — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v56.0 OLYMPUS — Direct C++20 Native Streaming Chat Backend.
 
 Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional GPU V3/V2/V1
 hooks (`NexusStreamGpuHooksV3C` / `V2C` / `C`) behind an async, thread-safe
@@ -50,6 +50,7 @@ from ..native_ffi import (
     _stream_gpu_stats_v2_to_dict,
     _stream_gpu_stats_v3_to_dict,
     _stream_gpu_stats_v4_to_dict,
+    _stream_gpu_stats_v5_to_dict,
     cloud_available,
     load_cloud_lib,
     load_core_lib,
@@ -2157,12 +2158,31 @@ class NativeStreamingBackend:
             if clear_disk:
                 self._prefix_vault.clear(clear_disk=True)
 
+    def gpu_stats_v5(self) -> dict[str, Any]:
+        """Read v56.0 GPU V5 telemetry with graceful fallback to V4 counters."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return _stream_gpu_stats_v5_to_dict(None)
+            if callable(getattr(self._rt, "get_gpu_stats_v5", None)):
+                try:
+                    return self._rt.get_gpu_stats_v5()
+                except Exception:
+                    pass
+            v4_base: dict[str, int] = _stream_gpu_stats_v4_to_dict(None)
+            if callable(getattr(self._rt, "get_gpu_stats_v4", None)):
+                try:
+                    v4_base = self._rt.get_gpu_stats_v4()
+                except Exception:
+                    v4_base = _stream_gpu_stats_v4_to_dict(None)
+            return _stream_gpu_stats_v5_to_dict(None, v4_base=v4_base)
+
     def stats(self) -> dict[str, Any]:
         with self._thread_lock:
             rt_stats: dict[str, Any] = {}
             gpu_v2: dict[str, int] = _stream_gpu_stats_v2_to_dict(None)
             gpu_v3: dict[str, int] = _stream_gpu_stats_v3_to_dict(None)
             gpu_v4: dict[str, int] = _stream_gpu_stats_v4_to_dict(None, v3_base=gpu_v3)
+            gpu_v5: dict[str, Any] = _stream_gpu_stats_v5_to_dict(None, v4_base=gpu_v4)
             if not self._closed and self._rt is not None:
                 try:
                     rt_stats = self._rt.get_stats()
@@ -2186,6 +2206,13 @@ class NativeStreamingBackend:
                         gpu_v4 = _stream_gpu_stats_v4_to_dict(None, v3_base=gpu_v3)
                 else:
                     gpu_v4 = _stream_gpu_stats_v4_to_dict(None, v3_base=gpu_v3)
+                if callable(getattr(self._rt, "get_gpu_stats_v5", None)):
+                    try:
+                        gpu_v5 = self._rt.get_gpu_stats_v5()
+                    except Exception:
+                        gpu_v5 = _stream_gpu_stats_v5_to_dict(None, v4_base=gpu_v4)
+                else:
+                    gpu_v5 = _stream_gpu_stats_v5_to_dict(None, v4_base=gpu_v4)
                 if self._gpu_v3_attached:
                     gpu_v2 = {k: int(gpu_v3.get(k, 0)) for k in gpu_v2}
 
@@ -2287,12 +2314,22 @@ class NativeStreamingBackend:
                     "gpu_stats_v2": dict(gpu_v2),
                     "gpu_stats_v3": dict(gpu_v3),
                     "gpu_stats_v4": dict(gpu_v4),
+                    "gpu_stats_v5": dict(gpu_v5),
                     "multi_bus_cpu_stream_calls": int(gpu_v4.get("multi_bus_cpu_stream_calls", 0)),
                     "pcie_bytes_avoided": int(gpu_v4.get("pcie_bytes_avoided", 0)),
                     "mtp_layers_loaded": int(gpu_v4.get("mtp_layers_loaded", 0)),
                     "mtp_draft_proposed": int(gpu_v4.get("mtp_draft_proposed", 0)),
                     "mtp_draft_accepted": int(gpu_v4.get("mtp_draft_accepted", 0)),
                     "active_stream_gpu_min_m": int(gpu_v4.get("active_stream_gpu_min_m", 0)),
+                    "dual_bus_split_calls": int(gpu_v5.get("dual_bus_split_calls", 0)),
+                    "dual_bus_gpu_bytes": int(gpu_v5.get("dual_bus_gpu_bytes", 0)),
+                    "dual_bus_cpu_bytes": int(gpu_v5.get("dual_bus_cpu_bytes", 0)),
+                    "batched_gpu_argmax_waves": int(gpu_v5.get("batched_gpu_argmax_waves", 0)),
+                    "pcie_logits_bytes_saved": int(gpu_v5.get("pcie_logits_bytes_saved", 0)),
+                    "gpu_sparse_ffn_blocks_skipped": int(gpu_v5.get("gpu_sparse_ffn_blocks_skipped", 0)),
+                    "gpu_sparse_ffn_blocks_total": int(gpu_v5.get("gpu_sparse_ffn_blocks_total", 0)),
+                    "gpu_ro_vram_gbps_x100": int(gpu_v5.get("gpu_ro_vram_gbps_x100", 0)),
+                    "gpu_ro_vram_gbps": float(gpu_v5.get("gpu_ro_vram_gbps", 0.0)),
                     "resident_graph": resident_graph,
                     "vram_moe": vram_moe,
                     "engram": engram,

@@ -4810,6 +4810,33 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v4(
 
 #endif /* NEXUS_V55_TITAN_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v56.0 OLYMPUS ABI — Concurrent Multi-Bus Row-Split, GPU-Resident MTP,
+ * Batched GPU Argmax, and Sparse-FFN / VRAM Telemetry
+ * ============================================================================ */
+#ifndef NEXUS_V56_OLYMPUS_ABI_DEFINED
+#define NEXUS_V56_OLYMPUS_ABI_DEFINED 1
+
+typedef struct NexusStreamGpuStatsV5 {
+    NexusStreamGpuStatsV4 v4;                 /* 240 B */
+    uint64_t dual_bus_split_calls;            /* 248 B */
+    uint64_t dual_bus_gpu_bytes;              /* 256 B */
+    uint64_t dual_bus_cpu_bytes;              /* 264 B */
+    uint64_t batched_gpu_argmax_waves;        /* 272 B */
+    uint64_t pcie_logits_bytes_saved;         /* 280 B */
+    uint64_t gpu_sparse_ffn_blocks_skipped;   /* 288 B */
+    uint64_t gpu_sparse_ffn_blocks_total;     /* 296 B */
+    uint32_t gpu_ro_vram_gbps_x100;           /* 300 B */
+    uint32_t reserved0;                       /* 304 B */
+} NexusStreamGpuStatsV5;
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v5(
+    NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV5* out_stats
+);
+
+#endif /* NEXUS_V56_OLYMPUS_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif
