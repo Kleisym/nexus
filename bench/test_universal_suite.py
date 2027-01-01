@@ -11088,7 +11088,7 @@ def test_150_v49_legacy_eradication_and_bench21_zero_sleep() -> None:
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "NEXUS v59.0 FRONTIER CI" in ci_txt
     assert "260 Tests" in ci_txt
-    assert "len(parts) < 59" in ci_txt
+    assert "len(parts) < 61" in ci_txt
     assert "nexus_runtime_test" in ci_txt
     assert "bench_21_v49_sovereign_standalone_and_10x" in ci_txt
 
@@ -11543,7 +11543,7 @@ def test_160_v50_apex_12proof_bench22_zero_sleep_and_packaging() -> None:
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "NEXUS v59.0 FRONTIER CI" in ci_txt
     assert "260 Tests" in ci_txt
-    assert "len(parts) < 59" in ci_txt
+    assert "len(parts) < 61" in ci_txt
     assert "61+ OpenCL parts" in ci_txt
     assert "bench_22_v50_apex_universal_and_ceiling_breakers" in ci_txt
 
@@ -12825,7 +12825,7 @@ def test_170_v51_infinity_14proof_bench23_zero_sleep_and_packaging() -> None:
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "NEXUS v59.0 FRONTIER CI" in ci_txt
     assert "61+ OpenCL parts" in ci_txt
-    assert "len(parts) < 59" in ci_txt
+    assert "len(parts) < 61" in ci_txt
     assert "260 Tests" in ci_txt
     assert "bench_23_v51_infinity_giant_on_small_hw" in ci_txt
 
@@ -14014,8 +14014,8 @@ def test_180_v52_metadata_and_opencl_43_parts() -> None:
     ci_txt = (repo_root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "NEXUS v59.0 FRONTIER CI" in ci_txt
     assert "52" in ci_txt
-    assert "len(parts) < 59" in ci_txt
-    assert "248" in ci_txt
+    assert "len(parts) < 61" in ci_txt
+    assert "260" in ci_txt
     assert "bench_universal_v52.py" in ci_txt
 
     ocl_txt = (repo_root / "omni_cloud" / "src" / "cloud" / "nexus_opencl_gpu.cpp").read_text(encoding="utf-8").replace("\r\n", "\n")
