@@ -1,11 +1,13 @@
-// NEXUS v48.0 OMEGA Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v55.0 TITAN Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
 // Uses build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
 //   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, d_e8_lut)
 //   - Reusable command buffer + fence (replaces per-dispatch alloc/free + vkQueueWaitIdle)
 //   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
-//   - Full quantized support: Q4_0 (2), Q8_0 (8), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
-//   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, gqa_attention, argmax_rows
+//   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
+//     IQ4_XS (23), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
+//   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, gqa_attention,
+//     deltanet_recur, argmax_rows
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_nxq_tables.hpp"
@@ -15,6 +17,12 @@
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
 #include "q4_0_gemv_spv.hpp"
 #include "q8_0_gemv_spv.hpp"
+#include "bf16_gemv_spv.hpp"
+#include "f16_gemv_spv.hpp"
+#include "q4_k_gemv_spv.hpp"
+#include "q6_k_gemv_spv.hpp"
+#include "iq4_xs_gemv_spv.hpp"
+#include "q3_k_gemv_spv.hpp"
 #include "rmsnorm_spv.hpp"
 #include "silu_mul_spv.hpp"
 #include "add_inplace_spv.hpp"
@@ -24,6 +32,7 @@
 #include "nxq2_e8_gemv_spv.hpp"
 #include "rope_kv_spv.hpp"
 #include "gqa_attn_spv.hpp"
+#include "deltanet_recur_spv.hpp"
 #include "argmax_spv.hpp"
 #endif
 
@@ -54,15 +63,27 @@ static inline bool vk_is_nxq(int32_t qtype) noexcept {
 }
 
 static inline uint64_t vk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
+    if (qtype == 1 || qtype == 30) return static_cast<uint64_t>(cols) * 2ull;
     if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
+    if (qtype == 11) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    if (qtype == 12) return static_cast<uint64_t>(cols / 256u) * 144ull;
+    if (qtype == 14) return static_cast<uint64_t>(cols / 256u) * 210ull;
+    if (qtype == 23) return static_cast<uint64_t>(cols / 256u) * 136ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
     return 0ull;
 }
 
 static inline bool vk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
-    if (cols == 0u || (cols % 32u) != 0u) return false;
-    return qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43;
+    if (cols == 0u) return false;
+    if (qtype == 1 || qtype == 30) return true;
+    if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) {
+        return (cols % 32u) == 0u;
+    }
+    if (qtype == 11 || qtype == 12 || qtype == 14 || qtype == 23) {
+        return cols >= 256u && (cols % 256u) == 0u;
+    }
+    return false;
 }
 
 struct VkBuf {
@@ -110,6 +131,7 @@ struct VulkanCtx {
     VkPhysicalDeviceMemoryProperties mem_props{};
     VkPipe p_q4{}, p_q8{}, p_rms{}, p_silu{}, p_add{}, p_fwht{};
     VkPipe p_nxq4{}, p_nxq2{}, p_nxq2_e8{}, p_rope{}, p_gqa{}, p_argmax{};
+    VkPipe p_bf16{}, p_f16{}, p_q4k{}, p_q6k{}, p_iq4xs{}, p_q3k{}, p_deltanet{};
     VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, d_e8_lut{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
@@ -279,7 +301,7 @@ struct VulkanCtx {
 
     bool dispatch_n(const VkPipe& p, const VkBuf* const* bufs, uint32_t nb,
                     const void* pc, uint32_t pc_bytes, uint32_t gx, uint32_t gy, uint32_t gz) noexcept {
-        if (p.pipe == VK_NULL_HANDLE || nb != p.num_bindings || nb > 6u ||
+        if (p.pipe == VK_NULL_HANDLE || nb != p.num_bindings || nb > 10u ||
             desc_pool == VK_NULL_HANDLE || cmd_buf == VK_NULL_HANDLE || cmd_fence == VK_NULL_HANDLE) {
             return false;
         }
@@ -290,8 +312,8 @@ struct VulkanCtx {
         dsai.pSetLayouts = &p.dsl;
         VkDescriptorSet ds = VK_NULL_HANDLE;
         if (vkAllocateDescriptorSets(device, &dsai, &ds) != VK_SUCCESS) return false;
-        VkDescriptorBufferInfo bi[6]{};
-        VkWriteDescriptorSet ws[6]{};
+        VkDescriptorBufferInfo bi[10]{};
+        VkWriteDescriptorSet ws[10]{};
         for (uint32_t i = 0u; i < nb; ++i) {
             bi[i] = {bufs[i]->buf, 0u, VK_WHOLE_SIZE};
             ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -333,6 +355,27 @@ struct VulkanCtx {
                           (total_blocks + 7u) / 8u, 1u, 1u);
     }
 
+    bool dispatch_deltanet_recur(const VkBuf& qkv, const VkBuf& z,
+                                 const VkBuf& alpha, const VkBuf& beta,
+                                 const VkBuf& ssm_a, const VkBuf* dt_bias, const VkBuf* ssm_norm,
+                                 const VkBuf& s_state_in, const VkBuf& s_state_out, const VkBuf& out_y,
+                                 uint32_t M, uint32_t nqk, uint32_t nv, uint32_t dk, uint32_t dv,
+                                 float rms_eps, bool a_is_log) noexcept {
+        if (p_deltanet.pipe == VK_NULL_HANDLE || M == 0u || nqk == 0u || nv == 0u ||
+            dk == 0u || dv == 0u || dk > 256u || dv > 256u) {
+            return false;
+        }
+        const VkBuf& dtb = dt_bias ? *dt_bias : ssm_a;
+        const VkBuf& nrm = ssm_norm ? *ssm_norm : ssm_a;
+        struct {
+            uint32_t M, nqk, nv, dk, dv;
+            float rms_eps;
+            uint32_t a_is_log, has_dt_bias, has_norm;
+        } pc{M, nqk, nv, dk, dv, rms_eps, a_is_log ? 1u : 0u, dt_bias ? 1u : 0u, ssm_norm ? 1u : 0u};
+        const VkBuf* bs[10]{&qkv, &z, &alpha, &beta, &ssm_a, &dtb, &nrm, &s_state_in, &s_state_out, &out_y};
+        return dispatch_n(p_deltanet, bs, 10u, &pc, sizeof(pc), nv, 1u, 1u);
+    }
+
     void release_locked() noexcept {
         if (device != VK_NULL_HANDLE) {
             (void)vkDeviceWaitIdle(device);
@@ -352,6 +395,8 @@ struct VulkanCtx {
             destroy_pipe(p_q4); destroy_pipe(p_q8); destroy_pipe(p_rms); destroy_pipe(p_silu);
             destroy_pipe(p_add); destroy_pipe(p_fwht); destroy_pipe(p_nxq4); destroy_pipe(p_nxq2);
             destroy_pipe(p_nxq2_e8); destroy_pipe(p_rope); destroy_pipe(p_gqa); destroy_pipe(p_argmax);
+            destroy_pipe(p_bf16); destroy_pipe(p_f16); destroy_pipe(p_q4k); destroy_pipe(p_q6k);
+            destroy_pipe(p_iq4xs); destroy_pipe(p_q3k); destroy_pipe(p_deltanet);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -470,6 +515,12 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
 #if defined(NEXUS_VK_HAS_SPV) && NEXUS_VK_HAS_SPV
     (void)c->create_pipe(nexus::vk_spv::k_q4_0_gemv_spv, sizeof(nexus::vk_spv::k_q4_0_gemv_spv), 3u, 16u, c->p_q4);
     (void)c->create_pipe(nexus::vk_spv::k_q8_0_gemv_spv, sizeof(nexus::vk_spv::k_q8_0_gemv_spv), 3u, 16u, c->p_q8);
+    (void)c->create_pipe(nexus::vk_spv::k_bf16_gemv_spv, sizeof(nexus::vk_spv::k_bf16_gemv_spv), 3u, 16u, c->p_bf16);
+    (void)c->create_pipe(nexus::vk_spv::k_f16_gemv_spv, sizeof(nexus::vk_spv::k_f16_gemv_spv), 3u, 16u, c->p_f16);
+    (void)c->create_pipe(nexus::vk_spv::k_q4_k_gemv_spv, sizeof(nexus::vk_spv::k_q4_k_gemv_spv), 3u, 16u, c->p_q4k);
+    (void)c->create_pipe(nexus::vk_spv::k_q6_k_gemv_spv, sizeof(nexus::vk_spv::k_q6_k_gemv_spv), 3u, 16u, c->p_q6k);
+    (void)c->create_pipe(nexus::vk_spv::k_iq4_xs_gemv_spv, sizeof(nexus::vk_spv::k_iq4_xs_gemv_spv), 3u, 16u, c->p_iq4xs);
+    (void)c->create_pipe(nexus::vk_spv::k_q3_k_gemv_spv, sizeof(nexus::vk_spv::k_q3_k_gemv_spv), 3u, 16u, c->p_q3k);
     (void)c->create_pipe(nexus::vk_spv::k_rmsnorm_spv, sizeof(nexus::vk_spv::k_rmsnorm_spv), 3u, 16u, c->p_rms);
     (void)c->create_pipe(nexus::vk_spv::k_silu_mul_spv, sizeof(nexus::vk_spv::k_silu_mul_spv), 3u, 4u, c->p_silu);
     (void)c->create_pipe(nexus::vk_spv::k_add_inplace_spv, sizeof(nexus::vk_spv::k_add_inplace_spv), 2u, 4u, c->p_add);
@@ -479,6 +530,7 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_nxq2_e8_gemv_spv, sizeof(nexus::vk_spv::k_nxq2_e8_gemv_spv), 4u, 16u, c->p_nxq2_e8);
     (void)c->create_pipe(nexus::vk_spv::k_rope_kv_spv, sizeof(nexus::vk_spv::k_rope_kv_spv), 5u, 28u, c->p_rope);
     (void)c->create_pipe(nexus::vk_spv::k_gqa_attn_spv, sizeof(nexus::vk_spv::k_gqa_attn_spv), 4u, 24u, c->p_gqa);
+    (void)c->create_pipe(nexus::vk_spv::k_deltanet_recur_spv, sizeof(nexus::vk_spv::k_deltanet_recur_spv), 10u, 36u, c->p_deltanet);
     (void)c->create_pipe(nexus::vk_spv::k_argmax_spv, sizeof(nexus::vk_spv::k_argmax_spv), 2u, 8u, c->p_argmax);
 #endif
     uint64_t dev_local = 0ull;
@@ -640,8 +692,14 @@ static bool vk_dispatch_quant_locked(VulkanCtx* c, const VkQuantTensor& qt, cons
     }
     const uint32_t pc[4]{M, N, K, add_to_y ? 1u : 0u};
     bool ok = false;
-    if (qt.qtype == 2) ok = c->dispatch3(c->p_q4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    if (qt.qtype == 1) ok = c->dispatch3(c->p_f16, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 2) ok = c->dispatch3(c->p_q4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 8) ok = c->dispatch3(c->p_q8, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 11) ok = c->dispatch3(c->p_q3k, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 12) ok = c->dispatch3(c->p_q4k, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 14) ok = c->dispatch3(c->p_q6k, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 23) ok = c->dispatch3(c->p_iq4xs, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 30) ok = c->dispatch3(c->p_bf16, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 40) ok = c->dispatch3(c->p_nxq4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 41) ok = c->dispatch3(c->p_nxq2, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 43) {

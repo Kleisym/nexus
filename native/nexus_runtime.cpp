@@ -7798,6 +7798,39 @@ struct NexusStreamingRuntime {
     std::atomic<uint64_t> stat_vram_moe_misses{0ull};
     std::atomic<uint64_t> stat_vram_moe_evictions{0ull};
     std::atomic<uint64_t> stat_vram_moe_slots_used{0ull};
+    // v55.0 TITAN: Multi-Bus Parallel Router & Native NextN/MTP Speculative Head
+    struct MtpHead {
+        bool discovered = false;
+        bool loaded = false;
+        uint32_t block_idx = 0u;
+        uint32_t nextn_block_cnt = 0u;
+        StreamTensorLoc enorm_loc{};
+        StreamTensorLoc hnorm_loc{};
+        StreamTensorLoc eh_proj_loc{};
+        StreamTensorLoc shared_head_norm_loc{};
+        std::vector<float> enorm_f32;
+        std::vector<float> hnorm_f32;
+        std::vector<float> shared_head_norm_f32;
+        std::vector<uint8_t> eh_proj_raw;
+        bool has_eh_proj = false;
+        bool has_blk_weights = false;
+    };
+    MtpHead mtp;
+    bool last_hidden_valid = false;
+    std::vector<float> ws_last_hidden_f32;
+    std::vector<float> ws_mtp_e_buf;
+    std::vector<float> ws_mtp_e_norm;
+    std::vector<float> ws_mtp_h_norm;
+    std::vector<float> ws_mtp_cat;
+    std::vector<float> ws_mtp_x;
+    std::vector<float> ws_mtp_x_norm;
+    std::vector<float> ws_mtp_logits;
+    uint32_t stream_gpu_min_m = 32u;
+    std::atomic<uint64_t> stat_multi_bus_cpu_stream_calls{0ull};
+    std::atomic<uint64_t> stat_pcie_bytes_avoided{0ull};
+    uint64_t stat_mtp_draft_proposed = 0ull;
+    uint64_t stat_mtp_draft_accepted = 0ull;
+
     std::atomic<int32_t> cancel_requested{0};
 
     // 3-tier MoE VRAM hot-expert pool (LRU-K2 promotion from RAM/NVMe)
@@ -9174,7 +9207,10 @@ struct NexusStreamingRuntime {
                        gpu_hooks.stream_vram_cap_bytes > 0ull &&
                        t.byte_size >= 65536ull &&
                        raw_or_null != nullptr) {
-                if (gpu_hooks.stream_linear_f32(
+                if (M < stream_gpu_min_m) {
+                    stat_multi_bus_cpu_stream_calls.fetch_add(1ull, std::memory_order_relaxed);
+                    stat_pcie_bytes_avoided.fetch_add(t.byte_size, std::memory_order_relaxed);
+                } else if (gpu_hooks.stream_linear_f32(
                         gpu_hooks.user_ctx, t.qtype, raw_or_null, t.byte_size,
                         x, M, rows, cols, gpu_hooks.stream_vram_cap_bytes, y) == 1) {
                     stat_gpu_calls.fetch_add(1ull, std::memory_order_relaxed);
@@ -9296,31 +9332,44 @@ struct NexusStreamingRuntime {
 
     void enqueue_next_streamed_prefetch(uint32_t after_layer) noexcept {
         if (eff_ring_slots < 2u || tensor_stream_mode || !prefetch_thread.joinable()) return;
-        uint32_t target = num_layers;
-        for (uint32_t nl = after_layer + 1u; nl < num_layers; ++nl) {
+        const uint32_t max_lookahead = (std::min<uint32_t>)(eff_ring_slots - 1u, 2u);
+        uint32_t targets[2] = {num_layers, num_layers};
+        uint32_t n_targets = 0u;
+        for (uint32_t nl = after_layer + 1u; nl < num_layers && n_targets < max_lookahead; ++nl) {
             if (!is_pinned[nl]) {
-                target = nl;
-                break;
+                targets[n_targets++] = nl;
             }
         }
-        if (target >= num_layers) return;
+        if (n_targets == 0u) return;
+        bool queued_any = false;
         {
             std::lock_guard<std::mutex> lk(ring_mtx);
             if (stop_worker) return;
-            for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
-                if (ring_slots[s].layer_id == static_cast<int32_t>(target) &&
-                    (ring_slots[s].state == SlotState::READY || ring_slots[s].state == SlotState::LOADING)) {
-                    return;
+            for (uint32_t ti = 0u; ti < n_targets; ++ti) {
+                const uint32_t target = targets[ti];
+                bool skip = false;
+                for (uint32_t s = 0u; s < eff_ring_slots; ++s) {
+                    if (ring_slots[s].layer_id == static_cast<int32_t>(target) &&
+                        (ring_slots[s].state == SlotState::READY || ring_slots[s].state == SlotState::LOADING)) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+                for (uint32_t qid : prefetch_queue) {
+                    if (qid == target) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (skip) continue;
+                if (prefetch_queue.size() < eff_ring_slots) {
+                    prefetch_queue.push_back(target);
+                    queued_any = true;
                 }
             }
-            for (uint32_t qid : prefetch_queue) {
-                if (qid == target) return;
-            }
-            if (prefetch_queue.size() < eff_ring_slots) {
-                prefetch_queue.push_back(target);
-            }
         }
-        ring_cv.notify_one();
+        if (queued_any) ring_cv.notify_all();
     }
 
     bool acquire_streamed_layer(uint32_t layer_idx, uint32_t& out_slot_idx) noexcept {
@@ -10370,6 +10419,11 @@ struct NexusStreamingRuntime {
         stat_resident_graph_calls.store(0ull, std::memory_order_relaxed);
         stat_resident_syncs_saved.store(0ull, std::memory_order_relaxed);
         stat_engram_direct_io_bytes.store(0ull, std::memory_order_relaxed);
+        stat_multi_bus_cpu_stream_calls.store(0ull, std::memory_order_relaxed);
+        stat_pcie_bytes_avoided.store(0ull, std::memory_order_relaxed);
+        stat_mtp_draft_proposed = 0ull;
+        stat_mtp_draft_accepted = 0ull;
+        last_hidden_valid = false;
         cancel_requested.store(0, std::memory_order_release);
         stat_verify_waves = 0ull;
         stat_draft_proposed = 0ull;
@@ -12360,6 +12414,66 @@ struct NexusStreamingRuntime {
         return true;
     }
 
+    bool propose_mtp_token(int32_t pending_tok, int32_t& out_tok) {
+        out_tok = -1;
+        if (!mtp.loaded || !mtp.has_eh_proj || !last_hidden_valid ||
+            pending_tok < 0 || static_cast<uint32_t>(pending_tok) >= vocab_size ||
+            ws_last_hidden_f32.size() < hidden_dim) {
+            return false;
+        }
+        const uint32_t H = hidden_dim;
+        const uint32_t V = vocab_size;
+        ws_mtp_e_buf.resize(H);
+        ws_mtp_e_norm.resize(H);
+        ws_mtp_h_norm.resize(H);
+        ws_mtp_cat.resize(static_cast<size_t>(2u) * H);
+        ws_mtp_x.resize(H);
+        ws_mtp_x_norm.resize(H);
+        ws_mtp_logits.resize(V);
+
+        if (!gather_embeddings_f32(&pending_tok, 1u, ws_mtp_e_buf.data())) return false;
+        if (has_ple && final_logit_softcapping > 0.0f) {
+            scale_vec_f32(ws_mtp_e_buf.data(), std::sqrt(static_cast<float>(H)), H);
+        }
+        if (nexus_rmsnorm_f32(ws_mtp_e_buf.data(), mtp.enorm_f32.data(), 1u, H, rms_eps, ws_mtp_e_norm.data()) != 0 ||
+            nexus_rmsnorm_f32(ws_last_hidden_f32.data(), mtp.hnorm_f32.data(), 1u, H, rms_eps, ws_mtp_h_norm.data()) != 0) {
+            return false;
+        }
+        std::memcpy(ws_mtp_cat.data(), ws_mtp_e_norm.data(), static_cast<size_t>(H) * sizeof(float));
+        std::memcpy(ws_mtp_cat.data() + H, ws_mtp_h_norm.data(), static_cast<size_t>(H) * sizeof(float));
+
+        if (apply_raw_weight_f32(
+                mtp.eh_proj_loc.qtype,
+                mtp.eh_proj_raw.data(),
+                mtp.eh_proj_raw.size(),
+                H,
+                2u * H,
+                nullptr,
+                ws_mtp_cat.data(),
+                1u,
+                ws_mtp_x.data()) != 0) {
+            return false;
+        }
+        if (nexus_rmsnorm_f32(ws_mtp_x.data(), mtp.shared_head_norm_f32.data(), 1u, H, rms_eps, ws_mtp_x_norm.data()) != 0) {
+            return false;
+        }
+        if (apply_lm_head_tiled(ws_mtp_x_norm.data(), 1u, ws_mtp_logits.data()) != 0) {
+            return false;
+        }
+        int32_t best_id = -1;
+        float best_val = -std::numeric_limits<float>::infinity();
+        for (uint32_t v = 0u; v < V; ++v) {
+            const float lv = ws_mtp_logits[v];
+            if (std::isfinite(lv) && lv > best_val) {
+                best_val = lv;
+                best_id = static_cast<int32_t>(v);
+            }
+        }
+        if (best_id < 0) return false;
+        out_tok = best_id;
+        return true;
+    }
+
     int32_t run_layers_and_head(
         uint32_t M,
         uint32_t pos_offset,
@@ -12390,6 +12504,7 @@ struct NexusStreamingRuntime {
             }
         }
 
+        last_hidden_valid = false;
         // v54.0 AETHER: Full-graph (or prefix) GPU-resident V3 executor
         uint32_t l_start = 0u;
         const bool v3_kv_safe =
@@ -12481,6 +12596,19 @@ struct NexusStreamingRuntime {
                     return 0;
                 }
             } else if (!is_full && !embed_only_no_head && M <= gpu_res_max_batch_m) {
+                if (gpu_res_layers > 0u && gpu_res_layers < num_layers) {
+                    if (mmap_enabled && !mmap_sliding_active && !mmap_files.empty()) {
+                        uint32_t queued = 0u;
+                        for (uint32_t ln = gpu_res_layers; ln < num_layers && queued < 2u; ++ln) {
+                            if (!is_pinned[ln]) {
+                                prefetch_mmap_layer(ln);
+                                ++queued;
+                            }
+                        }
+                    } else if (eff_ring_slots >= 2u) {
+                        enqueue_next_streamed_prefetch(gpu_res_layers - 1u);
+                    }
+                }
                 const int32_t ok_pref = gpu_hooks_v3.run_resident_graph_f32(
                     gpu_hooks.user_ctx, gpu_res_session,
                     ws_x.data(), has_ple ? ws_ple_inputs.data() : nullptr,
@@ -12630,6 +12758,11 @@ struct NexusStreamingRuntime {
             }
             axpy_f32(s_ptr, 1.0f, ws_hc_delta.data(), static_cast<uint32_t>(static_cast<size_t>(M_eff) * CH));
             mean_collapse_streams_f32(s_ptr, M_eff, hc_streams, H, ws_x.data() + static_cast<size_t>(row_off) * H);
+        }
+        if (mtp.loaded && !embed_only_no_head) {
+            const float* last_h = ws_x.data() + static_cast<size_t>(M - 1u) * H;
+            ws_last_hidden_f32.assign(last_h, last_h + H);
+            last_hidden_valid = true;
         }
         if (nexus_rmsnorm_f32(
                 ws_x.data() + static_cast<size_t>(row_off) * H,
@@ -13331,9 +13464,43 @@ struct NexusStreamingRuntime {
 
 namespace {
 
+#if defined(_MSC_VER)
+  #pragma optimize("", off)
+  static void probe_consume_bytes(const void*, size_t) {}
+  #pragma optimize("", on)
+#else
+  static inline void probe_consume_bytes(const void* p, size_t) noexcept {
+      asm volatile("" : : "r,m"(p) : "memory");
+  }
+#endif
+
+inline uint32_t init_stream_gpu_min_m() noexcept {
+    const char* env = std::getenv("NEXUS_STREAM_GPU_MIN_M");
+    if (env && env[0] != '\0') {
+        std::string s(env);
+        for (char& ch : s) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        if (s == "auto") {
+            NexusHardwareBusProfile bp{};
+            if (nexus_probe_hardware_bus_bw(nullptr, &bp) == 0 && bp.recommended_stream_gpu_min_m > 0u) {
+                return (std::max)(16u, (std::min)(64u, bp.recommended_stream_gpu_min_m));
+            }
+            return 32u;
+        }
+        char* endp = nullptr;
+        const unsigned long val = std::strtoul(env, &endp, 10);
+        if (endp != env && val >= 1ul) {
+            return static_cast<uint32_t>((std::min<unsigned long>)(val, 1024ul));
+        }
+    }
+    return 32u;
+}
+
 inline bool finalize_streaming_runtime_init(NexusStreamingRuntime* rt) {
     if (!rt || rt->num_layers == 0u || rt->hidden_dim == 0u || rt->vocab_size == 0u) return false;
     if (rt->max_layer_bytes == 0ull || !(rt->rope_theta > 0.0f)) return false;
+    rt->stream_gpu_min_m = init_stream_gpu_min_m();
 
     const uint32_t num_layers = rt->num_layers;
     if (rt->max_inter_dim == 0u) rt->max_inter_dim = rt->inter_dim;
@@ -13470,8 +13637,11 @@ inline bool finalize_streaming_runtime_init(NexusStreamingRuntime* rt) {
 
         if (rt->streamed_layers_count > 0u) {
             const uint64_t rem_for_ring = avail_for_layers - used_layers;
+            // Keep eff_req_ring at 2u by default unless cfg.ring_slots >= 3u was explicitly
+            // requested, avoiding evicting a pinned RAM layer on HDD systems.
+            const uint32_t eff_req_ring = (rt->cfg.ring_slots >= 3u) ? req_ring : 2u;
             uint32_t slots = static_cast<uint32_t>((std::min<uint64_t>)(
-                req_ring, (std::min<uint64_t>)(rt->streamed_layers_count, rem_for_ring / rt->max_layer_bytes)));
+                eff_req_ring, (std::min<uint64_t>)(rt->streamed_layers_count, rem_for_ring / rt->max_layer_bytes)));
             if (slots == 0u) {
                 if (rem_for_ring >= rt->max_layer_bytes) slots = 1u;
                 else return false;
@@ -13512,6 +13682,53 @@ inline bool finalize_streaming_runtime_init(NexusStreamingRuntime* rt) {
             rt->ple_model_proj_ram_cache = std::move(ple_buf);
             rt->add_ram_bytes(rt->ple_model_proj_loc.byte_size);
             rt->stat_ple_cached_bytes = rt->ple_model_proj_loc.byte_size;
+        }
+    }
+
+    // Load optional trailing NextN/MTP speculative head strictly within budget.
+    if (rt->mtp.discovered && rt->mtp.has_eh_proj &&
+        rt->mtp.enorm_loc.present && rt->mtp.hnorm_loc.present && rt->mtp.eh_proj_loc.present) {
+        const uint32_t H = rt->hidden_dim;
+        constexpr uint64_t kMaxMtpEhBytes = 256ull << 20u;
+        const uint64_t norm_bytes = static_cast<uint64_t>(3u) * H * sizeof(float);
+        const uint64_t eh_bytes = rt->mtp.eh_proj_loc.byte_size;
+        const uint64_t total_mtp_bytes = eh_bytes + norm_bytes;
+        const bool fits_cap = (eh_bytes > 0ull && eh_bytes <= kMaxMtpEhBytes &&
+            eh_bytes <= static_cast<uint64_t>((std::numeric_limits<size_t>::max)()));
+        const bool fits_budget = (rt->ram_budget_bytes == 0ull) ||
+            (rt->ram_bytes_current <= rt->ram_budget_bytes &&
+             total_mtp_bytes <= rt->ram_budget_bytes - rt->ram_bytes_current);
+        if (fits_cap && fits_budget) {
+            auto load_norm_f32 = [&](const StreamTensorLoc& loc, std::vector<float>& out) -> bool {
+                std::vector<uint8_t> raw(static_cast<size_t>(loc.byte_size));
+                if (!rt->fg_files[loc.shard_idx].read_at(loc.file_offset, raw.data(), raw.size(), nullptr)) {
+                    return false;
+                }
+                out.resize(H);
+                return decode_raw_buffer_f32(loc.qtype, raw.data(), raw.size(), 1u, H, out.data());
+            };
+            std::vector<float> enorm_tmp, hnorm_tmp, snorm_tmp;
+            std::vector<uint8_t> eh_tmp(static_cast<size_t>(eh_bytes));
+            bool ok_mtp =
+                load_norm_f32(rt->mtp.enorm_loc, enorm_tmp) &&
+                load_norm_f32(rt->mtp.hnorm_loc, hnorm_tmp) &&
+                rt->fg_files[rt->mtp.eh_proj_loc.shard_idx].read_at(
+                    rt->mtp.eh_proj_loc.file_offset, eh_tmp.data(), eh_tmp.size(), nullptr);
+            if (ok_mtp) {
+                if (rt->mtp.shared_head_norm_loc.present) {
+                    if (!load_norm_f32(rt->mtp.shared_head_norm_loc, snorm_tmp)) {
+                        snorm_tmp = rt->final_norm_f32;
+                    }
+                } else {
+                    snorm_tmp = rt->final_norm_f32;
+                }
+                rt->mtp.enorm_f32 = std::move(enorm_tmp);
+                rt->mtp.hnorm_f32 = std::move(hnorm_tmp);
+                rt->mtp.shared_head_norm_f32 = std::move(snorm_tmp);
+                rt->mtp.eh_proj_raw = std::move(eh_tmp);
+                rt->mtp.loaded = true;
+                rt->add_ram_bytes(total_mtp_bytes);
+            }
         }
     }
 
@@ -13839,7 +14056,9 @@ NEXUS_API NexusStreamingRuntime* nexus_streaming_runtime_open_gguf(
             (rt->lm_head_loc.row_bytes <= (std::numeric_limits<uint64_t>::max)() / rt->vocab_size) &&
             (rt->lm_head_loc.row_bytes * rt->vocab_size == rt->lm_head_loc.byte_size);
 
-        // Layer discovery + Pattern A trailing NextN/MTP truncation
+        // Layer discovery + Pattern A trailing NextN/MTP truncation (record first NextN block)
+        int32_t first_nextn_blk = -1;
+        uint32_t nextn_block_cnt = 0u;
         uint32_t num_layers = get_u32_arch("block_count", 0u);
         if (num_layers == 0u) {
             while (set.find_tensor("blk." + std::to_string(num_layers) + ".attn_q.weight") != nullptr ||
@@ -13847,23 +14066,76 @@ NEXUS_API NexusStreamingRuntime* nexus_streaming_runtime_open_gguf(
                    set.find_tensor("blk." + std::to_string(num_layers) + ".attn_qkv_gate.weight") != nullptr ||
                    set.find_tensor("blk." + std::to_string(num_layers) + ".ssm_conv1d.weight") != nullptr) {
                 if (has_nextn_tensor_in_block(set, num_layers)) {
+                    if (first_nextn_blk < 0) first_nextn_blk = static_cast<int32_t>(num_layers);
                     break;
                 }
                 ++num_layers;
             }
         }
+        const uint32_t raw_num_layers = num_layers;
         const uint32_t nextn_cnt = get_u32_arch("nextn_predict_layers", 0u);
         if (nextn_cnt > 0u && nextn_cnt < num_layers) {
             num_layers -= nextn_cnt;
         }
         for (uint32_t l = 0u; l < num_layers; ++l) {
             if (has_nextn_tensor_in_block(set, l)) {
+                if (first_nextn_blk < 0) first_nextn_blk = static_cast<int32_t>(l);
                 num_layers = l;
                 break;
             }
         }
+        const uint32_t scan_end = (std::max)(raw_num_layers, num_layers + nextn_cnt) + 4u;
+        for (uint32_t l = num_layers; l < scan_end; ++l) {
+            if (has_nextn_tensor_in_block(set, l)) {
+                if (first_nextn_blk < 0) first_nextn_blk = static_cast<int32_t>(l);
+                ++nextn_block_cnt;
+            }
+        }
         if (num_layers == 0u) return nullptr;
         rt->num_layers = num_layers;
+
+        if (first_nextn_blk >= 0) {
+            const uint32_t k = static_cast<uint32_t>(first_nextn_blk);
+            const std::string pfx = "blk." + std::to_string(k) + ".";
+            auto find_first = [&](const std::string& a, const std::string& b, const std::string& c = std::string()) -> std::string {
+                if (set.find_tensor(a) != nullptr) return a;
+                if (set.find_tensor(b) != nullptr) return b;
+                if (!c.empty() && set.find_tensor(c) != nullptr) return c;
+                return {};
+            };
+            const std::string nm_enorm = find_first(pfx + "nextn.enorm.weight", pfx + "enorm.weight");
+            const std::string nm_hnorm = find_first(pfx + "nextn.hnorm.weight", pfx + "hnorm.weight");
+            const std::string nm_eh = find_first(pfx + "nextn.eh_proj.weight", pfx + "eh_proj.weight");
+            const std::string nm_snorm = find_first(
+                pfx + "nextn.shared_head_norm.weight",
+                pfx + "nextn.shared_head.norm.weight",
+                pfx + "shared_head_norm.weight");
+            if (!nm_enorm.empty() && !nm_hnorm.empty() && !nm_eh.empty()) {
+                StreamTensorLoc eloc{}, hloc{}, ehloc{}, sloc{};
+                if (fill_stream_tensor_loc(set, nm_enorm, eloc) &&
+                    fill_stream_tensor_loc(set, nm_hnorm, hloc) &&
+                    fill_stream_tensor_loc(set, nm_eh, ehloc) &&
+                    eloc.n_elements == rt->hidden_dim &&
+                    hloc.n_elements == rt->hidden_dim &&
+                    ehloc.rows == rt->hidden_dim &&
+                    ehloc.cols == 2u * rt->hidden_dim) {
+                    rt->mtp.discovered = true;
+                    rt->mtp.block_idx = k;
+                    rt->mtp.nextn_block_cnt = nextn_block_cnt;
+                    rt->mtp.enorm_loc = eloc;
+                    rt->mtp.hnorm_loc = hloc;
+                    rt->mtp.eh_proj_loc = ehloc;
+                    rt->mtp.has_eh_proj = true;
+                    if (!nm_snorm.empty() && fill_stream_tensor_loc(set, nm_snorm, sloc) &&
+                        sloc.n_elements == rt->hidden_dim) {
+                        rt->mtp.shared_head_norm_loc = sloc;
+                    }
+                    rt->mtp.has_blk_weights =
+                        (set.find_tensor(pfx + "attn_q.weight") != nullptr ||
+                         set.find_tensor(pfx + "ffn_gate.weight") != nullptr);
+                }
+            }
+        }
 
         // Hyper-connection discovery (count / streams / tensor-shape fallback)
         uint32_t hc_streams = get_u32_arch("hyper_connection.count",
@@ -15311,6 +15583,189 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v3(
     return 0;
 }
 
+NEXUS_API int32_t nexus_probe_hardware_bus_bw(
+    const char* probe_dir_or_null,
+    NexusHardwareBusProfile* out_profile
+) {
+    if (!out_profile) return -1;
+    *out_profile = {};
+    const auto t_total0 = std::chrono::steady_clock::now();
+
+    try {
+        // 1. RAM streaming copy bandwidth probe (2 x 16 MiB, fallback 2 x 8 MiB)
+        size_t buf_bytes = 16u * 1024u * 1024u;
+        std::vector<uint8_t> src;
+        std::vector<uint8_t> dst;
+        try {
+            src.assign(buf_bytes, 0x5Au);
+            dst.assign(buf_bytes, 0x00u);
+        } catch (const std::bad_alloc&) {
+            buf_bytes = 8u * 1024u * 1024u;
+            try {
+                src.assign(buf_bytes, 0x5Au);
+                dst.assign(buf_bytes, 0x00u);
+            } catch (const std::bad_alloc&) {
+                buf_bytes = 0u;
+            }
+        }
+        if (buf_bytes > 0u) {
+            std::memcpy(dst.data(), src.data(), buf_bytes);
+            probe_consume_bytes(dst.data(), buf_bytes);
+
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int iter = 0; iter < 3; ++iter) {
+                src[0] = static_cast<uint8_t>(iter + 1);
+                std::memcpy(dst.data(), src.data(), buf_bytes);
+                probe_consume_bytes(dst.data(), buf_bytes);
+            }
+            const double elapsed_s = std::chrono::duration<double>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed_s > 1e-9) {
+                const double gbps = (3.0 * 2.0 * static_cast<double>(buf_bytes)) / elapsed_s / 1e9;
+                if (std::isfinite(gbps) && gbps > 0.0) {
+                    out_profile->ram_bw_gbps = gbps;
+                }
+            }
+        }
+
+        // 2. Optional sequential disk read probe (never crashes, never leaks temp files)
+        if (probe_dir_or_null != nullptr && probe_dir_or_null[0] != '\0') {
+            try {
+                const std::filesystem::path p = utf8_to_path(std::string(probe_dir_or_null));
+                std::error_code ec;
+                constexpr uint64_t kMaxFileRead = 16ull * 1024ull * 1024ull;
+                constexpr size_t kDirTmpBytes = 4u * 1024u * 1024u;
+                constexpr size_t kChunkBytes = 1u * 1024u * 1024u;
+
+                if (std::filesystem::is_regular_file(p, ec) && !ec) {
+                    const uint64_t fsz = std::filesystem::file_size(p, ec);
+                    if (!ec && fsz >= (64ull * 1024ull)) {
+                        const uint64_t target = (std::min)(fsz, kMaxFileRead);
+                        std::vector<uint8_t> rbuf(static_cast<size_t>((std::min<uint64_t>)(target, kChunkBytes)));
+                        std::ifstream ifs(p, std::ios::binary);
+                        if (ifs.is_open()) {
+                            uint64_t total_read = 0ull;
+                            const auto t0 = std::chrono::steady_clock::now();
+                            while (total_read < target && ifs) {
+                                const size_t ask = static_cast<size_t>((std::min<uint64_t>)(
+                                    target - total_read, static_cast<uint64_t>(rbuf.size())));
+                                ifs.read(reinterpret_cast<char*>(rbuf.data()), static_cast<std::streamsize>(ask));
+                                const std::streamsize got = ifs.gcount();
+                                if (got <= 0) break;
+                                probe_consume_bytes(rbuf.data(), static_cast<size_t>(got));
+                                total_read += static_cast<uint64_t>(got);
+                            }
+                            const double elapsed_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            if (total_read > 0ull && elapsed_s > 1e-9) {
+                                const double gbps = static_cast<double>(total_read) / elapsed_s / 1e9;
+                                if (std::isfinite(gbps) && gbps > 0.0) {
+                                    out_profile->disk_seq_bw_gbps = gbps;
+                                }
+                            }
+                        }
+                    }
+                } else if (std::filesystem::is_directory(p, ec) && !ec) {
+                    static std::atomic<uint64_t> g_probe_seq{0ull};
+                    const uint64_t seq = g_probe_seq.fetch_add(1ull, std::memory_order_relaxed);
+#if defined(_WIN32)
+                    const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+                    const uint64_t pid = static_cast<uint64_t>(getpid());
+#endif
+                    const std::filesystem::path tmp_path =
+                        p / ("nexus_bus_probe_" + std::to_string(pid) + "_" + std::to_string(seq) + ".tmp");
+                    struct TempCleaner {
+                        std::filesystem::path path;
+                        ~TempCleaner() {
+                            std::error_code rm_ec;
+                            std::filesystem::remove(path, rm_ec);
+                        }
+                    } cleaner{tmp_path};
+
+                    bool wrote_ok = false;
+                    {
+                        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                        if (ofs.is_open()) {
+                            if (buf_bytes >= kDirTmpBytes) {
+                                ofs.write(reinterpret_cast<const char*>(src.data()), static_cast<std::streamsize>(kDirTmpBytes));
+                            } else {
+                                std::vector<uint8_t> wbuf(kDirTmpBytes, 0xA5u);
+                                ofs.write(reinterpret_cast<const char*>(wbuf.data()), static_cast<std::streamsize>(wbuf.size()));
+                            }
+                            ofs.flush();
+                            wrote_ok = ofs.good();
+                        }
+                    }
+                    if (wrote_ok) {
+                        std::ifstream ifs(tmp_path, std::ios::binary);
+                        if (ifs.is_open()) {
+                            std::vector<uint8_t> rbuf(kChunkBytes);
+                            uint64_t total_read = 0ull;
+                            const auto t0 = std::chrono::steady_clock::now();
+                            while (total_read < static_cast<uint64_t>(kDirTmpBytes) && ifs) {
+                                const size_t ask = static_cast<size_t>((std::min<uint64_t>)(
+                                    static_cast<uint64_t>(kDirTmpBytes) - total_read,
+                                    static_cast<uint64_t>(rbuf.size())));
+                                ifs.read(reinterpret_cast<char*>(rbuf.data()), static_cast<std::streamsize>(ask));
+                                const std::streamsize got = ifs.gcount();
+                                if (got <= 0) break;
+                                probe_consume_bytes(rbuf.data(), static_cast<size_t>(got));
+                                total_read += static_cast<uint64_t>(got);
+                            }
+                            const double elapsed_s = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now() - t0).count();
+                            if (total_read > 0ull && elapsed_s > 1e-9) {
+                                const double gbps = static_cast<double>(total_read) / elapsed_s / 1e9;
+                                if (std::isfinite(gbps) && gbps > 0.0) {
+                                    out_profile->disk_seq_bw_gbps = gbps;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (...) {
+                out_profile->disk_seq_bw_gbps = 0.0;
+            }
+        }
+    } catch (...) {
+        // Leave partial/zero profile honestly on failure
+    }
+
+    out_profile->gpu_vram_bw_gbps = 0.0;
+    out_profile->gpu_pcie_bw_gbps = 0.0;
+    uint32_t rec_min_m = 32u;
+    if (out_profile->ram_bw_gbps > 0.0) {
+        if (out_profile->ram_bw_gbps >= 40.0) rec_min_m = 48u;
+        else if (out_profile->ram_bw_gbps >= 15.0) rec_min_m = 32u;
+        else rec_min_m = 24u;
+    }
+    out_profile->recommended_stream_gpu_min_m = (std::max)(16u, (std::min)(64u, rec_min_m));
+    out_profile->recommended_ring_slots =
+        (out_profile->disk_seq_bw_gbps > 0.0 && out_profile->disk_seq_bw_gbps < 2.0) ? 3u : 2u;
+    const auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t_total0).count();
+    out_profile->probe_ms = static_cast<uint32_t>((std::max<int64_t>)(0, total_ms));
+    return 0;
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v4(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV4* out_stats
+) {
+    if (!rt || !out_stats) return -1;
+    NexusStreamGpuStatsV4 st{};
+    if (nexus_streaming_runtime_get_gpu_stats_v3(rt, &st.v3) != 0) return -1;
+    st.multi_bus_cpu_stream_calls = rt->stat_multi_bus_cpu_stream_calls.load(std::memory_order_relaxed);
+    st.pcie_bytes_avoided = rt->stat_pcie_bytes_avoided.load(std::memory_order_relaxed);
+    st.mtp_layers_loaded = rt->mtp.loaded ? 1ull : 0ull;
+    st.mtp_draft_proposed = rt->stat_mtp_draft_proposed;
+    st.mtp_draft_accepted = rt->stat_mtp_draft_accepted;
+    st.active_stream_gpu_min_m = rt->stream_gpu_min_m;
+    *out_stats = st;
+    return 0;
+}
+
 NEXUS_API int32_t nexus_streaming_runtime_extract_embedding_f32(
     NexusStreamingRuntime* rt,
     const int32_t* tokens,
@@ -15600,12 +16055,15 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
         rt->history.assign(prompt_ids, prompt_ids + prompt_len);
         rt->drafter.reset();
         rt->head_full_cached = false;
+        rt->last_hidden_valid = false;
         rt->clear_kv_and_ssm_states();
 
         const bool can_draft = (rt->cfg.enable_ngram_draft != 0u && max_draft_len > 0u);
         if (can_draft) {
             rt->drafter.seed_from(rt->history);
         }
+        const char* mtp_prio_env = std::getenv("NEXUS_MTP_PRIORITY");
+        const bool mtp_priority = (mtp_prio_env != nullptr && mtp_prio_env[0] == '1');
 
         uint64_t rng_state = (params.seed != 0ull) ? params.seed : 0x517CC1B727220A95ull;
         std::vector<float> logits(V);
@@ -15672,12 +16130,25 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
             const uint32_t rem_seq = rt->max_seq_len - pos;
 
             uint32_t k = 0u;
+            bool mtp_used_this_wave = false;
             if (can_draft && rem_gen >= 2u && rem_seq >= 2u) {
                 const uint32_t max_k = (std::min<uint32_t>)(
                     (std::min<uint32_t>)(max_draft_len, 64u),
                     (std::min<uint32_t>)(rem_gen - 1u, rem_seq - 1u));
-                draft_buf.resize(max_k);
-                k = rt->drafter.propose(rt->history, max_k, draft_buf.data());
+                if (!mtp_priority) {
+                    draft_buf.resize(max_k);
+                    k = rt->drafter.propose(rt->history, max_k, draft_buf.data());
+                }
+                if (k == 0u && rt->mtp.loaded && params.temperature <= 0.0f) {
+                    int32_t mtp_tok = -1;
+                    if (rt->propose_mtp_token(pending, mtp_tok)) {
+                        draft_buf.resize(1u);
+                        draft_buf[0] = mtp_tok;
+                        k = 1u;
+                        rt->stat_mtp_draft_proposed += 1ull;
+                        mtp_used_this_wave = true;
+                    }
+                }
             }
 
             if (k > 0u) {
@@ -15751,6 +16222,14 @@ NEXUS_API int32_t nexus_streaming_runtime_generate_wave(
                         stopped = true;
                     }
                     pending = bonus_tok;
+                }
+                if (mtp_used_this_wave && accepted > 0u) {
+                    rt->stat_mtp_draft_accepted += static_cast<uint64_t>(accepted);
+                }
+                if (rt->mtp.loaded && rt->last_hidden_valid && accepted < k) {
+                    const uint32_t H = rt->hidden_dim;
+                    const float* h_acc = rt->ws_x.data() + static_cast<size_t>(accepted) * H;
+                    rt->ws_last_hidden_f32.assign(h_acc, h_acc + H);
                 }
                 const uint32_t new_pos = pos + accepted + 1u;
                 if ((rt->has_ssm_layers || rt->has_conv_ple) && accepted < k) {

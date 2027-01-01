@@ -7421,3 +7421,17 @@ NEXUS_CLOUD_API int32_t nexus_cloud_prefill_m_split_bf16_x12_f32(
     if (out_cpu_ms_or_null) *out_cpu_ms_or_null = cpu_ms;
     return 1;
 }
+
+NEXUS_CLOUD_API int32_t nexus_cloud_probe_gpu_bandwidth(
+    NexusCloudHandle* h,
+    double* out_vram_gbps,
+    double* out_pcie_gbps
+) {
+    if (!out_vram_gbps || !out_pcie_gbps) return -1;
+    *out_vram_gbps = 0.0;
+    *out_pcie_gbps = 0.0;
+    if (!h) return 0;
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl) return 0;
+    return ocl->probe_bandwidth(out_vram_gbps, out_pcie_gbps) ? 1 : 0;
+}

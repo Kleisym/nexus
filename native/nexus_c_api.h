@@ -4769,6 +4769,47 @@ NEXUS_API int32_t nexus_streaming_runtime_extract_embedding_f32(
 
 #endif /* NEXUS_V54_AETHER_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v55.0 TITAN ABI — Multi-Bus Parallel Router, Startup Hardware Bus
+ * Auto-Prober, and Native NextN/MTP Speculative Head
+ * ============================================================================ */
+#ifndef NEXUS_V55_TITAN_ABI_DEFINED
+#define NEXUS_V55_TITAN_ABI_DEFINED 1
+
+typedef struct NexusHardwareBusProfile {
+    double   ram_bw_gbps;
+    double   disk_seq_bw_gbps;
+    double   gpu_vram_bw_gbps;
+    double   gpu_pcie_bw_gbps;
+    uint32_t recommended_stream_gpu_min_m;
+    uint32_t recommended_ring_slots;
+    uint32_t probe_ms;
+    uint32_t reserved0;
+} NexusHardwareBusProfile;
+
+typedef struct NexusStreamGpuStatsV4 {
+    NexusStreamGpuStatsV3 v3;
+    uint64_t multi_bus_cpu_stream_calls;
+    uint64_t pcie_bytes_avoided;
+    uint64_t mtp_layers_loaded;
+    uint64_t mtp_draft_proposed;
+    uint64_t mtp_draft_accepted;
+    uint32_t active_stream_gpu_min_m;
+    uint32_t reserved0;
+} NexusStreamGpuStatsV4;
+
+NEXUS_API int32_t nexus_probe_hardware_bus_bw(
+    const char* probe_dir_or_null,
+    NexusHardwareBusProfile* out_profile
+);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v4(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV4* out_stats
+);
+
+#endif /* NEXUS_V55_TITAN_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

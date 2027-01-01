@@ -1,7 +1,8 @@
-"""NEXUS v54.0 AETHER Command-Line Interface.
+"""NEXUS v55.0 TITAN Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
+  bus-probe             Probe RAM, sequential disk, and optional GPU bandwidth.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (GGUF, safetensors, HF dir).
   embed <model_path>    Compute embeddings using NativeStreamingBackend.embed().
@@ -11,7 +12,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 16-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 18-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -59,7 +60,41 @@ from .universal_adapter import inspect_model_file
 __CLI_VERSION__ = __version__
 
 
+def _cmd_bus_probe(args: argparse.Namespace) -> None:
+    from .core.bus_probe import probe_hardware_buses
+    from .native_ffi import NexusCloudHandle, cloud_available, load_cloud_lib
+
+    probe_dir = str(getattr(args, "probe_dir", "") or "").strip() or None
+    want_gpu = bool(getattr(args, "gpu", False))
+    cloud_h = None
+    try:
+        if want_gpu and (cloud_available or load_cloud_lib() is not None):
+            try:
+                cloud_h = NexusCloudHandle()
+            except Exception:
+                cloud_h = None
+        prof = probe_hardware_buses(
+            probe_dir=probe_dir,
+            include_gpu=want_gpu,
+            cloud_handle=cloud_h,
+        )
+    finally:
+        if cloud_h is not None:
+            try:
+                cloud_h.close()
+            except Exception:
+                pass
+    print(json.dumps({"version": __version__, "codename": CODENAME, **prof.to_dict()}, indent=2))
+
+
 def _cmd_info() -> None:
+    bus_probe_summary: dict[str, Any]
+    try:
+        from .core.bus_probe import probe_hardware_buses
+
+        bus_probe_summary = probe_hardware_buses(include_gpu=False).to_dict()
+    except Exception as exc:
+        bus_probe_summary = {"probe_source": "unavailable", "error": str(exc)}
     payload = {
         "version": __version__,
         "codename": CODENAME,
@@ -73,6 +108,7 @@ def _cmd_info() -> None:
         "has_dotprod": has_dotprod(),
         "threads": get_num_threads(),
         "device_profile": DeviceProfile.auto().to_dict(),
+        "bus_probe": bus_probe_summary,
     }
     print(json.dumps(payload, indent=2))
 
@@ -2245,6 +2281,10 @@ def main(argv: list[str] | None = None) -> None:
 
     sub.add_parser("info", help="Show native library, ISA, and device info")
 
+    p_bp = sub.add_parser("bus-probe", help="Probe host RAM, disk, and optional GPU bandwidth")
+    p_bp.add_argument("--probe-dir", default="", help="Optional directory for sequential disk probe")
+    p_bp.add_argument("--gpu", action="store_true", help="Also probe OpenCL GPU VRAM/PCIe bandwidth")
+
     p_ins = sub.add_parser("inspect", help="Inspect model checkpoint without full RAM load")
     p_ins.add_argument("path")
 
@@ -2351,10 +2391,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 16-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 18-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 16)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 18)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
@@ -2377,6 +2417,8 @@ def main(argv: list[str] | None = None) -> None:
     args = ap.parse_args(raw_argv)
     if args.cmd == "info":
         _cmd_info()
+    elif args.cmd == "bus-probe":
+        _cmd_bus_probe(args)
     elif args.cmd == "inspect":
         _cmd_inspect(args.path)
     elif args.cmd == "run":

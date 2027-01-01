@@ -1,0 +1,65 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+
+float f16_to_f32(uint h) {
+    uint s = (h & 0x8000u) << 16u;
+    uint e = (h >> 10u) & 0x1Fu;
+    uint m = h & 0x03FFu;
+    uint bits = s;
+    if (e == 0u) {
+        if (m != 0u) {
+            uint e32 = 113u;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e32;
+            }
+            m &= 0x03FFu;
+            bits = s | (e32 << 23u) | (m << 13u);
+        }
+    } else if (e == 31u) {
+        bits = s | 0x7F800000u | (m << 13u);
+    } else {
+        bits = s | ((e + 112u) << 23u) | (m << 13u);
+    }
+    return uintBitsToFloat(bits);
+}
+
+shared float partial[8];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint row_elem_base = row * pc.K;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+    for (uint c = lane; c < pc.K; c += 64u) {
+        uint elem = row_elem_base + c;
+        uint w = w_words[elem >> 1u];
+        uint bits = ((elem & 1u) != 0u) ? (w >> 16u) : (w & 0xFFFFu);
+        acc += f16_to_f32(bits) * x_vals[x_base + c];
+    }
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

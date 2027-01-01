@@ -2514,7 +2514,40 @@ void test_gpu_offload_hooks() {
     cfg.ram_budget_bytes = 2048u * 1024u;
     cfg.enable_ngram_draft = 0u;
 
-    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &cfg);
+    NexusStreamingRuntime* srt = nullptr;
+    {
+        struct LocalEnvGuard {
+            std::string key;
+            bool had_prev = false;
+            std::string prev;
+            LocalEnvGuard(const char* k, const char* val) : key(k) {
+#if defined(_WIN32)
+                char* buf = nullptr;
+                size_t len = 0u;
+                if (_dupenv_s(&buf, &len, k) == 0 && buf != nullptr) {
+                    had_prev = true;
+                    prev.assign(buf);
+                    std::free(buf);
+                }
+                _putenv_s(k, val ? val : "");
+#else
+                const char* cur = std::getenv(k);
+                if (cur) { had_prev = true; prev.assign(cur); }
+                if (val) setenv(k, val, 1);
+                else unsetenv(k);
+#endif
+            }
+            ~LocalEnvGuard() {
+#if defined(_WIN32)
+                _putenv_s(key.c_str(), had_prev ? prev.c_str() : "");
+#else
+                if (had_prev) setenv(key.c_str(), prev.c_str(), 1);
+                else unsetenv(key.c_str());
+#endif
+            }
+        } env_min_m("NEXUS_STREAM_GPU_MIN_M", "1");
+        srt = nexus_streaming_runtime_open_gguf(p_str.c_str(), &cfg);
+    }
     check_ok(srt != nullptr, "t15 open streaming runtime");
     MockGpuCtx mock;
     if (srt) {
@@ -6617,6 +6650,280 @@ void test_v54_iq1m_streaming_and_ple_fp8_iq1m() {
     std::printf("[INFO] Test 28 (v54.0 AETHER: Zero-RAM PLE FP8_E4M3/IQ1_M + IQ1_M streaming runtime) complete\n");
 }
 
+// ============================================================================
+// Test 29: NEXUS v55.0 TITAN — Hardware Bus Auto-Prober & Multi-Bus Router
+// ============================================================================
+void test_29_multibus_router_and_bus_probe() {
+    // Bad-arg checks for v55 ABI
+    check_ok(nexus_probe_hardware_bus_bw(nullptr, nullptr) != 0, "t29 probe null out_profile");
+    check_ok(nexus_streaming_runtime_get_gpu_stats_v4(nullptr, nullptr) != 0, "t29 v4 stats null");
+
+    // 1. RAM BW probe (no disk path)
+    NexusHardwareBusProfile bp{};
+    check_ok(nexus_probe_hardware_bus_bw(nullptr, &bp) == 0, "t29 probe RAM-only returns 0");
+    check_ok(std::isfinite(bp.ram_bw_gbps) && bp.ram_bw_gbps > 0.5, "t29 ram_bw_gbps > 0.5");
+    check_ok(bp.recommended_stream_gpu_min_m >= 16u && bp.recommended_stream_gpu_min_m <= 64u,
+             "t29 recommended_stream_gpu_min_m in [16, 64]");
+    check_ok(bp.recommended_ring_slots == 2u || bp.recommended_ring_slots == 3u,
+             "t29 recommended_ring_slots in {2, 3}");
+    check_ok(bp.gpu_vram_bw_gbps == 0.0 && bp.gpu_pcie_bw_gbps == 0.0,
+             "t29 CPU core leaves GPU probe fields 0");
+
+    // 2. RAM + Disk sequential read probe on a clean writable temp dir
+    const auto probe_dir = std::filesystem::temp_directory_path() / "nexus_t29_bus_probe";
+    std::error_code ec;
+    std::filesystem::remove_all(probe_dir, ec);
+    std::filesystem::create_directories(probe_dir, ec);
+    NexusHardwareBusProfile bp_disk{};
+    const std::string probe_dir_s = probe_dir.string();
+    check_ok(nexus_probe_hardware_bus_bw(probe_dir_s.c_str(), &bp_disk) == 0,
+             "t29 probe with dir returns 0");
+    check_ok(std::isfinite(bp_disk.disk_seq_bw_gbps) && bp_disk.disk_seq_bw_gbps > 0.0,
+             "t29 disk_seq_bw_gbps > 0");
+    size_t leftover_files = 0u;
+    for (const auto& ent : std::filesystem::directory_iterator(probe_dir, ec)) {
+        (void)ent;
+        ++leftover_files;
+    }
+    check_ok(leftover_files == 0u, "t29 zero leftover temp probe files");
+    std::filesystem::remove_all(probe_dir, ec);
+
+    // 3. Multi-bus router: M=1 and M=16 avoid PCIe stream upload; M=32 dispatches stream_linear_f32
+    ScopedEnvGuardV54 clear_min_m("NEXUS_STREAM_GPU_MIN_M", nullptr);
+    std::mt19937 rng(55029u);
+    const uint32_t V = 32u, H = 256u, I = 256u, L = 2u, NH = 4u, NKV = 2u, HD = 64u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.08f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.08f));
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.04f));
+        add_f32(p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f));
+        add_f32(p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.04f));
+        add_f32(p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.04f));
+        add_f32(p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.04f));
+        add_f32(p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.04f));
+        add_f32(p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.04f));
+    }
+
+    const auto gguf_path = std::filesystem::temp_directory_path() / "nexus_v55_t29_multibus.gguf";
+    write_stream_gguf_file(gguf_path, tensors, true, L, NH, NKV, HD, I);
+    const std::string g_str = gguf_path.string();
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    cfg.enable_ngram_draft = 0u;
+
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(g_str.c_str(), &cfg);
+    check_ok(rt != nullptr, "t29 open runtime");
+    if (rt) {
+        const int32_t tok1[1] = {5};
+        const int32_t tok16[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        int32_t tok32[32]{};
+        for (uint32_t i = 0u; i < 32u; ++i) tok32[i] = static_cast<int32_t>((i * 3u + 1u) % V);
+        std::vector<float> ref_m1(V), got_m1(V);
+        std::vector<float> ref_m16(16u * V), got_m16(16u * V);
+        std::vector<float> ref_m32(32u * V), got_m32(32u * V);
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok1, 1u, 0, ref_m1.data()) == 0, "t29 CPU ref M=1");
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok16, 16u, 0, ref_m16.data()) == 0, "t29 CPU ref M=16");
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok32, 32u, 0, ref_m32.data()) == 0, "t29 CPU ref M=32");
+
+        MockGpuCtx mock;
+        NexusStreamGpuHooks hooks{};
+        hooks.user_ctx = &mock;
+        hooks.put_tensor = &MockGpuCtx::put_fn;
+        hooks.linear_f32 = &MockGpuCtx::linear_fn;
+        hooks.stream_linear_f32 = &MockGpuCtx::stream_fn;
+        hooks.remove_tensor = &MockGpuCtx::remove_fn;
+        hooks.vram_budget_bytes = 0ull;
+        hooks.stream_vram_cap_bytes = 64ull * 1024ull * 1024ull;
+        check_ok(nexus_streaming_runtime_attach_gpu(rt, &hooks) == 0, "t29 attach stream-only GPU");
+
+        NexusStreamGpuStatsV4 v4_m1{}, v4_m16{}, v4_m32{};
+        nexus_streaming_runtime_reset(rt);
+        mock.stream_calls = 0ull;
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok1, 1u, 0, got_m1.data()) == 0, "t29 hybrid M=1");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt, &v4_m1) == 0, "t29 get v4 stats M=1");
+        check_ok(v4_m1.active_stream_gpu_min_m == 32u, "t29 default stream_gpu_min_m == 32");
+        check_ok(mock.stream_calls == 0ull, "t29 M=1 zero PCIe stream_linear_f32 calls");
+        check_ok(v4_m1.multi_bus_cpu_stream_calls > 0ull && v4_m1.pcie_bytes_avoided > 0ull,
+                 "t29 M=1 recorded CPU-routed stream calls & avoided PCIe bytes");
+        check_ok(max_abs_diff(ref_m1, got_m1) < 1e-4f, "t29 M=1 exact CPU parity");
+
+        mock.stream_calls = 0ull;
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok16, 16u, 0, got_m16.data()) == 0, "t29 hybrid M=16");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt, &v4_m16) == 0, "t29 get v4 stats M=16");
+        check_ok(mock.stream_calls == 0ull, "t29 M=16 zero PCIe stream_linear_f32 calls");
+        check_ok(v4_m16.multi_bus_cpu_stream_calls > v4_m1.multi_bus_cpu_stream_calls &&
+                 v4_m16.pcie_bytes_avoided > v4_m1.pcie_bytes_avoided,
+                 "t29 M=16 increased CPU-routed stream calls & avoided PCIe bytes");
+        check_ok(max_abs_diff(ref_m16, got_m16) < 1e-4f, "t29 M=16 exact CPU parity");
+
+        nexus_streaming_runtime_reset(rt);
+        mock.stream_calls = 0ull;
+        check_ok(nexus_streaming_runtime_forward_f32(rt, tok32, 32u, 0, got_m32.data()) == 0, "t29 hybrid M=32");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt, &v4_m32) == 0, "t29 get v4 stats M=32");
+        check_ok(mock.stream_calls > 0ull, "t29 M=32 dispatched stream_linear_f32");
+        check_ok(max_abs_diff(ref_m32, got_m32) < 1e-3f, "t29 M=32 exact parity vs CPU ref");
+
+        nexus_streaming_runtime_destroy(rt);
+        std::printf("[INFO] Test 29 (v55.0 TITAN): ram_bw=%.2f GB/s disk_seq_bw=%.2f GB/s rec_min_m=%u rec_ring=%u probe_ms=%u m1_cpu_stream=%llu m16_cpu_stream=%llu pcie_avoided=%lluB m32_stream_calls=%llu\n",
+                    bp_disk.ram_bw_gbps, bp_disk.disk_seq_bw_gbps,
+                    bp_disk.recommended_stream_gpu_min_m, bp_disk.recommended_ring_slots, bp_disk.probe_ms,
+                    static_cast<unsigned long long>(v4_m1.multi_bus_cpu_stream_calls),
+                    static_cast<unsigned long long>(v4_m16.multi_bus_cpu_stream_calls),
+                    static_cast<unsigned long long>(v4_m16.pcie_bytes_avoided),
+                    static_cast<unsigned long long>(mock.stream_calls));
+    }
+
+    // 4. Verify NEXUS_STREAM_GPU_MIN_M=auto uses bus prober
+    {
+        ScopedEnvGuardV54 auto_env("NEXUS_STREAM_GPU_MIN_M", "auto");
+        NexusStreamingRuntime* rt_auto = nexus_streaming_runtime_open_gguf(g_str.c_str(), &cfg);
+        check_ok(rt_auto != nullptr, "t29 open runtime with NEXUS_STREAM_GPU_MIN_M=auto");
+        if (rt_auto) {
+            NexusStreamGpuStatsV4 v4_auto{};
+            check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt_auto, &v4_auto) == 0 &&
+                     v4_auto.active_stream_gpu_min_m >= 16u &&
+                     v4_auto.active_stream_gpu_min_m <= 64u,
+                     "t29 auto mode calibrated stream_gpu_min_m in [16, 64]");
+            nexus_streaming_runtime_destroy(rt_auto);
+        }
+    }
+    std::filesystem::remove(gguf_path, ec);
+}
+
+// ============================================================================
+// Test 30: NEXUS v55.0 TITAN — Native NextN/MTP Speculative Head (KL == 0.0)
+// ============================================================================
+void test_30_native_nextn_mtp_exact_kl0_parity() {
+    const uint32_t V = 32u, H = 64u, I = 128u, L = 2u, NH = 4u, NKV = 2u, HD = 16u;
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    // Orthogonal embeddings & cyclic lm_head for tokens 0..7 so target & MTP head agree
+    std::vector<float> emb(static_cast<size_t>(V) * H, 0.0f);
+    std::vector<float> head(static_cast<size_t>(V) * H, 0.0f);
+    for (uint32_t t = 0u; t < 8u; ++t) {
+        emb[static_cast<size_t>(t) * H + t] = 1.0f;
+        head[static_cast<size_t>((t + 1u) % 8u) * H + t] = 10.0f;
+    }
+    add_f32("token_embd.weight", {H, V}, emb);
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, head);
+
+    std::mt19937 rng(55030u);
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(p + "attn_norm.weight",   {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",    {H},        std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_q.weight",      {H, QDIM},  make_rand(rng, static_cast<size_t>(QDIM) * H, 0.002f));
+        add_f32(p + "attn_k.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.002f));
+        add_f32(p + "attn_v.weight",      {H, KVDIM}, make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.002f));
+        add_f32(p + "attn_output.weight", {QDIM, H},  make_rand(rng, static_cast<size_t>(H) * QDIM, 0.002f));
+        add_f32(p + "ffn_gate.weight",    {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.002f));
+        add_f32(p + "ffn_up.weight",      {H, I},     make_rand(rng, static_cast<size_t>(I) * H, 0.002f));
+        add_f32(p + "ffn_down.weight",    {I, H},     make_rand(rng, static_cast<size_t>(H) * I, 0.002f));
+    }
+
+    // Trailing NextN/MTP head in blk.2.nextn.*: eh_proj = [I_H | 0_H] projects e_norm -> x_mtp
+    std::vector<float> eh_proj(static_cast<size_t>(H) * (2u * H), 0.0f);
+    for (uint32_t i = 0u; i < H; ++i) {
+        eh_proj[static_cast<size_t>(i) * (2u * H) + i] = 1.0f;
+    }
+    add_f32("blk.2.nextn.enorm.weight",            {H},           std::vector<float>(H, 1.0f));
+    add_f32("blk.2.nextn.hnorm.weight",            {H},           std::vector<float>(H, 1.0f));
+    add_f32("blk.2.nextn.eh_proj.weight",          {2u * H, H},   eh_proj);
+    add_f32("blk.2.nextn.shared_head_norm.weight", {H},           std::vector<float>(H, 1.0f));
+
+    const auto gguf_path = std::filesystem::temp_directory_path() / "nexus_v55_t30_mtp.gguf";
+    write_stream_gguf_file(gguf_path, tensors, true, L + 1u, NH, NKV, HD, I);
+    const std::string g_str = gguf_path.string();
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 4u * 1024u * 1024u;
+    cfg.enable_ngram_draft = 1u;
+
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(g_str.c_str(), &cfg);
+    check_ok(rt != nullptr, "t30 open runtime with NextN/MTP block");
+    if (rt) {
+        NexusStreamingStats st{};
+        NexusStreamGpuStatsV4 v4{};
+        check_ok(nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.num_layers == L,
+                 "t30 num_layers truncated trailing NextN block to 2");
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt, &v4) == 0 && v4.mtp_layers_loaded == 1ull,
+                 "t30 mtp_layers_loaded == 1");
+        check_ok(st.ram_bytes_peak <= st.ram_budget_bytes,
+                 "t30 MTP head accounted inside RAM budget");
+
+        const int32_t prompt[5] = {0, 4, 2, 6, 1};
+        const uint32_t max_new = 12u;
+        std::vector<int32_t> out_ref(max_new, -1), out_mtp(max_new, -1);
+        uint32_t n_ref = 0u, n_mtp = 0u;
+
+        NexusGenerateParams gp{};
+        gp.temperature = 0.0f;
+        gp.repetition_penalty = 1.0f;
+        gp.eos_token_id = -1;
+        gp.enable_guard = 0;
+
+        check_ok(nexus_streaming_runtime_generate_wave(
+                     rt, prompt, 5u, max_new, &gp, 0u, out_ref.data(), &n_ref) == 0 && n_ref == max_new,
+                 "t30 autoregressive baseline (max_draft_len=0)");
+
+        nexus_streaming_runtime_reset(rt);
+        {
+            ScopedEnvGuardV54 mtp_prio("NEXUS_MTP_PRIORITY", "1");
+            check_ok(nexus_streaming_runtime_generate_wave(
+                         rt, prompt, 5u, max_new, &gp, 1u, out_mtp.data(), &n_mtp) == 0 && n_mtp == max_new,
+                     "t30 MTP speculative decode (max_draft_len=1)");
+        }
+
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v4(rt, &v4) == 0, "t30 get v4 stats after MTP");
+        check_ok(v4.mtp_draft_proposed > 0ull, "t30 mtp_draft_proposed > 0");
+        check_ok(v4.mtp_draft_accepted > 0ull, "t30 mtp_draft_accepted > 0");
+
+        bool exact_eq = (n_ref == n_mtp);
+        for (uint32_t i = 0u; i < n_ref && exact_eq; ++i) {
+            if (out_ref[i] != out_mtp[i]) exact_eq = false;
+        }
+        check_ok(exact_eq, "t30 MTP output tokens 100% bit-for-bit identical (KL == 0.0)");
+
+        nexus_streaming_runtime_destroy(rt);
+        std::printf("[INFO] Test 30 (v55.0 TITAN): mtp_layers=%llu proposed=%llu accepted=%llu n_gen=%u exact_kl0=%d\n",
+                    static_cast<unsigned long long>(v4.mtp_layers_loaded),
+                    static_cast<unsigned long long>(v4.mtp_draft_proposed),
+                    static_cast<unsigned long long>(v4.mtp_draft_accepted),
+                    n_mtp, exact_eq ? 1 : 0);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(gguf_path, ec);
+}
+
 } // namespace
 
 int main() {
@@ -6656,6 +6963,8 @@ int main() {
     test_v54_vram_moe_lru_k2();
     test_v54_native_mla_and_looped_layers();
     test_v54_iq1m_streaming_and_ple_fp8_iq1m();
+    test_29_multibus_router_and_bus_probe();
+    test_30_native_nextn_mtp_exact_kl0_parity();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

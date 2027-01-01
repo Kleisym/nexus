@@ -13,9 +13,11 @@ find_program(NEXUS_GLSLANG glslangValidator)
 set(NEXUS_VK_HAS_SPV 0)
 set(NEXUS_VK_GEN_HEADERS "")
 set(NEXUS_VK_SHADERS
-    q4_0_gemv q8_0_gemv rmsnorm silu_mul
-    add_inplace fwht32 nxq4_h_gemv nxq2_h_gemv nxq2_e8_gemv
-    rope_kv gqa_attn argmax)
+    q4_0_gemv q8_0_gemv bf16_gemv f16_gemv
+    q4_k_gemv q6_k_gemv iq4_xs_gemv q3_k_gemv
+    rmsnorm silu_mul add_inplace fwht32
+    nxq4_h_gemv nxq2_h_gemv nxq2_e8_gemv
+    rope_kv gqa_attn deltanet_recur argmax)
 
 if(NEXUS_GLSLC OR NEXUS_GLSLANG)
     set(NEXUS_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_spv")

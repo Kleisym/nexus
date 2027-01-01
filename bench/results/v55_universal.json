@@ -1,0 +1,117 @@
+{
+  "version": "55.0.0",
+  "codename": "TITAN",
+  "anonymized": true,
+  "quick": false,
+  "zero_sleep": true,
+  "num_proofs": 18,
+  "all_passed": true,
+  "summary": {
+    "ok": 6,
+    "total": 6
+  },
+  "elapsed_s": 144.865,
+  "benchmarks": {
+    "b41_hardware_bus_probe": {
+      "status": "ok",
+      "ok": true,
+      "rc": 0,
+      "ram_bw_gbps": 24.35,
+      "disk_seq_bw_gbps": 0.0,
+      "gpu_vram_bw_gbps": 0.0,
+      "gpu_pcie_bw_gbps": 0.0,
+      "recommended_stream_gpu_min_m": 32,
+      "recommended_ring_slots": 2,
+      "probe_ms": 11,
+      "probe_wall_ms": 12.456,
+      "py_bus_probe_helper_ok": true
+    },
+    "b42_opencl_v55_vector_self_test": {
+      "status": "ok",
+      "ok": true,
+      "worker_present": true,
+      "returncode": 0,
+      "result_pass": true,
+      "all_spill_zero": true,
+      "vram_after_zero": true,
+      "elapsed_ms": 25015.74,
+      "q4k_gbps": 42.872219,
+      "q6k_gbps": 74.192694,
+      "iq4xs_gbps": 51.565293,
+      "bf16_gbps": 102.753827,
+      "q40_geglu_gbps": 76.27991,
+      "q40_m1_gbps": 51.719202,
+      "vram_gbps": 113.257534,
+      "pcie_gbps": 6.387589
+    },
+    "b43_multibus_router_stats_v4": {
+      "status": "ok",
+      "ok": true,
+      "active_stream_gpu_min_m": 32,
+      "m1_stream_calls": 0,
+      "m1_cpu_stream_calls": 10,
+      "m1_pcie_bytes_avoided": 1048576,
+      "m_gpu_batch": 32,
+      "m_gpu_stream_calls": 10,
+      "m_gpu_stat_gpu_calls": 10
+    },
+    "b44_native_nextn_mtp_kl0": {
+      "status": "ok",
+      "ok": true,
+      "max_new_tokens": 20,
+      "mtp_layers_loaded": 1,
+      "mtp_draft_proposed": 5,
+      "mtp_draft_accepted": 0,
+      "bit_flips": 0,
+      "kl_divergence": 0.0
+    },
+    "b45_api_bus_probe_and_studio_ui": {
+      "status": "ok",
+      "ok": true,
+      "bus_probe_status": 200,
+      "stats_status": 200,
+      "capabilities_status": 200,
+      "capabilities_version": "55.0.0",
+      "studio_inner_html_present": false,
+      "studio_external_cdn_count": 0,
+      "studio_card18_present": true
+    },
+    "b46_refutation_18_proofs": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 18,
+      "total_ms": 114167.803,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true,
+        "titan_multibus_saturation_and_mtp_parity": true
+      },
+      "zero_sleep_bench": {
+        "verified": true,
+        "functions_checked": 13,
+        "hits": []
+      },
+      "zero_sleep_refutation": {
+        "verified": true,
+        "functions_checked": 57,
+        "hits": []
+      }
+    }
+  }
+}

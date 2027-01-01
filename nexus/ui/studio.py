@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v54.0 AETHER &bull; Offline Control Plane, GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32</div>
+        <div class="brand-sub">NEXUS v55.0 TITAN &bull; Offline Control Plane, Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0)</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v54.0 AETHER &mdash; Live 17-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v55.0 TITAN &mdash; Live 18-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 17</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 18</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 17 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), and AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32 proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 18 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, and TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0) proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1200,6 +1200,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-aether17">Full-graph V3 (1 sync/tok, 8 B), 32-lane superblock coalescing, KL=0 SpeculativePairRunner &amp; lm_head-skip embeddings</div>
         <div class="mt-14" id="cb-chart-aether17"></div>
         <div class="kv-list mt-14" id="cb-kv-aether17"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">18. TITAN Multi-Bus, Vector K-Quants &amp; MTP</span>
+          <span class="pill" id="cb-pill-titan18">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-titan18">-- <span class="hint">GB/s RAM</span></div>
+        <div class="kpi-sub" id="cb-sub-titan18">Startup bus probe, Multi-Bus V4 M=1 PCIe avoidance, 50 OpenCL / 19 Vulkan shaders &amp; native NextN/MTP (KL=0)</div>
+        <div class="mt-14" id="cb-chart-titan18"></div>
+        <div class="kv-list mt-14" id="cb-kv-titan18"></div>
       </div>
     </div>
 
@@ -2171,7 +2182,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (17 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (18 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2190,6 +2201,7 @@ details.think-box pre {{
     ["omniversal_native_st_gpu_kquants", "15. Safetensors BF16, Q2_K/Q3_K & GPU Hooks"],
     ["hyperion_coalesced_fused_gpu_and_native_server", "16. HYPERION 45-Part GPU, UMA & Native Server"],
     ["aether_gpu_resident_superblock_and_spec_pair", "17. AETHER GPU-Resident, Superblock & SpecPair"],
+    ["titan_multibus_saturation_and_mtp_parity", "18. TITAN Multi-Bus, Vector K-Quants & MTP"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2726,6 +2738,31 @@ details.think-box pre {{
           ["Stochastic Verify", `KL_an=${{Number(aether17.stochastic_analytical_kl || 0).toExponential(1)}} | TV=${{Number(aether17.stochastic_empirical_tv || 0).toFixed(4)}} (N=${{aether17.stochastic_draws ?? 0}})`],
           ["Embed lm_head Skip", `${{Number(aether17.lm_head_mb_avoided_151k_bf16 || 0).toFixed(2)}} MB avoided | 0 B vocab GEMV`],
           ["Elapsed", `${{Number(aether17.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const titan18 = proofs.titan_multibus_saturation_and_mtp_parity;
+      if (titan18) {{
+        setProofPill("cb-pill-titan18", Boolean(titan18.passed));
+        $("cb-kpi-titan18").replaceChildren(
+          document.createTextNode(Number(titan18.ram_bw_gbps || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "GB/s RAM")
+        );
+        $("cb-sub-titan18").textContent = `min_M=${{titan18.active_stream_gpu_min_m || titan18.recommended_stream_gpu_min_m || 0}} | M1_cpu=${{titan18.m1_cpu_stream_calls ?? 0}} | OpenCL=${{titan18.opencl_parts_count ?? 0}} / Vulkan=${{titan18.vulkan_shaders_count ?? 0}} | MTP=${{titan18.mtp_draft_proposed ?? 0}} (KL=${{Number(titan18.kl_divergence || 0).toFixed(1)}})`;
+        renderCeilingChart("cb-chart-titan18", [
+          {{ label: "OpenCL Parts", value: titan18.opencl_parts_count || 0, color: "#22d3ee" }},
+          {{ label: "Vulkan Shaders", value: titan18.vulkan_shaders_count || 0, color: "#818cf8" }},
+          {{ label: "Stream Min-M", value: titan18.recommended_stream_gpu_min_m || 0, color: "#fbbf24" }},
+          {{ label: "M1 CPU Avoid", value: titan18.m1_cpu_stream_calls || 0, color: "#34d399" }},
+          {{ label: "MTP Proposed", value: titan18.mtp_draft_proposed || 0, color: "#c084fc" }},
+        ], (v) => String(Math.round(v)));
+        fillKv("cb-kv-titan18", [
+          ["Bus Probe", `${{String(Boolean(titan18.bus_probe_ok))}} (RAM=${{Number(titan18.ram_bw_gbps || 0).toFixed(2)}} GB/s, disk=${{Number(titan18.disk_seq_bw_gbps || 0).toFixed(2)}} GB/s, ${{titan18.probe_ms ?? 0}} ms)`],
+          ["Multi-Bus M=1", `${{String(Boolean(titan18.multibus_ok))}} (stream=${{titan18.m1_stream_calls ?? 0}}, cpu_avoid=${{titan18.m1_cpu_stream_calls ?? 0}}, saved=${{fmtBytes(titan18.pcie_bytes_avoided)}})`],
+          ["Active Min-M / Ring", `${{titan18.active_stream_gpu_min_m ?? "--"}} / ${{titan18.recommended_ring_slots ?? "--"}}`],
+          ["OpenCL / Vulkan", `${{titan18.opencl_parts_count ?? 0}} parts (fma=${{titan18.opencl_cl_fma_count ?? 0}}, vol=${{titan18.opencl_cl_volatile_local_count ?? 0}}) | ${{titan18.vulkan_shaders_count ?? 0}} .comp`],
+          ["NextN/MTP Head", `${{String(Boolean(titan18.mtp_ok))}} (loaded=${{titan18.mtp_layers_loaded ?? 0}}, prop=${{titan18.mtp_draft_proposed ?? 0}}, flips=${{titan18.bit_flips ?? "--"}})`],
+          ["Elapsed", `${{Number(titan18.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

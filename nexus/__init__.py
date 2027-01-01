@@ -1,4 +1,4 @@
-"""NEXUS v54.0 AETHER — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v55.0 TITAN — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -185,6 +185,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # v54.0 AETHER lazy exports
     "SpeculativePairRunner": (".core.spec_runner", "SpeculativePairRunner"),
     "classify_model_family": (".core.universal_loader", "classify_model_family"),
+    # v55.0 TITAN lazy exports
+    "HardwareBusProbe": (".core.bus_probe", "HardwareBusProbe"),
+    "probe_hardware_buses": (".core.bus_probe", "probe_hardware_buses"),
 }
 
 
@@ -388,4 +391,7 @@ __all__ = [
     # v54.0 AETHER exports
     "SpeculativePairRunner",
     "classify_model_family",
+    # v55.0 TITAN exports
+    "HardwareBusProbe",
+    "probe_hardware_buses",
 ]

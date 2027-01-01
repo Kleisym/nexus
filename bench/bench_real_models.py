@@ -1,4 +1,4 @@
-"""NEXUS v54.0 AETHER — Universal real-model benchmark & inspection harness.
+"""NEXUS v55.0 TITAN — Universal real-model benchmark & inspection harness.
 
 Evaluates any local model checkpoint honestly without hardcoded model names,
 brand strings, synthetic mocks, or blocking waits:
@@ -7,8 +7,10 @@ brand strings, synthetic mocks, or blocking waits:
   - `.safetensors` (single or `*.safetensors.index.json` sharded) & HF-style
     model directories via native C++20 `nexus_streaming_runtime_open_safetensors`
     + `nexus_tokenizer_load_hf_json` (with fallback to `SafetensorsStreamingRunner`)
-  - Optional OpenCL GPU offload via `NexusStreamGpuHooksV2` (falling back to
-    `NexusStreamGpuHooks` on older DLLs) (`--gpu off|auto|on`)
+  - Optional OpenCL GPU offload via `NexusStreamGpuHooksV3` / `NexusStreamGpuStatsV4`
+    (falling back to V2/V1 on older DLLs) (`--gpu off|auto|on`)
+  - Honest effective weight bandwidth & 256 GB/s nominal bus utilization for
+    fully-resident GPU decode (`streamed_layers == 0`)
   - `forward_last_f32` / chunked `prefill_chunk_f32` prefill + optional `M=64`
     prefill sweep (`--prefill-sweep`, default on for `streamed_layers == 0`)
   - `.onnx`, `.pt`/`.pth`/`.bin`, `.nxls` (`NXLS4300`), `.nxar`
@@ -49,8 +51,8 @@ NEXUS_RT_KV_DISK_PAGED = 3
 NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY = 1 << 0
 NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR = 1 << 1
 _PREFILL_CHUNK_TOKENS = 64
-_NEXUS_VERSION = "54.0.0"
-_NEXUS_CODENAME = "AETHER"
+_NEXUS_VERSION = "55.0.0"
+_NEXUS_CODENAME = "TITAN"
 _NXLS_MAGIC = b"NXLS4300"
 _SAFE_READ_CHUNK = 4 * 1024 * 1024
 _DEFAULT_PROMPT = "Explain in two concise sentences how paged virtual memory works."
@@ -283,6 +285,21 @@ class _NexusStreamGpuStatsV3C(ctypes.Structure):
     ]
 
 
+class _NexusStreamGpuStatsV4C(ctypes.Structure):
+    """Exact ABI mirror of NexusStreamGpuStatsV4 (240 B)."""
+
+    _fields_ = [
+        ("v3", _NexusStreamGpuStatsV3C),
+        ("multi_bus_cpu_stream_calls", ctypes.c_uint64),
+        ("pcie_bytes_avoided", ctypes.c_uint64),
+        ("mtp_layers_loaded", ctypes.c_uint64),
+        ("mtp_draft_proposed", ctypes.c_uint64),
+        ("mtp_draft_accepted", ctypes.c_uint64),
+        ("active_stream_gpu_min_m", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Process Memory (no psutil hard dependency)
 # ---------------------------------------------------------------------------
@@ -505,6 +522,7 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
     )
     _b("nexus_streaming_runtime_get_gpu_stats_v2", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV2C)])
     _b("nexus_streaming_runtime_get_gpu_stats_v3", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV3C)])
+    _b("nexus_streaming_runtime_get_gpu_stats_v4", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV4C)])
     _b("nexus_streaming_runtime_destroy", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_reset", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_get_stats", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamingStatsC)])
@@ -1431,11 +1449,18 @@ def _execute_streaming_probe(
                 "detail": f"generate_wave failed rc={rc_g}",
             }
 
-        gs3 = _NexusStreamGpuStatsV3C()
-        have_v3_stats = False
-        if "nexus_streaming_runtime_get_gpu_stats_v3" in fns:
+        gs4 = _NexusStreamGpuStatsV4C()
+        have_v4_stats = False
+        if "nexus_streaming_runtime_get_gpu_stats_v4" in fns:
+            rc_gs4 = int(fns["nexus_streaming_runtime_get_gpu_stats_v4"](rt_stream, ctypes.byref(gs4)))
+            have_v4_stats = rc_gs4 == 0
+        gs3 = gs4.v3 if have_v4_stats else _NexusStreamGpuStatsV3C()
+        have_v3_stats = have_v4_stats
+        if not have_v3_stats and "nexus_streaming_runtime_get_gpu_stats_v3" in fns:
             rc_gs3 = int(fns["nexus_streaming_runtime_get_gpu_stats_v3"](rt_stream, ctypes.byref(gs3)))
             have_v3_stats = rc_gs3 == 0
+            if have_v3_stats:
+                gs4.v3 = gs3
         gs2 = gs3.v2 if have_v3_stats else _NexusStreamGpuStatsV2C()
         have_v2_stats = have_v3_stats
         if not have_v2_stats and "nexus_streaming_runtime_get_gpu_stats_v2" in fns:
@@ -1555,6 +1580,32 @@ def _execute_streaming_probe(
         else:
             backend_mode = gpu_backend_mode if gpu_mode != "off" else mode_label
 
+        file_weight_bytes = int(info.get("file_size_bytes") or st_after.total_model_bytes or 0)
+        engram_saved = int(gs3.engram_ram_saved_bytes)
+        vram_bytes_used = int(gs2.vram_bytes_used)
+        non_engram_bytes = max(0, file_weight_bytes - engram_saved)
+        is_fully_resident = int(st_after.streamed_layers) == 0
+        if is_fully_resident and backend_mode.startswith("gpu_"):
+            active_bytes = vram_bytes_used if vram_bytes_used > 0 else non_engram_bytes
+        else:
+            active_bytes = non_engram_bytes
+        active_weight_bytes_est: int | None = active_bytes if (is_fully_resident and active_bytes > 0) else None
+        effective_weight_gbps: float | None = None
+        bus_utilization_pct_256g: float | None = None
+        if decode_tok_s > 0.0 and active_bytes > 0 and is_fully_resident and backend_mode.startswith("gpu_"):
+            eff_gbps = (float(active_bytes) * decode_tok_s) / 1e9
+            effective_weight_gbps = round(eff_gbps, 3)
+            bus_utilization_pct_256g = round(100.0 * eff_gbps / 256.0, 2)
+            honest_ceiling_note = (
+                "Resident VRAM weight read lower bound (vram_bytes_used * decode_tok_s) "
+                "at 256 GB/s nominal bus (excludes KV/activation traffic and WDDM launch overhead)."
+            )
+        else:
+            honest_ceiling_note = (
+                "Effective full-weight VRAM utilization reported only for "
+                "fully-resident (streamed_layers==0) GPU decode."
+            )
+
         res: dict[str, Any] = {
             "status": "ok",
             "version": _NEXUS_VERSION,
@@ -1574,6 +1625,16 @@ def _execute_streaming_probe(
             "vram_moe_slots_used": int(gs3.vram_moe_slots_used),
             "engram_direct_io_bytes": int(gs3.engram_direct_io_bytes),
             "engram_ram_saved_bytes": int(gs3.engram_ram_saved_bytes),
+            "multi_bus_cpu_stream_calls": int(gs4.multi_bus_cpu_stream_calls),
+            "pcie_bytes_avoided": int(gs4.pcie_bytes_avoided),
+            "mtp_layers_loaded": int(gs4.mtp_layers_loaded),
+            "mtp_draft_proposed": int(gs4.mtp_draft_proposed),
+            "mtp_draft_accepted": int(gs4.mtp_draft_accepted),
+            "active_stream_gpu_min_m": int(gs4.active_stream_gpu_min_m),
+            "active_weight_bytes_est": active_weight_bytes_est,
+            "effective_weight_gbps": effective_weight_gbps,
+            "bus_utilization_pct_256g": bus_utilization_pct_256g,
+            "honest_ceiling_note": honest_ceiling_note,
             "open_ms": round(open_ms, 3),
             "load_ms": round(open_ms, 3),
             "attach_gpu_ms": round(attach_gpu_ms, 3),
@@ -2291,7 +2352,7 @@ def benchmark_model(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NEXUS v54.0 AETHER Real-Model Benchmark Harness")
+    parser = argparse.ArgumentParser(description="NEXUS v55.0 TITAN Real-Model Benchmark Harness")
     parser.add_argument("--model", required=True, type=str, help="Path to model file or HF directory")
     parser.add_argument("--baseline-bench", default="", type=str, help="Optional external benchmark CLI executable")
     parser.add_argument("--baseline-cli", default="", type=str, help="Optional external generation CLI executable")

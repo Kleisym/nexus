@@ -1,4 +1,4 @@
-"""NEXUS v54.0 AETHER — Production Universal FastAPI Server.
+"""NEXUS v55.0 TITAN — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -72,8 +72,13 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("tier1_ram_hits", "nexus_prefix_tier1_ram_hits_total", "counter", "Total Tier-1 L1 RAM NXSS0001 snapshot prefix hits."),
     ("tier2_disk_hits", "nexus_prefix_tier2_disk_hits_total", "counter", "Total Tier-2 L2 disk NXSS0001 snapshot prefix hits."),
     ("tokens_skipped_total", "nexus_prefix_tokens_skipped_total", "counter", "Total prompt tokens skipped via Instant Pre-Thinking Recall."),
+    ("multi_bus_cpu_stream_calls", "nexus_multi_bus_cpu_stream_calls_total", "counter", "Total multi-bus decode calls routed to CPU stream."),
+    ("pcie_bytes_avoided", "nexus_pcie_bytes_avoided_total", "counter", "Total PCIe transfer bytes avoided by multi-bus routing."),
+    ("mtp_draft_proposed", "nexus_mtp_draft_proposed_total", "counter", "Total native NextN/MTP speculative draft tokens proposed."),
+    ("mtp_draft_accepted", "nexus_mtp_draft_accepted_total", "counter", "Total native NextN/MTP speculative draft tokens accepted."),
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v4",
     "gpu_stats_v3",
     "gpu_stats_v2",
     "gpu_stats",
@@ -3448,6 +3453,8 @@ def create_app(
             except Exception as exc:
                 out["nexter"] = {"error": str(exc)}
         be_stats = out.get("text_backend") if isinstance(out.get("text_backend"), dict) else {}
+        if isinstance(be_stats.get("gpu_stats_v4"), Mapping):
+            out["gpu_stats_v4"] = dict(be_stats["gpu_stats_v4"])
         be_pv = be_stats.get("prefix_vault") if isinstance(be_stats.get("prefix_vault"), Mapping) else None
         if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
             try:
@@ -4157,6 +4164,7 @@ def create_app(
                 "/v1/onnx/infer",
                 "/v1/nexus/stats",
                 "/v1/nexus/capabilities",
+                "/v1/nexus/bus-probe",
                 "/v1/nexus/bandwidth/report",
                 "/v1/nexus/documents/ingest",
                 "/v1/nexus/documents/recall",
@@ -4166,6 +4174,23 @@ def create_app(
                 "/v1/nexus/prefix/warm",
                 "/v1/nexus/prefix/stats",
             ],
+        }
+
+    @app.get("/v1/nexus/bus-probe")
+    async def nexus_bus_probe(probe_dir: str | None = None) -> dict[str, Any]:
+        from ..core.bus_probe import probe_hardware_buses
+
+        be = getattr(app.state, "backend", None)
+        cloud_h = getattr(be, "_cloud", None) if be is not None else None
+        probe = probe_hardware_buses(
+            probe_dir=probe_dir,
+            include_gpu=cloud_h is not None,
+            cloud_handle=cloud_h,
+        )
+        return {
+            "version": __version__,
+            "codename": CODENAME,
+            **probe.to_dict(),
         }
 
     @app.get("/v1/nexus/bandwidth/report")

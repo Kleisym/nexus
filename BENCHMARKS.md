@@ -1,8 +1,9 @@
-# NEXUS v54.0 AETHER + Nexter v6.0 OMEGA — Benchmarks
+# NEXUS v55.0 TITAN + Nexter v6.0 OMEGA — Benchmarks
 
 > [!NOTE]
 > **Zero fabricated, slept, or interpolated numbers.**
-> - **v54.0 AETHER (`54.0.0`, standalone `disk_context` at `48.0.0`)** verified artifacts: [`bench/results/v54_aether.json`](bench/results/v54_aether.json) (`8/8` `ok`, `b33`–`b40`, `177.719 s`, `17/17` proofs, `bit_flips=0`, `zero_sleep=true`, `47` OpenCL parts) and [`bench/results/v54_real_models.json`](bench/results/v54_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, zero brand/path strings).
+> - **v55.0 TITAN (`55.0.0`, standalone `disk_context` at `48.0.0`)** verified artifacts: [`bench/results/v55_universal.json`](bench/results/v55_universal.json) (`6/6` `ok`, `b41`–`b46`, `144.865 s`, `18/18` proofs, `bit_flips=0`, `zero_sleep=true`, `50` OpenCL parts) and [`bench/results/v55_real_models.json`](bench/results/v55_real_models.json) (`7/7` anonymized real-checkpoint configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, honest `vram_bytes_used` bandwidth accounting, zero brand/path strings).
+> - **Historical v54.0 AETHER (`54.0.0`)** verified artifacts: [`bench/results/v54_aether.json`](bench/results/v54_aether.json) (`8/8` `ok`, `b33`–`b40`, `177.719 s`, `17/17` proofs, `bit_flips=0`, `zero_sleep=true`, `47` OpenCL parts) and [`bench/results/v54_real_models.json`](bench/results/v54_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, zero brand/path strings).
 > - **Historical v53.0 HYPERION (`53.0.0`)** verified artifacts: [`bench/results/v53_hyperion.json`](bench/results/v53_hyperion.json) (`8/8` `ok`, `190.677 s`, `16/16` proofs, `bit_flips=0`, `zero_sleep=true`, `45` OpenCL parts) and [`bench/results/v53_real_models.json`](bench/results/v53_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`, zero brand/path strings).
 > - **Historical v52.0 OMNIVERSAL (`52.0.0`)** verified artifacts: [`bench/results/v52_omniversal.json`](bench/results/v52_omniversal.json) (`10/10` `ok`, `109.468 s`, `15/15` proofs, `bit_flips=0`, `zero_sleep=true`) and [`bench/results/v52_real_models.json`](bench/results/v52_real_models.json) (`4/4` anonymized real checkpoints, `7/7` configs `status: "ok"`, `finite_logits=true`, `guard_ok=true`).
 > - **Historical v51.0 INFINITY (`51.0.0`)** metrics come verbatim from [`bench/results/v51_infinity.json`](bench/results/v51_infinity.json) (`x86_64-AVX2+FMA` + OpenCL 2.0 `Ellesmere`, `b15`–`b23` **`9/9` `ok`**, `elapsed_s=530.177`, `zero_sleep=true`, `bit_flips=0`, `14/14` proofs, `b22` A5 Pareto `auto=0.9446 ms` vs `gpu_only=0.9269 ms`, `ratio=1.0191`) and anonymized real-checkpoint runs in [`bench/results/v51_real_models.json`](bench/results/v51_real_models.json) (`4` checkpoints, `anonymized=true`).
@@ -13,10 +14,10 @@
 
 | Level | Category | What It Validates | Suites / Artifacts |
 |---|---|---|---|
-| **L1** | **Kernel Micro-Bench** | Single SIMD/OpenCL operator speed, `0 B` spill, numerical error vs reference (not full-model `tok/s`). | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `bench_33`–`bench_36` (`v54_aether.json`), `nexus_tests.exe`, `nexus-worker --self-test` |
-| **L2** | **Synthetic Multi-Layer Operator Bench** | Deterministic fusion, paging, routing, speculative verify logic, and RAM caps on synthetic weights (not real acceptance rates). | `bench_13`–`bench_40` (v54: `v54_aether.json` — `8/8` `ok`, `177.719 s`, `zero_sleep=true`, `bit_flips=0`, `17/17` proofs; v53: `v53_hyperion.json`; v52: `v52_omniversal.json`) |
-| **L3** | **Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop in C++20 `NexusRuntime` / `NexusStreamingRuntime`. | `nexus_runtime_test` (**`905/905`**, Tests `1`–`28`), **`208`** pytest tests, **`29/29`** `disk_context`, **`11/11`** `resource_limiter`, `bench_34`–`bench_40` |
-| **L4** | **Real-Model Side-by-Side Comparison** | Real multi-billion-parameter checkpoints vs external reference binary on identical hardware (`--anonymize`, structural labels only). | `bench/bench_real_models.py` → v54: `v54_real_models.json` (`4/4` models, `7/7` configs `status: "ok"`); historical v53/v52/v51 preserved |
+| **L1** | **Kernel Micro-Bench** | Single SIMD/OpenCL operator speed, `0 B` spill, numerical error vs reference (not full-model `tok/s`). | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `bench_33`–`bench_36` (`v54_aether.json`), `b41`–`b42` (`v55_universal.json`), `nexus_tests.exe`, `nexus-worker --self-test` |
+| **L2** | **Synthetic Multi-Layer Operator Bench** | Deterministic fusion, paging, routing, speculative verify logic, and RAM caps on synthetic weights (not real acceptance rates). | `bench_13`–`bench_40` & `b41`–`b46` (v55: `v55_universal.json` — `6/6` `ok`, `144.865 s`, `zero_sleep=true`, `18/18` proofs; v54: `v54_aether.json`; v53: `v53_hyperion.json`; v52: `v52_omniversal.json`) |
+| **L3** | **Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop in C++20 `NexusRuntime` / `NexusStreamingRuntime`. | `nexus_runtime_test` (**`947/947`**, Tests `1`–`30`), **`218`** pytest tests, **`29/29`** `disk_context`, **`11/11`** `resource_limiter`, `b41`–`b46`, `bench_34`–`bench_40` |
+| **L4** | **Real-Model Side-by-Side Comparison** | Real multi-billion-parameter checkpoints vs external reference binary on identical hardware (`--anonymize`, structural labels only). | `bench/bench_real_models.py` → v55: `v55_real_models.json` (`7/7` configs `status: "ok"`); historical v54/v53/v52/v51 preserved |
 
 ## Honest Fidelity & KL Note
 
@@ -26,6 +27,53 @@ NEXUS explicitly distinguishes **bit-exact** modes from **lossy quantized / appr
   - `elastic_hypervisor_q4x4` (`Q4_0_4X4` wave vs FP32 ref, `v50_apex.json` `bench_15` M): **`kl_divergence = 2.949e-05`** (`2.9491193648115107e-05`, `exact_match_rate = 1.0`).
   - `nxq2_e8` (`ElasticModelHypervisor` slab vs FP32 ref, `v50_apex.json` `bench_19` Y4): **`kl_divergence = 2.280e-06`** (`2.279898180491807e-06`, `exact_match_rate = 1.0`; `nxq_mix` slab measured `0.0`).
   - Parseval quantized KV (`v50_apex.json` `bench_18` V / `bench_19` Y2): `nxq4_parseval` `attn_cos=0.995958` (`7.111×` BW), `nxq2_parseval` `attn_cos=0.956263` (`12.8×` BW), `nxq2_e8_parseval` `attn_cos=0.962726` (`12.8×` BW), `disk_context` `nxq2_e8_kv` `attn_cos=0.953464` vs `nxq2_kv` `0.945739` (`nxq4_kv` `0.99638`).
+
+---
+
+## v55.0 TITAN (`55.0.0`)
+
+### How to Reproduce (`v55.0 TITAN`)
+
+```bash
+nexus bus-probe
+nexus run <model_path> --ram-mb 4096 --gpu auto --vram-mb 2048 --stream auto --kv-mode disk_paged
+python bench/bench_universal_v55.py --out bench/results/v55_universal.json
+python bench/bench_real_models.py --model <path> --gpu auto --vram-mb 6144 --anonymize --out <out.json>
+python -m nexus.cli refutation --seed 46 --format table   # 18-Proof Lab (v55.0 TITAN)
+pytest -v bench/test_universal_suite.py                  # 218 tests
+python -m disk_context verify                            # 29/29 checks (disk_context 48.0.0)
+python scripts/resource_limiter.py self-test             # 11/11 checks
+```
+
+### `v55_universal.json` — Feature & Kernel Verification Matrix (L1/L2/L3)
+
+> Verbatim from [`bench/results/v55_universal.json`](bench/results/v55_universal.json) (`version="55.0.0"`, `codename="TITAN"`, `all_passed=true`, `summary=6/6 ok`, `num_proofs=18`, `zero_sleep=true`, `elapsed_s=144.865`, `50` OpenCL parts, `19`-shader Vulkan parity `OFF` default). Native & Python verification: `nexus_runtime_test` **`30/30` (`947/947`)**, **`218`** pytest tests, **`29/29`** `disk_context` (`48.0.0`), **`11/11`** `resource_limiter`.
+
+| Suite | Key Metric(s) | Fidelity / Spill / Integrity | Status |
+|---|---|---|---|
+| `b41_hardware_bus_probe` (L1/L3) | `ram_bw_gbps=24.35`, `recommended_stream_gpu_min_m=32`, `recommended_ring_slots=2`, `probe_ms=11`, `probe_wall_ms=12.456` | `rc=0`, `py_bus_probe_helper_ok=true` | `ok` |
+| `b42_opencl_v55_vector_self_test` (L1/L3) | `4096×2048` BW: `bf16_gbps=102.753827`, `q40_geglu_gbps=76.27991`, `q6k_gbps=74.192694`, `q40_m1_gbps=51.719202`, `iq4xs_gbps=51.565293`, `q4k_gbps=42.872219`; `probe_bandwidth`: **`vram_gbps=113.257534`**, **`pcie_gbps=6.387589`**; `elapsed_ms=25,015.74` | `returncode=0`, `result_pass=true`, `all_spill_zero=true`, `vram_after_zero=true` | `ok` |
+| `b43_multibus_router_stats_v4` (L2/L3) | `active_stream_gpu_min_m=32`, `m1_stream_calls=0`, `m1_cpu_stream_calls=10`, `m1_pcie_bytes_avoided=1,048,576`, `m_gpu_batch=32`, `m_gpu_stream_calls=10`, `m_gpu_stat_gpu_calls=10` | `M < 32` bypasses PCIe cleanly | `ok` |
+| `b44_native_nextn_mtp_kl0` (L2/L3) | `max_new_tokens=20`, `mtp_layers_loaded=1`, `mtp_draft_proposed=5`, `mtp_draft_accepted=0` | `bit_flips=0`, `kl_divergence=0.0` | `ok` |
+| `b45_api_bus_probe_and_studio_ui` (L3) | `/v1/nexus/bus-probe`: `200`, `/v1/nexus/stats`: `200`, `/v1/nexus/capabilities`: `200` (`version="55.0.0"`) | `studio_inner_html_present=false`, `studio_external_cdn_count=0`, `studio_card18_present=true` | `ok` |
+| `b46_refutation_18_proofs` (L2/L3) | `num_proofs=18` (incl. Proof #18 `titan_multibus_saturation_and_mtp_parity`), `total_ms=114,167.803` | `all_passed=true`, `zero_sleep_bench={verified: true, functions_checked: 13}`, `zero_sleep_refutation={verified: true, functions_checked: 57}` | `ok` |
+
+### `v54 → v55` Real-Model Progression (`v55_real_models.json`, L4, `--anonymize`)
+
+> Hardware: `x86_64-AVX2+FMA` (`6` threads, measured RAM `24.35 GB/s`) + OpenCL 2.0 discrete GPU (`8 GiB` VRAM, nominal `256 GB/s` GDDR5, measured 16 MiB D2D copy `113.26 GB/s`, H2D PCIe `6.39 GB/s`).
+> - **Honest physics & storage disclosure:** Software **cannot** widen physical DDR, PCIe, NVMe, or SATA traces (`tok/s <= BW / active_bytes_per_token`). `effective_weight_gbps` uses **resident `vram_bytes_used`** (so `4.6B` honestly excludes the `1,926,758,400 B` FP8 direct-I/O table not resident in VRAM!). Fully-resident GPU decode reached **`78.5%`** (`1.5B`: `88.888 GB/s`) and **`90.4%`** (`9.2B`: `102.342 GB/s`) of measured `113.26 GB/s` OpenCL D2D copy (`34.72%` and `39.98%` of nominal `256 GB/s` GDDR5). Checkpoint storage volume is a **SATA HDD (~140 MB/s seq)**, making `27.3B` (`4G/2G`) physically HDD-bound (`~71 s/tok` floor).
+> - **External Vulkan reference (same hardware):** `4.6B`: `tg=19.618 / p64=156.156` (v55 GPU V3 `27.654 / 359.788` is **`1.41×` TG / `2.30×` `M=64`**); `9.2B`: `tg=16.859 / p64=75.373` (v55 GPU V3 `20.299 / 101.665` is **`1.20×` TG / `1.35×` `M=64`**).
+> - **CPU `9.2B` timing note:** `total_gen_ms` improved from `8,665.504 ms` (v54) to **`7,857.232 ms`** (v55), and `M=64` improved `17.941 → 21.528 tok/s` (`+20.0%`). Because cold `ttft_ms` (`16,422.113 ms`) exceeded warm `total_gen_ms`, `bench_real_models.py` fell back to `decode_ms = total_gen_ms` (`16 / 7.857 = 2.036 tok/s`, inclusive of prefill).
+
+| Run ID | `v54.0` PP / TG (`tok/s`) | `v55.0` PP / TG (`tok/s`) | `v55 / v54` (PP / TG) | `M=64` (`v54 → v55`) | `active_bytes` / `eff_gbps` / `% of 256G` | `attach_ms` / Recall / Notes |
+|---|---|---|---|---:|---|---|
+| `1.5B_bf16_st_cpu_512m` | `0.612 / 2.677` | `0.613 / 1.742` | `1.00× / 0.65×` | n/a | n/a (streamed) | `ram_peak=447.0 / 512.0 MiB`, `25` streamed, `chars=102` |
+| `1.5B_bf16_st_gpu_auto` | `108.513 / 28.178` | **`140.132 / 28.793`** | **`1.29× / 1.02×`** | `395.682 →` **`400.631`** | `3,087,138,816` / **`88.888`** / **`34.72%`** | `6,190.154 ms` / `10.657 ms` (`1.67×`), `chars=102` |
+| `4.6B_swa_ple_gguf_cpu` | `4.115 / 5.890` | **`4.403 / 9.322`** | **`1.07× / 1.58×`** | `42.455 →` **`61.416`** | `1,422,757,856` / n/a | `0.428 ms` (`30.09×`), excl. `1.93 GB` FP8 table, `chars=92` |
+| `4.6B_swa_ple_gguf_gpu_auto` | `71.031 / 22.080` | **`135.200 / 27.654`** | **`1.90× / 1.25×`** | `341.423 →` **`359.788`** | `1,405,796,352` / `38.876` / `15.19%` | **`1,372.206 ms`** (`12.4×` vs v54) / `6.245 ms` (`1.75×`), vs Vulkan **`1.41×` TG / `2.30×` `M=64`**, `chars=92` |
+| `9.2B_deltanet_gguf_cpu` | `1.847 / 9.832` | `0.792 / 2.036`* | `0.43× / 0.21×`* | `17.941 →` **`21.528`** | `5,780,090,816` / n/a | `total_gen_ms 8,665→7,857 ms`, **`mtp=1` (`6` prop / `1` acc)**, Recall `39.137 ms` (`40.03×`), `chars=81` |
+| `9.2B_deltanet_gguf_gpu_auto` | `16.036 / 12.543` | **`23.573 / 20.299`** | **`1.47× / 1.62×`** | `82.118 →` **`101.665`** | `5,041,766,400` / **`102.342`** / **`39.98%`** | `9,433.077 ms` / `44.420 ms` (`3.29×`), vs Vulkan **`1.20×` TG / `1.35×` `M=64`**, `mtp=1`, `chars=64` |
+| `9.2B_deltanet_gguf_multibus_6g_2g` | n/a | `2.046 / 2.864` | n/a | n/a | `2,147,426,304` / `6.15` / `2.4%` (VRAM half) | `1,479.825 ms`, **`31.84 GB` PCIe avoided** (`1,133` calls), `min_m=32`, `mtp=1`, Recall `39.936 ms` (`19.64×`), `chars=17` |
 
 ---
 

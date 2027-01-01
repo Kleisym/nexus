@@ -1,0 +1,198 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint nqk;
+    uint nv;
+    uint dk;
+    uint dv;
+    float rms_eps;
+    uint a_is_log;
+    uint has_dt_bias;
+    uint has_norm;
+} pc;
+
+layout(std430, binding = 0) readonly buffer QkvBuf     { float qkv_vals[]; };
+layout(std430, binding = 1) readonly buffer ZBuf       { float z_vals[]; };
+layout(std430, binding = 2) readonly buffer AlphaBuf   { float alpha_vals[]; };
+layout(std430, binding = 3) readonly buffer BetaBuf    { float beta_vals[]; };
+layout(std430, binding = 4) readonly buffer SsmABuf    { float ssm_a_vals[]; };
+layout(std430, binding = 5) readonly buffer DtBiasBuf  { float dt_bias_vals[]; };
+layout(std430, binding = 6) readonly buffer SsmNormBuf { float ssm_norm_vals[]; };
+layout(std430, binding = 7) readonly buffer StateInBuf { float s_in_vals[]; };
+layout(std430, binding = 8) buffer StateOutBuf         { float s_out_vals[]; };
+layout(std430, binding = 9) writeonly buffer OutYBuf   { float out_y_vals[]; };
+
+shared float q_sh[256];
+shared float k_sh[256];
+shared float red[64];
+
+float silu(float x) {
+    return x / (1.0 + exp(clamp(-x, -88.0, 88.0)));
+}
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (hv >= pc.nv || pc.nqk == 0u || pc.dk == 0u || pc.dv == 0u ||
+        pc.dk > 256u || pc.dv > 256u) {
+        return;
+    }
+
+    uint hq = hv % pc.nqk;
+    uint inner = pc.nv * pc.dv;
+    uint cdim = 2u * pc.nqk * pc.dk + inner;
+    float q_scale = inversesqrt(float(pc.dk));
+    float dt_b = (pc.has_dt_bias != 0u) ? dt_bias_vals[hv] : 0.0;
+    float av = ssm_a_vals[hv];
+    uint s_off = hv * pc.dk * pc.dv;
+
+    for (uint m = 0u; m < pc.M; ++m) {
+        bool use_in = (m == 0u);
+        uint qkv_t = m * cdim;
+        uint qs = qkv_t + hq * pc.dk;
+        uint ks = qkv_t + (pc.nqk + hq) * pc.dk;
+        uint vs = qkv_t + (2u * pc.nqk) * pc.dk + hv * pc.dv;
+
+        float qq = 0.0;
+        float kk = 0.0;
+        for (uint i = lid; i < pc.dk; i += 64u) {
+            float qv = qkv_vals[qs + i];
+            float kv = qkv_vals[ks + i];
+            qq += qv * qv;
+            kk += kv * kv;
+        }
+        red[lid] = qq;
+        barrier();
+        for (uint o = 32u; o > 0u; o >>= 1u) {
+            if (lid < o) red[lid] += red[lid + o];
+            barrier();
+        }
+        float inv_q = q_scale / max(sqrt(red[0]), 1e-6);
+        barrier();
+
+        red[lid] = kk;
+        barrier();
+        for (uint o = 32u; o > 0u; o >>= 1u) {
+            if (lid < o) red[lid] += red[lid + o];
+            barrier();
+        }
+        float inv_k = 1.0 / max(sqrt(red[0]), 1e-6);
+        for (uint i = lid; i < pc.dk; i += 64u) {
+            q_sh[i] = qkv_vals[qs + i] * inv_q;
+            k_sh[i] = qkv_vals[ks + i] * inv_k;
+        }
+        barrier();
+
+        float al = alpha_vals[m * pc.nv + hv] + dt_b;
+        float sp = (al > 20.0) ? al : log(1.0 + exp(max(-60.0, al)));
+        float g = ((pc.a_is_log == 0u) && (av <= 0.0)) ? (av * sp) : (-exp(min(20.0, av)) * sp);
+        float decay = exp(clamp(g, -40.0, 0.0));
+        float b = 1.0 / (1.0 + exp(clamp(-beta_vals[m * pc.nv + hv], -88.0, 88.0)));
+
+        float u0 = 0.0;
+        float u1 = 0.0;
+        float u2 = 0.0;
+        float u3 = 0.0;
+        for (uint i = 0u; i < pc.dk; ++i) {
+            float ki = k_sh[i];
+            uint row = s_off + i * pc.dv;
+            if (lid < pc.dv) {
+                float sv = (use_in ? s_in_vals[row + lid] : s_out_vals[row + lid]) * decay;
+                s_out_vals[row + lid] = sv;
+                u0 += ki * sv;
+            }
+            if (lid + 64u < pc.dv) {
+                uint j = lid + 64u;
+                float sv = (use_in ? s_in_vals[row + j] : s_out_vals[row + j]) * decay;
+                s_out_vals[row + j] = sv;
+                u1 += ki * sv;
+            }
+            if (lid + 128u < pc.dv) {
+                uint j = lid + 128u;
+                float sv = (use_in ? s_in_vals[row + j] : s_out_vals[row + j]) * decay;
+                s_out_vals[row + j] = sv;
+                u2 += ki * sv;
+            }
+            if (lid + 192u < pc.dv) {
+                uint j = lid + 192u;
+                float sv = (use_in ? s_in_vals[row + j] : s_out_vals[row + j]) * decay;
+                s_out_vals[row + j] = sv;
+                u3 += ki * sv;
+            }
+        }
+
+        float d0 = (lid < pc.dv) ? (b * (qkv_vals[vs + lid] - u0)) : 0.0;
+        float d1 = (lid + 64u < pc.dv) ? (b * (qkv_vals[vs + lid + 64u] - u1)) : 0.0;
+        float d2 = (lid + 128u < pc.dv) ? (b * (qkv_vals[vs + lid + 128u] - u2)) : 0.0;
+        float d3 = (lid + 192u < pc.dv) ? (b * (qkv_vals[vs + lid + 192u] - u3)) : 0.0;
+
+        float y0 = 0.0;
+        float y1 = 0.0;
+        float y2 = 0.0;
+        float y3 = 0.0;
+        for (uint i = 0u; i < pc.dk; ++i) {
+            float ki = k_sh[i];
+            float qi = q_sh[i];
+            uint row = s_off + i * pc.dv;
+            if (lid < pc.dv) {
+                float sv = s_out_vals[row + lid] + ki * d0;
+                s_out_vals[row + lid] = sv;
+                y0 += qi * sv;
+            }
+            if (lid + 64u < pc.dv) {
+                uint j = lid + 64u;
+                float sv = s_out_vals[row + j] + ki * d1;
+                s_out_vals[row + j] = sv;
+                y1 += qi * sv;
+            }
+            if (lid + 128u < pc.dv) {
+                uint j = lid + 128u;
+                float sv = s_out_vals[row + j] + ki * d2;
+                s_out_vals[row + j] = sv;
+                y2 += qi * sv;
+            }
+            if (lid + 192u < pc.dv) {
+                uint j = lid + 192u;
+                float sv = s_out_vals[row + j] + ki * d3;
+                s_out_vals[row + j] = sv;
+                y3 += qi * sv;
+            }
+        }
+
+        float ys = 0.0;
+        if (lid < pc.dv) ys += y0 * y0;
+        if (lid + 64u < pc.dv) ys += y1 * y1;
+        if (lid + 128u < pc.dv) ys += y2 * y2;
+        if (lid + 192u < pc.dv) ys += y3 * y3;
+        red[lid] = ys;
+        barrier();
+        for (uint o = 32u; o > 0u; o >>= 1u) {
+            if (lid < o) red[lid] += red[lid + o];
+            barrier();
+        }
+        float inv_r = inversesqrt(red[0] / float(pc.dv) + pc.rms_eps);
+        uint ybase = m * inner + hv * pc.dv;
+        if (lid < pc.dv) {
+            float nw = (pc.has_norm != 0u) ? ssm_norm_vals[lid] : 1.0;
+            out_y_vals[ybase + lid] = (y0 * inv_r * nw) * silu(z_vals[ybase + lid]);
+        }
+        if (lid + 64u < pc.dv) {
+            uint j = lid + 64u;
+            float nw = (pc.has_norm != 0u) ? ssm_norm_vals[j] : 1.0;
+            out_y_vals[ybase + j] = (y1 * inv_r * nw) * silu(z_vals[ybase + j]);
+        }
+        if (lid + 128u < pc.dv) {
+            uint j = lid + 128u;
+            float nw = (pc.has_norm != 0u) ? ssm_norm_vals[j] : 1.0;
+            out_y_vals[ybase + j] = (y2 * inv_r * nw) * silu(z_vals[ybase + j]);
+        }
+        if (lid + 192u < pc.dv) {
+            uint j = lid + 192u;
+            float nw = (pc.has_norm != 0u) ? ssm_norm_vals[j] : 1.0;
+            out_y_vals[ybase + j] = (y3 * inv_r * nw) * silu(z_vals[ybase + j]);
+        }
+        barrier();
+    }
+}

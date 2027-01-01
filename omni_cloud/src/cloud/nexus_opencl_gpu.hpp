@@ -746,6 +746,9 @@ public:
     bool snapshot_resident_ssm(uint64_t session_id) noexcept;
     bool restore_resident_ssm(uint64_t session_id) noexcept;
 
+    // v55.0 TITAN: Probe effective D2D VRAM and H2D PCIe bandwidth in GB/s (frees temp buffers).
+    bool probe_bandwidth(double* out_vram_gbps, double* out_pcie_gbps);
+
     void flush() noexcept override;
     void finish() noexcept override;
 
