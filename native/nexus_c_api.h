@@ -4837,6 +4837,77 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v5(
 
 #endif /* NEXUS_V56_OLYMPUS_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v57.0 HYPERBUS ABI — Strict 4-Lane Bus Domain Partitioner, Zero-Logits
+ * Dual-Bus Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP, and
+ * Multi-Threaded Read-Only RAM Bandwidth Telemetry
+ * ============================================================================ */
+#ifndef NEXUS_V57_HYPERBUS_ABI_DEFINED
+#define NEXUS_V57_HYPERBUS_ABI_DEFINED 1
+
+typedef struct NexusStreamGpuHooksV4 {
+    int32_t (*linear_argmax_f32)(
+        void* user_ctx,
+        uint64_t tensor_id,
+        int32_t qtype,
+        const float* x_f32,
+        uint32_t rows,
+        uint32_t cols,
+        int32_t* out_id,
+        float* out_val);
+    int32_t (*set_resident_ple_proj)(
+        void* user_ctx,
+        uint64_t session_id,
+        uint64_t tid_ple_model_proj,
+        const float* ple_proj_norm_f32,
+        uint32_t ple_dim);
+    int32_t (*set_resident_mtp)(
+        void* user_ctx,
+        uint64_t session_id,
+        const float* enorm_f32,
+        const float* hnorm_f32,
+        const float* shared_head_norm_f32,
+        uint64_t tid_eh_proj,
+        uint64_t tid_lm_head,
+        uint32_t hidden_dim);
+    int32_t (*propose_mtp_gpu)(
+        void* user_ctx,
+        uint64_t session_id,
+        const float* emb_f32,
+        int32_t* out_tok);
+    uint64_t (*get_kquant_soa_count)(void* user_ctx);
+} NexusStreamGpuHooksV4;
+
+typedef struct NexusStreamGpuStatsV6 {
+    NexusStreamGpuStatsV5 v5;                 /* 304 B exact prefix */
+    /* v57.0 HYPERBUS additions (8 x uint64_t = 64 B, total 368 B) */
+    uint64_t bus_partition_mode;              /* 0=legacy, 1=atomic_whole_layer, 2=atomic_plus_dual_bus */
+    uint64_t pcie_pingpong_prevented;
+    uint64_t dual_bus_ffn_split_calls;
+    uint64_t dual_bus_argmax_pcie_saved_bytes;
+    uint64_t gpu_mtp_calls;
+    uint64_t ple_fused_resident_calls;
+    uint64_t mt_ram_ro_bw_gbps_x100;
+    uint64_t kquant_soa_tensors_uploaded;
+} NexusStreamGpuStatsV6;
+
+#if defined(__cplusplus)
+static_assert(sizeof(NexusStreamGpuStatsV6) == 368, "NexusStreamGpuStatsV6 ABI size mismatch");
+#endif
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v4(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* base_hooks,
+    const NexusStreamGpuHooksV2* v2_hooks,
+    const NexusStreamGpuHooksV3* v3_hooks,
+    const NexusStreamGpuHooksV4* v4_hooks);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v6(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV6* out_stats);
+
+#endif /* NEXUS_V57_HYPERBUS_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

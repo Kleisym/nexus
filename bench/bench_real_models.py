@@ -1,4 +1,4 @@
-"""NEXUS v56.0 OLYMPUS — Universal real-model benchmark & inspection harness.
+"""NEXUS v57.0 HYPERBUS — Universal real-model benchmark & inspection harness.
 
 Evaluates any local model checkpoint honestly without hardcoded model names,
 brand strings, synthetic mocks, or blocking waits:
@@ -7,8 +7,8 @@ brand strings, synthetic mocks, or blocking waits:
   - `.safetensors` (single or `*.safetensors.index.json` sharded) & HF-style
     model directories via native C++20 `nexus_streaming_runtime_open_safetensors`
     + `nexus_tokenizer_load_hf_json` (with fallback to `SafetensorsStreamingRunner`)
-  - Optional OpenCL GPU offload via `NexusStreamGpuHooksV3` / `NexusStreamGpuStatsV5`
-    (falling back to V4/V3/V2/V1 on older DLLs) (`--gpu off|auto|on`)
+  - Optional OpenCL GPU offload via `NexusStreamGpuHooksV4` / `NexusStreamGpuStatsV6`
+    (falling back to V5/V4/V3/V2/V1 on older DLLs) (`--gpu off|auto|on`)
   - Honest effective weight bandwidth & 256 GB/s nominal bus utilization for
     fully-resident GPU decode (`streamed_layers == 0`)
   - `forward_last_f32` / chunked `prefill_chunk_f32` prefill + optional `M=64`
@@ -34,7 +34,7 @@ import struct
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 
@@ -44,15 +44,15 @@ if str(_ROOT) not in sys.path:
 
 
 # ---------------------------------------------------------------------------
-# C-ABI Struct Mirrors (native/nexus_c_api.h v49..v56)
+# C-ABI Struct Mirrors (native/nexus_c_api.h v49..v57)
 # ---------------------------------------------------------------------------
 NEXUS_RT_KV_FP32 = 0
 NEXUS_RT_KV_DISK_PAGED = 3
 NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY = 1 << 0
 NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR = 1 << 1
 _PREFILL_CHUNK_TOKENS = 64
-_NEXUS_VERSION = "56.0.0"
-_NEXUS_CODENAME = "OLYMPUS"
+_NEXUS_VERSION = "57.0.0"
+_NEXUS_CODENAME = "HYPERBUS"
 _NXLS_MAGIC = b"NXLS4300"
 _SAFE_READ_CHUNK = 4 * 1024 * 1024
 _DEFAULT_PROMPT = "Explain in two concise sentences how paged virtual memory works."
@@ -320,6 +320,37 @@ class _NexusStreamGpuStatsV5C(ctypes.Structure):
 assert ctypes.sizeof(_NexusStreamGpuStatsV5C) == 304, "_NexusStreamGpuStatsV5C must be 304 B"
 
 
+class _NexusStreamGpuHooksV4C(ctypes.Structure):
+    """Exact ABI mirror of NexusStreamGpuHooksV4 (40 B on 64-bit, v57.0 HYPERBUS)."""
+
+    _fields_ = [
+        ("linear_argmax_f32", ctypes.c_void_p),
+        ("set_resident_ple_proj", ctypes.c_void_p),
+        ("set_resident_mtp", ctypes.c_void_p),
+        ("propose_mtp_gpu", ctypes.c_void_p),
+        ("get_kquant_soa_count", ctypes.c_void_p),
+    ]
+
+
+class _NexusStreamGpuStatsV6C(ctypes.Structure):
+    """Exact ABI mirror of NexusStreamGpuStatsV6 (368 B, v57.0 HYPERBUS)."""
+
+    _fields_ = [
+        ("v5", _NexusStreamGpuStatsV5C),
+        ("bus_partition_mode", ctypes.c_uint64),
+        ("pcie_pingpong_prevented", ctypes.c_uint64),
+        ("dual_bus_ffn_split_calls", ctypes.c_uint64),
+        ("dual_bus_argmax_pcie_saved_bytes", ctypes.c_uint64),
+        ("gpu_mtp_calls", ctypes.c_uint64),
+        ("ple_fused_resident_calls", ctypes.c_uint64),
+        ("mt_ram_ro_bw_gbps_x100", ctypes.c_uint64),
+        ("kquant_soa_tensors_uploaded", ctypes.c_uint64),
+    ]
+
+
+assert ctypes.sizeof(_NexusStreamGpuStatsV6C) == 368, "_NexusStreamGpuStatsV6C must be 368 B"
+
+
 # ---------------------------------------------------------------------------
 # Process Memory (no psutil hard dependency)
 # ---------------------------------------------------------------------------
@@ -530,6 +561,17 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
     _b("nexus_streaming_runtime_attach_gpu_v2", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuHooksV2C)])
     _b("nexus_streaming_runtime_attach_gpu_v3", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuHooksV3C)])
     _b(
+        "nexus_streaming_runtime_attach_gpu_v4",
+        ctypes.c_int32,
+        [
+            ctypes.c_void_p,
+            ctypes.POINTER(_NexusStreamGpuHooksC),
+            ctypes.POINTER(_NexusStreamGpuHooksV2C),
+            ctypes.POINTER(_NexusStreamGpuHooksV3C),
+            ctypes.POINTER(_NexusStreamGpuHooksV4C),
+        ],
+    )
+    _b(
         "nexus_streaming_runtime_get_gpu_stats",
         ctypes.c_int32,
         [
@@ -544,6 +586,7 @@ def _bind_core_runtime(lib: ctypes.CDLL) -> dict[str, Any]:
     _b("nexus_streaming_runtime_get_gpu_stats_v3", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV3C)])
     _b("nexus_streaming_runtime_get_gpu_stats_v4", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV4C)])
     _b("nexus_streaming_runtime_get_gpu_stats_v5", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV5C)])
+    _b("nexus_streaming_runtime_get_gpu_stats_v6", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamGpuStatsV6C)])
     _b("nexus_streaming_runtime_destroy", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_reset", None, [ctypes.c_void_p])
     _b("nexus_streaming_runtime_get_stats", ctypes.c_int32, [ctypes.c_void_p, ctypes.POINTER(_NexusStreamingStatsC)])
@@ -630,8 +673,36 @@ def _bind_cloud_hooks_v3(lib: ctypes.CDLL) -> Any:
     )((name, lib))
 
 
+def _bind_cloud_hooks_v4(lib: ctypes.CDLL) -> _NexusStreamGpuHooksV4C | None:
+    def _addr(sym: str) -> int:
+        fn = getattr(lib, sym, None)
+        if fn is None:
+            return 0
+        try:
+            return int(ctypes.cast(fn, ctypes.c_void_p).value or 0)
+        except Exception:
+            return 0
+
+    addrs = {
+        "linear_argmax_f32": _addr("nexus_cloud_linear_argmax_f32"),
+        "set_resident_ple_proj": _addr("nexus_cloud_set_resident_ple_proj"),
+        "set_resident_mtp": _addr("nexus_cloud_set_resident_mtp"),
+        "propose_mtp_gpu": _addr("nexus_cloud_propose_mtp_gpu"),
+        "get_kquant_soa_count": _addr("nexus_cloud_get_kquant_soa_count"),
+    }
+    if not any(addrs.values()):
+        return None
+    return _NexusStreamGpuHooksV4C(
+        linear_argmax_f32=ctypes.c_void_p(addrs["linear_argmax_f32"]),
+        set_resident_ple_proj=ctypes.c_void_p(addrs["set_resident_ple_proj"]),
+        set_resident_mtp=ctypes.c_void_p(addrs["set_resident_mtp"]),
+        propose_mtp_gpu=ctypes.c_void_p(addrs["propose_mtp_gpu"]),
+        get_kquant_soa_count=ctypes.c_void_p(addrs["get_kquant_soa_count"]),
+    )
+
+
 # ---------------------------------------------------------------------------
-# Optional OpenCL GPU Offload Lifecycle (v54 V3 -> V2 -> V1 fallback)
+# Optional OpenCL GPU Offload Lifecycle (v57 V4 -> V3 -> V2 -> V1 fallback)
 # ---------------------------------------------------------------------------
 def _attach_stream_gpu(
     fns: dict[str, Any],
@@ -641,7 +712,7 @@ def _attach_stream_gpu(
     vram_mb: int,
     stream_vram_mb: int,
 ) -> tuple[Any, bool, float, str, str, str]:
-    """Attach optional OpenCL GPU offload hooks (V3 preferred, V2/V1 fallback).
+    """Attach optional OpenCL GPU offload hooks (V4 preferred, V3/V2/V1 fallback).
 
     Returns `(cloud_handle, gpu_attached, attach_gpu_ms, backend_mode, error_detail, hook_tier)`.
     Caller MUST detach (`_detach_and_close_gpu(..., hook_tier=hook_tier)`) and close `cloud_handle`.
@@ -649,13 +720,15 @@ def _attach_stream_gpu(
     mode = str(gpu_mode or "off").strip().lower()
     if mode == "off":
         return None, False, 0.0, "cpu_streaming", "", "cpu"
+    has_v4_rt = "nexus_streaming_runtime_attach_gpu_v4" in fns
     has_v3_rt = "nexus_streaming_runtime_attach_gpu_v3" in fns
     has_v2_rt = "nexus_streaming_runtime_attach_gpu_v2" in fns
     has_v1_rt = "nexus_streaming_runtime_attach_gpu" in fns
-    if not has_v3_rt and not has_v2_rt and not has_v1_rt:
-        return None, False, 0.0, "cpu_streaming_no_gpu_abi", "missing nexus_streaming_runtime_attach_gpu[_v2|_v3]", "cpu"
+    if not has_v4_rt and not has_v3_rt and not has_v2_rt and not has_v1_rt:
+        return None, False, 0.0, "cpu_streaming_no_gpu_abi", "missing nexus_streaming_runtime_attach_gpu[_v2|_v3|_v4]", "cpu"
 
     cloud_lib = _get_cloud_lib()
+    hooks_v4 = _bind_cloud_hooks_v4(cloud_lib) if (cloud_lib is not None and has_v4_rt) else None
     fill_v3 = _bind_cloud_hooks_v3(cloud_lib) if cloud_lib is not None else None
     fill_v2 = _bind_cloud_hooks_v2(cloud_lib) if cloud_lib is not None else None
     fill_v1 = _bind_cloud_hooks(cloud_lib) if cloud_lib is not None else None
@@ -692,6 +765,24 @@ def _attach_stream_gpu(
     else:
         vram_budget_bytes = 0
     stream_cap_bytes = max(0, int(stream_vram_mb)) * 1024 * 1024
+
+    if has_v4_rt and hooks_v4 is not None and fill_v3 is not None:
+        hooks_v3 = _NexusStreamGpuHooksV3C()
+        rc_fill = int(fill_v3(ctypes.c_void_p(int(raw_h)), vram_budget_bytes, stream_cap_bytes, ctypes.byref(hooks_v3)))
+        if rc_fill == 1:
+            t0 = time.perf_counter()
+            rc_att = int(
+                fns["nexus_streaming_runtime_attach_gpu_v4"](
+                    rt_stream,
+                    ctypes.byref(hooks_v3.v2.base),
+                    ctypes.byref(hooks_v3.v2),
+                    ctypes.byref(hooks_v3),
+                    ctypes.byref(hooks_v4),
+                )
+            )
+            attach_ms = (time.perf_counter() - t0) * 1e3
+            if rc_att == 0:
+                return handle_obj, True, round(attach_ms, 3), "gpu_v4_hyperbus", "", "v4"
 
     if has_v3_rt and fill_v3 is not None:
         hooks_v3 = _NexusStreamGpuHooksV3C()
@@ -746,7 +837,9 @@ def _detach_and_close_gpu(
     tier = hook_tier or ("v2" if is_v2 else "v1")
     if rt_stream is not None:
         try:
-            if tier == "v3" and "nexus_streaming_runtime_attach_gpu_v3" in fns:
+            if tier == "v4" and "nexus_streaming_runtime_attach_gpu_v4" in fns:
+                fns["nexus_streaming_runtime_attach_gpu_v4"](rt_stream, None, None, None, None)
+            elif tier == "v3" and "nexus_streaming_runtime_attach_gpu_v3" in fns:
                 fns["nexus_streaming_runtime_attach_gpu_v3"](rt_stream, None)
             elif tier == "v2" and "nexus_streaming_runtime_attach_gpu_v2" in fns:
                 fns["nexus_streaming_runtime_attach_gpu_v2"](rt_stream, None)
@@ -1385,7 +1478,7 @@ def _execute_streaming_probe(
             vram_mb=vram_mb,
             stream_vram_mb=stream_vram_mb,
         )
-        is_v2 = hook_tier in ("v2", "v3")
+        is_v2 = hook_tier in ("v2", "v3", "v4")
         if gpu_mode == "on" and not gpu_attached:
             return {
                 "status": "gpu_unavailable",
@@ -1470,11 +1563,18 @@ def _execute_streaming_probe(
                 "detail": f"generate_wave failed rc={rc_g}",
             }
 
-        gs5 = _NexusStreamGpuStatsV5C()
-        have_v5_stats = False
-        if "nexus_streaming_runtime_get_gpu_stats_v5" in fns:
+        gs6 = _NexusStreamGpuStatsV6C()
+        have_v6_stats = False
+        if "nexus_streaming_runtime_get_gpu_stats_v6" in fns:
+            rc_gs6 = int(fns["nexus_streaming_runtime_get_gpu_stats_v6"](rt_stream, ctypes.byref(gs6)))
+            have_v6_stats = rc_gs6 == 0
+        gs5 = gs6.v5 if have_v6_stats else _NexusStreamGpuStatsV5C()
+        have_v5_stats = have_v6_stats
+        if not have_v5_stats and "nexus_streaming_runtime_get_gpu_stats_v5" in fns:
             rc_gs5 = int(fns["nexus_streaming_runtime_get_gpu_stats_v5"](rt_stream, ctypes.byref(gs5)))
             have_v5_stats = rc_gs5 == 0
+            if have_v5_stats:
+                gs6.v5 = gs5
         gs4 = gs5.v4 if have_v5_stats else _NexusStreamGpuStatsV4C()
         have_v4_stats = have_v5_stats
         if not have_v4_stats and "nexus_streaming_runtime_get_gpu_stats_v4" in fns:
@@ -1592,12 +1692,15 @@ def _execute_streaming_probe(
         decode_ms = max(gen_ms - ttft_ms, 1e-3) if gen_ms > ttft_ms else max(gen_ms, 1e-3)
         prefill_tok_s = float(len(prompt_ids)) / max(ttft_ms * 1e-3, 1e-6)
         decode_tok_s = float(len(gen_ids)) / max(decode_ms * 1e-3, 1e-6) if gen_ids else 0.0
+        e2e_tok_s = float(len(gen_ids)) / (gen_ms / 1000.0) if (gen_ids and gen_ms > 0.0) else 0.0
         ram_peak_mb = float(st_after.ram_bytes_peak) / (1024.0 * 1024.0)
         ram_budget_mb = float(st_after.ram_budget_bytes) / (1024.0 * 1024.0)
         vram_used_mb = float(gs2.vram_bytes_used) / (1024.0 * 1024.0)
 
         if gpu_attached:
-            if hook_tier == "v3" and int(gs3.resident_graph_calls) > 0:
+            if hook_tier == "v4" and int(gs3.resident_graph_calls) > 0:
+                backend_mode = "gpu_v4_hyperbus" if int(gs2.cpu_calls) == 0 else "gpu_v4_hyperbus_hybrid"
+            elif hook_tier == "v3" and int(gs3.resident_graph_calls) > 0:
                 backend_mode = "gpu_v3_resident" if int(gs2.cpu_calls) == 0 else "gpu_v3_resident_hybrid"
             elif int(gs2.gpu_calls) > 0 and int(gs2.cpu_calls) > 0:
                 backend_mode = "opencl_gpu_hybrid_v2" if is_v2 else "opencl_gpu_hybrid"
@@ -1667,6 +1770,15 @@ def _execute_streaming_probe(
             "gpu_sparse_ffn_blocks_skipped": int(gs5.gpu_sparse_ffn_blocks_skipped),
             "gpu_sparse_ffn_blocks_total": int(gs5.gpu_sparse_ffn_blocks_total),
             "gpu_ro_vram_gbps_x100": int(gs5.gpu_ro_vram_gbps_x100),
+            "bus_partition_mode": int(gs6.bus_partition_mode),
+            "pcie_pingpong_prevented": int(gs6.pcie_pingpong_prevented),
+            "dual_bus_ffn_split_calls": int(gs6.dual_bus_ffn_split_calls),
+            "dual_bus_argmax_pcie_saved_bytes": int(gs6.dual_bus_argmax_pcie_saved_bytes),
+            "gpu_mtp_calls": int(gs6.gpu_mtp_calls),
+            "ple_fused_resident_calls": int(gs6.ple_fused_resident_calls),
+            "mt_ram_ro_bw_gbps_x100": int(gs6.mt_ram_ro_bw_gbps_x100),
+            "mt_ram_ro_bw_gbps": round(float(gs6.mt_ram_ro_bw_gbps_x100) / 100.0, 2),
+            "kquant_soa_tensors_uploaded": int(gs6.kquant_soa_tensors_uploaded),
             "active_weight_bytes_est": active_weight_bytes_est,
             "effective_weight_gbps": effective_weight_gbps,
             "bus_utilization_pct_256g": bus_utilization_pct_256g,
@@ -1680,6 +1792,7 @@ def _execute_streaming_probe(
             "total_gen_ms": round(gen_ms, 3),
             "prefill_tok_s": round(prefill_tok_s, 3),
             "decode_tok_s": round(decode_tok_s, 3),
+            "e2e_tok_s": round(e2e_tok_s, 3),
             "ram_peak_mb": round(ram_peak_mb, 3),
             "ram_budget_mb": round(ram_budget_mb, 3),
             "ram_bytes_peak": int(st_after.ram_bytes_peak),
@@ -1895,6 +2008,7 @@ def _run_gguf_native(
         decode_ms = max(gen_ms - ttft_ms, 1e-3) if gen_ms > ttft_ms else max(gen_ms, 1e-3)
         prefill_tok_s = float(len(prompt_ids)) / max(ttft_ms * 1e-3, 1e-6)
         decode_tok_s = float(len(gen_ids)) / max(decode_ms * 1e-3, 1e-6) if gen_ids else 0.0
+        e2e_tok_s = float(len(gen_ids)) / (gen_ms / 1000.0) if (gen_ids and gen_ms > 0.0) else 0.0
         peak_rss = round(get_peak_rss_mb(), 2)
         res: dict[str, Any] = {
             "status": "ok",
@@ -1913,6 +2027,7 @@ def _run_gguf_native(
             "total_gen_ms": round(gen_ms, 3),
             "prefill_tok_s": round(prefill_tok_s, 3),
             "decode_tok_s": round(decode_tok_s, 3),
+            "e2e_tok_s": round(e2e_tok_s, 3),
             "ram_peak_mb": peak_rss,
             "ram_budget_mb": round(float(ram_mb), 3),
             "ram_bytes_peak": int(peak_rss * 1024 * 1024),
@@ -2165,6 +2280,54 @@ def _run_baseline_cli(
 # ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
+def _compute_baseline_delta(
+    results_path: pathlib.Path,
+    structural_label: str,
+    cur_nexus: Mapping[str, Any],
+    prefix: str,
+) -> dict[str, Any] | None:
+    if not results_path.is_file() or not isinstance(cur_nexus, Mapping):
+        return None
+    if cur_nexus.get("status") != "ok":
+        return None
+    try:
+        prev = json.loads(results_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    ckpts = prev.get("checkpoints") if isinstance(prev, Mapping) else None
+    if not isinstance(ckpts, list):
+        return None
+    cur_mode = str(cur_nexus.get("backend_mode", ""))
+    cur_is_gpu = cur_mode.startswith("gpu_") or cur_mode.startswith("opencl_")
+    match_nx: Mapping[str, Any] | None = None
+    for entry in ckpts:
+        if not isinstance(entry, Mapping):
+            continue
+        em = entry.get("manifest") or {}
+        enx = entry.get("nexus") or {}
+        if str(em.get("structural_label", "")) != structural_label:
+            continue
+        em_mode = str(enx.get("backend_mode", ""))
+        em_is_gpu = em_mode.startswith("gpu_") or em_mode.startswith("opencl_")
+        if em_is_gpu == cur_is_gpu:
+            match_nx = enx
+            break
+    if match_nx is None:
+        return None
+    p_dec = float(match_nx.get("decode_tok_s") or 0.0)
+    p_pf = float(match_nx.get("prefill_tok_s") or 0.0)
+    p_pf64 = match_nx.get("prefill_64_tok_s")
+    c_dec = float(cur_nexus.get("decode_tok_s") or 0.0)
+    c_pf = float(cur_nexus.get("prefill_tok_s") or 0.0)
+    return {
+        f"{prefix}_decode_tok_s": p_dec,
+        f"{prefix}_prefill_tok_s": p_pf,
+        f"{prefix}_prefill_64_tok_s": p_pf64,
+        "decode_speedup_x": round(c_dec / p_dec, 3) if p_dec > 0.0 else None,
+        "prefill_speedup_x": round(c_pf / p_pf, 3) if p_pf > 0.0 else None,
+    }
+
+
 def benchmark_model(
     model_path: str | pathlib.Path,
     *,
@@ -2384,11 +2547,22 @@ def benchmark_model(
         }
 
     report["peak_rss_mb"] = round(get_peak_rss_mb(), 2)
+    nx_res = report.get("nexus") if isinstance(report.get("nexus"), dict) else {}
+    report["hardware"] = {
+        "mt_ram_ro_bw_gbps": nx_res.get("mt_ram_ro_bw_gbps"),
+    }
+    res_dir = _ROOT / "bench" / "results"
+    v56_d = _compute_baseline_delta(res_dir / "v56_real_models.json", structural_label, nx_res, "v56")
+    if v56_d is not None:
+        report["v56_delta"] = v56_d
+    v55_d = _compute_baseline_delta(res_dir / "v55_real_models.json", structural_label, nx_res, "v55")
+    if v55_d is not None:
+        report["v55_delta"] = v55_d
     return report
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NEXUS v56.0 OLYMPUS Real-Model Benchmark Harness")
+    parser = argparse.ArgumentParser(description="NEXUS v57.0 HYPERBUS Real-Model Benchmark Harness")
     parser.add_argument("--model", required=True, type=str, help="Path to model file or HF directory")
     parser.add_argument("--baseline-bench", default="", type=str, help="Optional external benchmark CLI executable")
     parser.add_argument("--baseline-cli", default="", type=str, help="Optional external generation CLI executable")

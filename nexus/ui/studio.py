@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v56.0 OLYMPUS &bull; Offline Control Plane, Concurrent Dual-Bus Row-Split, Wave64 K-Quants, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0)</div>
+        <div class="brand-sub">NEXUS v57.0 HYPERBUS &bull; Offline Control Plane, 8-Row SoA K-Quants, 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Argmax, Fused GPU-Resident PLE, GPU-Resident MTP &amp; CPU Q6_K 4-Row AVX2</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v56.0 OLYMPUS &mdash; Live 19-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v57.0 HYPERBUS &mdash; Live 20-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 19</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 20</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 19 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), and OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0) proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 20 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), and HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2 proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1222,6 +1222,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-olympus19">Aggregate bus probe, concurrent Dual-Bus row-split, Wave64 K-quants, GPU-Resident MTP &amp; batched GPU argmax (KL=0)</div>
         <div class="mt-14" id="cb-chart-olympus19"></div>
         <div class="kv-list mt-14" id="cb-kv-olympus19"></div>
+      </div>
+
+      <div class="card chart-box">
+        <div class="card-head">
+          <span class="card-title">20. HYPERBUS SoA K-Quants, Bus Isolation &amp; GPU-MTP</span>
+          <span class="pill" id="cb-pill-hyperbus20">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-hyperbus20">-- <span class="hint">GB/s MT RO</span></div>
+        <div class="kpi-sub" id="cb-sub-hyperbus20">8-row SoA K-quants, strict 4-lane bus domain isolation, zero-logits Dual-Bus partial argmax, fused GPU-resident PLE, 100% GPU-resident NextN/MTP &amp; CPU Q6_K 4-row AVX2</div>
+        <div class="mt-14" id="cb-chart-hyperbus20"></div>
+        <div class="kv-list mt-14" id="cb-kv-hyperbus20"></div>
       </div>
     </div>
 
@@ -2193,7 +2204,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (19 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (20 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2214,6 +2225,7 @@ details.think-box pre {{
     ["aether_gpu_resident_superblock_and_spec_pair", "17. AETHER GPU-Resident, Superblock & SpecPair"],
     ["titan_multibus_saturation_and_mtp_parity", "18. TITAN Multi-Bus, Vector K-Quants & MTP"],
     ["olympus_wave64_multibus_aggregation_and_gpu_mtp", "19. OLYMPUS Wave64, Multi-Bus & GPU-MTP"],
+    ["hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp", "20. HYPERBUS SoA K-Quants, Bus Isolation & GPU-MTP"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2798,6 +2810,30 @@ details.think-box pre {{
           ["Batched Argmax PCIe", `${{String(Boolean(olympus19.batched_argmax_ok))}} (saved=${{fmtBytes(olympus19.pcie_logits_bytes_saved)}}, ${{Number(olympus19.pcie_logits_reduction_x || 0).toFixed(0)}}x)`],
           ["StatsV5 ABI", `sizeof=${{olympus19.stats_v5_sizeof ?? 0}} B | split_off=${{olympus19.stats_v5_dual_bus_offset ?? "--"}} | export=${{String(Boolean(olympus19.stats_v5_native_export_present))}}`],
           ["Elapsed", `${{Number(olympus19.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const hyperbus20 = proofs.hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp;
+      if (hyperbus20) {{
+        setProofPill("cb-pill-hyperbus20", Boolean(hyperbus20.passed));
+        $("cb-kpi-hyperbus20").replaceChildren(
+          document.createTextNode(Number(hyperbus20.mt_ram_ro_bw_gbps || 0).toFixed(2) + " "),
+          el("span", {{ class: "hint" }}, "GB/s MT RO")
+        );
+        $("cb-sub-hyperbus20").textContent = `mode=${{hyperbus20.mode || "--"}} | pingpong_risk=${{hyperbus20.pcie_pingpong_risk_layers ?? "--"}} | roofline=${{Number(hyperbus20.aggregate_roofline_gbps || 0).toFixed(1)}} GB/s | StatsV6=${{hyperbus20.stats_v6_sizeof ?? 0}} B`;
+        renderCeilingChart("cb-chart-hyperbus20", [
+          {{ label: "VRAM Layers", value: hyperbus20.vram_layers || 0, color: "#22d3ee" }},
+          {{ label: "Dual-Bus Split", value: hyperbus20.dual_bus_split_layers || 0, color: "#818cf8" }},
+          {{ label: "RAM Layers", value: hyperbus20.ram_layers || 0, color: "#34d399" }},
+          {{ label: "Disk Layers", value: hyperbus20.disk_layers || 0, color: "#fbbf24" }},
+        ], (v) => String(Math.round(v)) + " L");
+        fillKv("cb-kv-hyperbus20", [
+          ["Bus Partition Plan", `${{String(Boolean(hyperbus20.bus_partition_ok))}} (pingpong_risk=${{hyperbus20.pcie_pingpong_risk_layers ?? "--"}}, sum=${{hyperbus20.domain_layer_sum ?? "--"}}/${{hyperbus20.total_layers ?? "--"}})`],
+          ["RO Util Clamp", `${{String(Boolean(hyperbus20.ro_util_clamp_ok))}} (over=${{Number(hyperbus20.ro_util_clamped_high_pct ?? 0).toFixed(1)}}%, nom=${{Number(hyperbus20.ro_util_nominal_pct ?? 0).toFixed(1)}}%)`],
+          ["StatsV6 / HooksV4", `sizeof=${{hyperbus20.stats_v6_sizeof ?? 0}} B | hooks_v4=${{String(Boolean(hyperbus20.hooks_v4_present))}} | attach_v4=${{String(Boolean(hyperbus20.attach_v4_export_present))}}`],
+          ["MT RO DDR4 Probe", `${{Number(hyperbus20.mt_ram_ro_bw_gbps || 0).toFixed(2)}} GB/s (${{hyperbus20.mode || "--"}})`],
+          ["Roofline Ceiling", `${{Number(hyperbus20.aggregate_roofline_gbps || 0).toFixed(2)}} GB/s | SoA K-quants + Q6_K 4r AVX2`],
+          ["Elapsed", `${{Number(hyperbus20.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

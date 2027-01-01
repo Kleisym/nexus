@@ -5194,6 +5194,66 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
         ],
         ctypes.c_int32,
     )
+    # v57.0 HYPERBUS V4 GPU hook exports
+    _bind_opt(
+        lib,
+        "nexus_cloud_linear_argmax_f32",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_set_resident_ple_proj",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_set_resident_mtp",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_propose_mtp_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_get_kquant_soa_count",
+        [ctypes.c_void_p],
+        ctypes.c_uint64,
+    )
 
 
 def load_core_lib(
@@ -13593,6 +13653,197 @@ class NexusCloudHandle:
         hooks._owner = self  # type: ignore[attr-defined]
         return hooks
 
+    @property
+    def has_gpu_v4(self) -> bool:
+        """True if `nexus_cloud` exports the v57.0 HYPERBUS V4 hook symbols."""
+        if not self._handle:
+            return False
+        syms = (
+            "nexus_cloud_linear_argmax_f32",
+            "nexus_cloud_set_resident_ple_proj",
+            "nexus_cloud_set_resident_mtp",
+            "nexus_cloud_propose_mtp_gpu",
+            "nexus_cloud_get_kquant_soa_count",
+        )
+        return any(getattr(self._lib, s, None) is not None for s in syms)
+
+    def fill_stream_gpu_hooks_v4(self) -> Optional["NexusStreamGpuHooksV4C"]:
+        """Populate a `NexusStreamGpuHooksV4C` struct bound to this cloud handle."""
+        if not self._handle:
+            return None
+        return make_stream_gpu_hooks_v4(self)
+
+    def linear_argmax_f32(
+        self,
+        tensor_id: int,
+        qtype: int,
+        x_f32: Any,
+        rows: int,
+        cols: int,
+    ) -> tuple[bool, int, float]:
+        """Compute argmax_v(x_row @ W[v]) directly on GPU without returning logits."""
+        if not self._handle:
+            return False, -1, 0.0
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_linear_argmax_f32",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.POINTER(ctypes.c_float),
+        )
+        if fn is None:
+            return False, -1, 0.0
+        x_ptr, _keep = _as_c_float_ptr(x_f32)
+        out_id = ctypes.c_int32(-1)
+        out_val = ctypes.c_float(0.0)
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                ctypes.c_uint64(int(tensor_id)),
+                ctypes.c_int32(int(qtype)),
+                x_ptr,
+                ctypes.c_uint32(int(rows)),
+                ctypes.c_uint32(int(cols)),
+                ctypes.byref(out_id),
+                ctypes.byref(out_val),
+            )
+        )
+        if rc != 1:
+            return False, -1, 0.0
+        return True, int(out_id.value), float(out_val.value)
+
+    def set_resident_ple_proj(
+        self,
+        session_id: int,
+        tid_ple_model_proj: int,
+        ple_proj_norm_f32: Any,
+        ple_dim: int,
+    ) -> bool:
+        """Bind resident fused PLE projection norm/weight metadata to a GPU session."""
+        if not self._handle:
+            return False
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_set_resident_ple_proj",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        )
+        if fn is None:
+            return False
+        norm_ptr, _keep = _as_c_float_ptr(ple_proj_norm_f32)
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                ctypes.c_uint64(int(session_id)),
+                ctypes.c_uint64(int(tid_ple_model_proj)),
+                norm_ptr,
+                ctypes.c_uint32(int(ple_dim)),
+            )
+        )
+        return rc == 1
+
+    def set_resident_mtp(
+        self,
+        session_id: int,
+        enorm_f32: Any,
+        hnorm_f32: Any,
+        shared_head_norm_f32: Any,
+        tid_eh_proj: int,
+        tid_lm_head: int,
+        hidden_dim: int,
+    ) -> bool:
+        """Register GPU-resident NextN/MTP head norms and tensor IDs on a session."""
+        if not self._handle:
+            return False
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_set_resident_mtp",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+        )
+        if fn is None:
+            return False
+        e_ptr, _ke = _as_c_float_ptr(enorm_f32)
+        h_ptr, _kh = _as_c_float_ptr(hnorm_f32)
+        s_ptr, _ks = _as_c_float_ptr(shared_head_norm_f32)
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                ctypes.c_uint64(int(session_id)),
+                e_ptr,
+                h_ptr,
+                s_ptr,
+                ctypes.c_uint64(int(tid_eh_proj)),
+                ctypes.c_uint64(int(tid_lm_head)),
+                ctypes.c_uint32(int(hidden_dim)),
+            )
+        )
+        return rc == 1
+
+    def propose_mtp_gpu(
+        self,
+        session_id: int,
+        emb_f32: Any,
+    ) -> tuple[bool, int]:
+        """Run 100% GPU-resident NextN/MTP draft token proposal for `session_id`."""
+        if not self._handle:
+            return False, -1
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_propose_mtp_gpu",
+            ctypes.c_int32,
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int32),
+        )
+        if fn is None:
+            return False, -1
+        emb_ptr, _keep = _as_c_float_ptr(emb_f32)
+        out_tok = ctypes.c_int32(-1)
+        rc = int(
+            fn(
+                ctypes.c_void_p(_extract_raw_ptr(self._handle)),
+                ctypes.c_uint64(int(session_id)),
+                emb_ptr,
+                ctypes.byref(out_tok),
+            )
+        )
+        if rc != 1:
+            return False, -1
+        return True, int(out_tok.value)
+
+    def get_kquant_soa_count(self) -> int:
+        """Return count of K-quant SoA tensors uploaded to the active GPU."""
+        if not self._handle:
+            return 0
+        fn = _cfunc(
+            self._lib,
+            "nexus_cloud_get_kquant_soa_count",
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+        )
+        if fn is None:
+            return 0
+        return int(fn(ctypes.c_void_p(_extract_raw_ptr(self._handle))))
+
     def probe_gpu_bandwidth(self) -> dict[str, Any]:
         """Probe GPU VRAM and PCIe bandwidth via `nexus_cloud_probe_gpu_bandwidth`."""
         if not self._handle:
@@ -21017,6 +21268,172 @@ def _stream_gpu_stats_v5_to_dict(
     return out
 
 
+class NexusStreamGpuHooksV4C(ctypes.Structure):
+    """Exact 40 B 64-bit ABI mirror of C `NexusStreamGpuHooksV4` (v57.0 HYPERBUS)."""
+
+    _fields_ = [
+        ("linear_argmax_f32", ctypes.c_void_p),
+        ("set_resident_ple_proj", ctypes.c_void_p),
+        ("set_resident_mtp", ctypes.c_void_p),
+        ("propose_mtp_gpu", ctypes.c_void_p),
+        ("get_kquant_soa_count", ctypes.c_void_p),
+    ]
+
+
+class NexusStreamGpuStatsV6C(ctypes.Structure):
+    """Exact 368 B ABI mirror of C `NexusStreamGpuStatsV6` (v57.0 HYPERBUS)."""
+
+    _fields_ = [
+        ("v5", NexusStreamGpuStatsV5C),
+        ("bus_partition_mode", ctypes.c_uint64),
+        ("pcie_pingpong_prevented", ctypes.c_uint64),
+        ("dual_bus_ffn_split_calls", ctypes.c_uint64),
+        ("dual_bus_argmax_pcie_saved_bytes", ctypes.c_uint64),
+        ("gpu_mtp_calls", ctypes.c_uint64),
+        ("ple_fused_resident_calls", ctypes.c_uint64),
+        ("mt_ram_ro_bw_gbps_x100", ctypes.c_uint64),
+        ("kquant_soa_tensors_uploaded", ctypes.c_uint64),
+    ]
+
+
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert NexusStreamGpuHooksV4C.linear_argmax_f32.offset == 0, "V4 linear_argmax_f32 offset must be 0"
+    assert NexusStreamGpuHooksV4C.set_resident_ple_proj.offset == 8, "V4 set_resident_ple_proj offset must be 8"
+    assert NexusStreamGpuHooksV4C.set_resident_mtp.offset == 16, "V4 set_resident_mtp offset must be 16"
+    assert NexusStreamGpuHooksV4C.propose_mtp_gpu.offset == 24, "V4 propose_mtp_gpu offset must be 24"
+    assert NexusStreamGpuHooksV4C.get_kquant_soa_count.offset == 32, "V4 get_kquant_soa_count offset must be 32"
+    assert ctypes.sizeof(NexusStreamGpuHooksV4C) == 40, "NexusStreamGpuHooksV4C must be 40 B"
+assert NexusStreamGpuStatsV6C.v5.offset == 0, "NexusStreamGpuStatsV6C.v5 must be at offset 0"
+assert NexusStreamGpuStatsV6C.bus_partition_mode.offset == 304, "bus_partition_mode must be at offset 304"
+assert NexusStreamGpuStatsV6C.kquant_soa_tensors_uploaded.offset == 360, "kquant_soa_tensors_uploaded must be at offset 360"
+assert ctypes.sizeof(NexusStreamGpuStatsV6C) == 368, "NexusStreamGpuStatsV6C must be 368 B"
+
+
+_STREAM_GPU_STATS_V6_EXT_FIELDS: tuple[str, ...] = tuple(
+    name for name, _ctype in NexusStreamGpuStatsV6C._fields_ if name != "v5"
+)
+
+
+def _stream_gpu_stats_v6_to_dict(
+    st: Optional[NexusStreamGpuStatsV6C] = None,
+    *,
+    v5_base: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    if st is None:
+        out: dict[str, Any] = dict(v5_base) if v5_base is not None else _stream_gpu_stats_v5_to_dict(None)
+        for name in _STREAM_GPU_STATS_V2_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V3_EXT_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V4_EXT_FIELDS:
+            out.setdefault(name, 0)
+        for name in _STREAM_GPU_STATS_V5_EXT_FIELDS:
+            out.setdefault(name, 0)
+        out.setdefault("gpu_ro_vram_gbps", 0.0)
+        for name in _STREAM_GPU_STATS_V6_EXT_FIELDS:
+            out[name] = 0
+        out["mt_ram_ro_bw_gbps"] = 0.0
+        return out
+    out = dict(_stream_gpu_stats_v5_to_dict(st.v5))
+    for name in _STREAM_GPU_STATS_V6_EXT_FIELDS:
+        out[name] = int(getattr(st, name))
+    out["mt_ram_ro_bw_gbps"] = round(float(st.mt_ram_ro_bw_gbps_x100) / 100.0, 2)
+    return out
+
+
+def _as_c_float_ptr(val: Any) -> tuple[Any, Any]:
+    """Convert a float32 NumPy array or ctypes pointer into `(POINTER(c_float), keepalive)`."""
+    if val is None:
+        return ctypes.POINTER(ctypes.c_float)(), None
+    if isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val, dtype=np.float32)
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), arr
+    if isinstance(val, (list, tuple)):
+        arr = np.ascontiguousarray(val, dtype=np.float32)
+        return arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), arr
+    return ctypes.cast(val, ctypes.POINTER(ctypes.c_float)), val
+
+
+def _fn_ptr_addr(fn_or_ptr: Any) -> int:
+    if fn_or_ptr is None:
+        return 0
+    if isinstance(fn_or_ptr, int):
+        return int(fn_or_ptr)
+    if isinstance(fn_or_ptr, ctypes.c_void_p):
+        return int(fn_or_ptr.value or 0)
+    try:
+        return int(ctypes.cast(fn_or_ptr, ctypes.c_void_p).value or 0)
+    except Exception:
+        return 0
+
+
+def make_stream_gpu_hooks_v4(
+    cloud_handle_or_lib: Any = None,
+    *,
+    linear_argmax_f32: Any = None,
+    set_resident_ple_proj: Any = None,
+    set_resident_mtp: Any = None,
+    propose_mtp_gpu: Any = None,
+    get_kquant_soa_count: Any = None,
+) -> Optional[NexusStreamGpuHooksV4C]:
+    """Build a `NexusStreamGpuHooksV4C` struct from a cloud handle, CDLL, or explicit callbacks."""
+    lib: Any = None
+    owner: Any = None
+    if cloud_handle_or_lib is not None:
+        if hasattr(cloud_handle_or_lib, "_lib"):
+            lib = getattr(cloud_handle_or_lib, "_lib")
+            owner = cloud_handle_or_lib
+        else:
+            lib = cloud_handle_or_lib
+            owner = cloud_handle_or_lib
+    elif all(
+        x is None
+        for x in (
+            linear_argmax_f32,
+            set_resident_ple_proj,
+            set_resident_mtp,
+            propose_mtp_gpu,
+            get_kquant_soa_count,
+        )
+    ):
+        lib = _get_cloud_lib()
+        owner = lib
+
+    def _resolve(override: Any, sym_name: str) -> int:
+        if override is not None:
+            return _fn_ptr_addr(override)
+        if lib is None:
+            return 0
+        sym = getattr(lib, sym_name, None)
+        return _fn_ptr_addr(sym) if sym is not None else 0
+
+    addrs = {
+        "linear_argmax_f32": _resolve(linear_argmax_f32, "nexus_cloud_linear_argmax_f32"),
+        "set_resident_ple_proj": _resolve(set_resident_ple_proj, "nexus_cloud_set_resident_ple_proj"),
+        "set_resident_mtp": _resolve(set_resident_mtp, "nexus_cloud_set_resident_mtp"),
+        "propose_mtp_gpu": _resolve(propose_mtp_gpu, "nexus_cloud_propose_mtp_gpu"),
+        "get_kquant_soa_count": _resolve(get_kquant_soa_count, "nexus_cloud_get_kquant_soa_count"),
+    }
+    if not any(addrs.values()):
+        return None
+    hooks = NexusStreamGpuHooksV4C(
+        linear_argmax_f32=ctypes.c_void_p(addrs["linear_argmax_f32"]),
+        set_resident_ple_proj=ctypes.c_void_p(addrs["set_resident_ple_proj"]),
+        set_resident_mtp=ctypes.c_void_p(addrs["set_resident_mtp"]),
+        propose_mtp_gpu=ctypes.c_void_p(addrs["propose_mtp_gpu"]),
+        get_kquant_soa_count=ctypes.c_void_p(addrs["get_kquant_soa_count"]),
+    )
+    hooks._owner = owner  # type: ignore[attr-defined]
+    hooks._keepalive = (  # type: ignore[attr-defined]
+        linear_argmax_f32,
+        set_resident_ple_proj,
+        set_resident_mtp,
+        propose_mtp_gpu,
+        get_kquant_soa_count,
+    )
+    return hooks
+
+
 class NexusStreamingStatsC(ctypes.Structure):
     """Exact ABI mirror of C `NexusStreamingStats` (v51.0 INFINITY)."""
 
@@ -21185,6 +21602,7 @@ class NativeStreamingRuntime:
         self._attached_hooks: Optional[NexusStreamGpuHooksC] = None
         self._attached_hooks_v2: Optional[NexusStreamGpuHooksV2C] = None
         self._attached_hooks_v3: Optional[NexusStreamGpuHooksV3C] = None
+        self._attached_hooks_v4: Optional[NexusStreamGpuHooksV4C] = None
         self._attached_cloud: Any = None
         self._fn_destroy = _cfunc(lib, "nexus_streaming_runtime_destroy", None, ctypes.c_void_p)
         self._fn_reset = _cfunc(lib, "nexus_streaming_runtime_reset", None, ctypes.c_void_p)
@@ -21431,6 +21849,32 @@ class NativeStreamingRuntime:
             if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v5", None) is not None
             else None
         )
+        # v57.0 HYPERBUS optional C-ABI bindings (degrade cleanly on older DLLs)
+        self._fn_attach_gpu_v4 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_attach_gpu_v4",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuHooksC),
+                ctypes.POINTER(NexusStreamGpuHooksV2C),
+                ctypes.POINTER(NexusStreamGpuHooksV3C),
+                ctypes.POINTER(NexusStreamGpuHooksV4C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_attach_gpu_v4", None) is not None
+            else None
+        )
+        self._fn_get_gpu_stats_v6 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_get_gpu_stats_v6",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuStatsV6C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v6", None) is not None
+            else None
+        )
         self._fn_extract_embedding = (
             _cfunc(
                 lib,
@@ -21461,6 +21905,16 @@ class NativeStreamingRuntime:
     def has_gpu_v5(self) -> bool:
         """True if the loaded core library exports `nexus_streaming_runtime_get_gpu_stats_v5`."""
         return self._fn_get_gpu_stats_v5 is not None
+
+    @property
+    def has_gpu_v4_hooks(self) -> bool:
+        """True if the loaded core library exports `nexus_streaming_runtime_attach_gpu_v4`."""
+        return self._fn_attach_gpu_v4 is not None
+
+    @property
+    def has_gpu_v6(self) -> bool:
+        """True if the loaded core library exports `nexus_streaming_runtime_get_gpu_stats_v6`."""
+        return self._fn_get_gpu_stats_v6 is not None
 
     @property
     def has_extract_embedding(self) -> bool:
@@ -21777,6 +22231,108 @@ class NativeStreamingRuntime:
         if rc != 0:
             raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v5 failed rc={rc}")
         return _stream_gpu_stats_v5_to_dict(st)
+
+    def attach_gpu_v4(
+        self,
+        base_hooks: Optional[NexusStreamGpuHooksC] = None,
+        v2_hooks: Optional[NexusStreamGpuHooksV2C] = None,
+        v3_hooks: Optional[NexusStreamGpuHooksV3C] = None,
+        v4_hooks: Optional[NexusStreamGpuHooksV4C] = None,
+        *,
+        cloud_owner: Any = None,
+    ) -> int:
+        """Attach or detach v57.0 HYPERBUS GPU V4 hooks, falling back cleanly on older DLLs."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        # Derive embedded prefixes when caller provides only a higher-tier hook struct.
+        eff_v3 = v3_hooks
+        eff_v2 = v2_hooks if v2_hooks is not None else (eff_v3.v2 if eff_v3 is not None else None)
+        eff_base = base_hooks if base_hooks is not None else (eff_v2.base if eff_v2 is not None else None)
+        detaching = eff_base is None and eff_v2 is None and eff_v3 is None and v4_hooks is None
+        prev_refs = (
+            self._attached_hooks,
+            self._attached_hooks_v2,
+            self._attached_hooks_v3,
+            self._attached_hooks_v4,
+            self._attached_cloud,
+        )
+        try:
+            if self._fn_attach_gpu_v4 is not None:
+                if detaching:
+                    rc = int(self._fn_attach_gpu_v4(ctypes.c_void_p(self._handle), None, None, None, None))
+                    if rc != 0:
+                        raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v4(detach) failed rc={rc}")
+                    self._attached_hooks = None
+                    self._attached_hooks_v2 = None
+                    self._attached_hooks_v3 = None
+                    self._attached_hooks_v4 = None
+                    self._attached_cloud = None
+                    return rc
+                if eff_base is None:
+                    raise ValueError("attach_gpu_v4 requires base_hooks (or v2_hooks/v3_hooks with embedded base)")
+                rc = int(
+                    self._fn_attach_gpu_v4(
+                        ctypes.c_void_p(self._handle),
+                        ctypes.byref(eff_base),
+                        None if eff_v2 is None else ctypes.byref(eff_v2),
+                        None if eff_v3 is None else ctypes.byref(eff_v3),
+                        None if v4_hooks is None else ctypes.byref(v4_hooks),
+                    )
+                )
+                if rc != 0:
+                    self._attached_hooks = None
+                    self._attached_hooks_v2 = None
+                    self._attached_hooks_v3 = None
+                    self._attached_hooks_v4 = None
+                    self._attached_cloud = None
+                    raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v4 failed rc={rc}")
+                self._attached_hooks = eff_base
+                self._attached_hooks_v2 = eff_v2
+                self._attached_hooks_v3 = eff_v3
+                self._attached_hooks_v4 = v4_hooks
+                self._attached_cloud = (
+                    cloud_owner
+                    if cloud_owner is not None
+                    else (
+                        getattr(v4_hooks, "_owner", None)
+                        or getattr(eff_v3, "_owner", None)
+                        or getattr(eff_v2, "_owner", None)
+                        or getattr(eff_base, "_owner", None)
+                    )
+                )
+                return rc
+            # Graceful fallback on older core DLLs lacking attach_gpu_v4.
+            self._attached_hooks_v4 = None
+            if detaching:
+                if self._fn_attach_gpu_v3 is not None:
+                    return self.attach_gpu_v3(None)
+                if self._fn_attach_gpu_v2 is not None:
+                    return self.attach_gpu_v2(None)
+                if self._fn_attach_gpu is not None:
+                    return self.attach_gpu(None)
+                raise RuntimeError("No attach_gpu symbol available in loaded core library")
+            if eff_v3 is not None and self._fn_attach_gpu_v3 is not None:
+                return self.attach_gpu_v3(eff_v3, cloud_owner=cloud_owner)
+            if eff_v2 is not None and self._fn_attach_gpu_v2 is not None:
+                return self.attach_gpu_v2(eff_v2, cloud_owner=cloud_owner)
+            if eff_base is not None and self._fn_attach_gpu is not None:
+                return self.attach_gpu(eff_base, cloud_owner=cloud_owner)
+            raise RuntimeError("attach_gpu_v4 and compatible fallback hooks are unavailable")
+        finally:
+            del prev_refs
+
+    def get_gpu_stats_v6(self) -> dict[str, Any]:
+        """Query all v57.0 GPU V6 telemetry counters with graceful V5..V1 fallback."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        if self._fn_get_gpu_stats_v6 is None:
+            v5_base = self.get_gpu_stats_v5()
+            return _stream_gpu_stats_v6_to_dict(None, v5_base=v5_base)
+        st = NexusStreamGpuStatsV6C()
+        rc = int(self._fn_get_gpu_stats_v6(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v6 failed rc={rc}")
+        return _stream_gpu_stats_v6_to_dict(st)
 
     def extract_embedding_f32(
         self,
@@ -22175,6 +22731,8 @@ class NativeStreamingRuntime:
                 # Release retained hook/cloud refs only after native detach completes.
                 self._attached_hooks = None
                 self._attached_hooks_v2 = None
+                self._attached_hooks_v3 = None
+                self._attached_hooks_v4 = None
                 self._attached_cloud = None
 
     def __enter__(self) -> "NativeStreamingRuntime":
@@ -22782,6 +23340,77 @@ def streaming_runtime_get_gpu_stats_v5(
     if rc != 0:
         raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v5 failed rc={rc}")
     return _stream_gpu_stats_v5_to_dict(st)
+
+
+def streaming_runtime_attach_gpu_v4(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    base_hooks: Optional[NexusStreamGpuHooksC] = None,
+    v2_hooks: Optional[NexusStreamGpuHooksV2C] = None,
+    v3_hooks: Optional[NexusStreamGpuHooksV3C] = None,
+    v4_hooks: Optional[NexusStreamGpuHooksV4C] = None,
+    *,
+    cloud_owner: Any = None,
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_attach_gpu_v4` with V3/V2/V1 fallback."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.attach_gpu_v4(base_hooks, v2_hooks, v3_hooks, v4_hooks, cloud_owner=cloud_owner)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_attach_gpu_v4",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuHooksC),
+        ctypes.POINTER(NexusStreamGpuHooksV2C),
+        ctypes.POINTER(NexusStreamGpuHooksV3C),
+        ctypes.POINTER(NexusStreamGpuHooksV4C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        if v3_hooks is not None:
+            return streaming_runtime_attach_gpu_v3(rt, v3_hooks, cloud_owner=cloud_owner)
+        if v2_hooks is not None:
+            return streaming_runtime_attach_gpu_v2(rt, v2_hooks, cloud_owner=cloud_owner)
+        raise RuntimeError("nexus_streaming_runtime_attach_gpu_v4 is unavailable or handle is null")
+    eff_v3 = v3_hooks
+    eff_v2 = v2_hooks if v2_hooks is not None else (eff_v3.v2 if eff_v3 is not None else None)
+    eff_base = base_hooks if base_hooks is not None else (eff_v2.base if eff_v2 is not None else None)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            None if eff_base is None else ctypes.byref(eff_base),
+            None if eff_v2 is None else ctypes.byref(eff_v2),
+            None if eff_v3 is None else ctypes.byref(eff_v3),
+            None if v4_hooks is None else ctypes.byref(v4_hooks),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v4 failed rc={rc}")
+    return rc
+
+
+def streaming_runtime_get_gpu_stats_v6(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> dict[str, Any]:
+    """Thin wrapper over `nexus_streaming_runtime_get_gpu_stats_v6` with V5 fallback."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.get_gpu_stats_v6()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_gpu_stats_v6",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuStatsV6C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return _stream_gpu_stats_v6_to_dict(None, v5_base=streaming_runtime_get_gpu_stats_v5(rt))
+    st = NexusStreamGpuStatsV6C()
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.byref(st)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v6 failed rc={rc}")
+    return _stream_gpu_stats_v6_to_dict(st)
 
 
 def streaming_runtime_extract_embedding_f32(

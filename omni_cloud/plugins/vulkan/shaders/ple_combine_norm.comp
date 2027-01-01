@@ -1,0 +1,58 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint L;
+    uint PD;
+    float eps;
+    uint has_norm_w;
+} pc;
+
+// Inputs:  proj_in [M, L, PD], ple_tok_in [L, M, PD], norm_w [PD]
+// Output:  ple_out [L, M, PD]
+layout(std430, binding = 0) readonly buffer ProjIn   { float proj_in[]; };
+layout(std430, binding = 1) readonly buffer PleTokIn { float ple_tok_in[]; };
+layout(std430, binding = 2) readonly buffer NormW    { float norm_w[]; };
+layout(std430, binding = 3) writeonly buffer PleOut  { float ple_out[]; };
+
+shared float s_red[64];
+
+float reduce_sum64(uint lid, float val) {
+    s_red[lid] = val;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red[lid] += s_red[lid + s];
+        barrier();
+    }
+    return s_red[0];
+}
+
+float safe_eps_value(float eps) {
+    return (!(eps > 0.0) || isinf(eps)) ? 1e-6 : max(eps, 1e-12);
+}
+
+void main() {
+    uint l = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lid = gl_LocalInvocationID.x;
+    if (l >= pc.L || m >= pc.M || pc.PD == 0u) return;
+
+    uint in_base = (m * pc.L + l) * pc.PD;
+    uint out_base = (l * pc.M + m) * pc.PD;
+
+    float ss = 0.0;
+    for (uint d = lid; d < pc.PD; d += 64u) {
+        float v = proj_in[in_base + d];
+        ss += v * v;
+    }
+    float tot = reduce_sum64(lid, ss);
+    float inv = inversesqrt(tot / float(pc.PD) + safe_eps_value(pc.eps));
+
+    const float kInvSqrt2 = 0.7071067811865475;
+    for (uint d = lid; d < pc.PD; d += 64u) {
+        float w = (pc.has_norm_w != 0u) ? norm_w[d] : 1.0;
+        float normed = proj_in[in_base + d] * inv * w;
+        ple_out[out_base + d] = (normed + ple_tok_in[out_base + d]) * kInvSqrt2;
+    }
+}

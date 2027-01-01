@@ -1,4 +1,4 @@
-"""NEXUS v56.0 OLYMPUS — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v57.0 HYPERBUS — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -192,6 +192,12 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "AggregateBusProfile": (".core.bus_probe", "AggregateBusProfile"),
     "probe_aggregate_buses": (".core.bus_probe", "probe_aggregate_buses"),
     "compute_ro_bus_utilization_pct": (".core.bus_probe", "compute_ro_bus_utilization_pct"),
+    # v57.0 HYPERBUS lazy exports
+    "BusPartitionPlan": (".core.bus_probe", "BusPartitionPlan"),
+    "compute_bus_partition_plan": (".core.bus_probe", "compute_bus_partition_plan"),
+    "NexusStreamGpuHooksV4C": (".native_ffi", "NexusStreamGpuHooksV4C"),
+    "NexusStreamGpuStatsV6C": (".native_ffi", "NexusStreamGpuStatsV6C"),
+    "make_stream_gpu_hooks_v4": (".native_ffi", "make_stream_gpu_hooks_v4"),
 }
 
 
@@ -402,4 +408,10 @@ __all__ = [
     "AggregateBusProfile",
     "probe_aggregate_buses",
     "compute_ro_bus_utilization_pct",
+    # v57.0 HYPERBUS exports
+    "BusPartitionPlan",
+    "compute_bus_partition_plan",
+    "NexusStreamGpuHooksV4C",
+    "NexusStreamGpuStatsV6C",
+    "make_stream_gpu_hooks_v4",
 ]

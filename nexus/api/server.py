@@ -1,4 +1,4 @@
-"""NEXUS v56.0 OLYMPUS — Production Universal FastAPI Server.
+"""NEXUS v57.0 HYPERBUS — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -35,7 +35,12 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .._version import CODENAME, VERSION_LABEL, __version__
-from ..native_ffi import _stream_gpu_stats_v5_to_dict, isa_name, native_available
+from ..native_ffi import (
+    _stream_gpu_stats_v5_to_dict,
+    _stream_gpu_stats_v6_to_dict,
+    isa_name,
+    native_available,
+)
 
 try:
     import torch as _torch  # type: ignore[import-not-found]
@@ -80,6 +85,11 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("dual_bus_cpu_bytes", "nexus_dual_bus_cpu_bytes_total", "counter", "Total weight bytes streamed on host CPU RAM bus during dual-bus splits."),
     ("batched_gpu_argmax_waves", "nexus_batched_gpu_argmax_waves_total", "counter", "Total batched GPU argmax speculative verification waves."),
     ("pcie_logits_bytes_saved", "nexus_pcie_logits_bytes_saved_total", "counter", "Total PCIe logits download bytes saved by batched GPU argmax."),
+    ("pcie_pingpong_prevented", "nexus_pcie_pingpong_prevented_total", "counter", "Total partial-layer PCIe ping-pong transfers prevented by atomic whole-layer partitioning."),
+    ("dual_bus_ffn_split_calls", "nexus_dual_bus_ffn_split_calls_total", "counter", "Total dual-bus FFN row-split calls across VRAM and host DDR4."),
+    ("dual_bus_argmax_pcie_saved_bytes", "nexus_dual_bus_argmax_pcie_saved_bytes_total", "counter", "Total PCIe logits download bytes saved by zero-logits dual-bus argmax."),
+    ("gpu_mtp_calls", "nexus_gpu_mtp_calls_total", "counter", "Total 100% GPU-resident NextN/MTP speculative draft proposal calls."),
+    ("kquant_soa_tensors_uploaded", "nexus_kquant_soa_tensors_total", "gauge", "Total K-quant SoA tensors uploaded to GPU VRAM."),
 )
 _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
     {
@@ -87,9 +97,15 @@ _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
         "dual_bus_cpu_bytes",
         "batched_gpu_argmax_waves",
         "pcie_logits_bytes_saved",
+        "pcie_pingpong_prevented",
+        "dual_bus_ffn_split_calls",
+        "dual_bus_argmax_pcie_saved_bytes",
+        "gpu_mtp_calls",
+        "kquant_soa_tensors_uploaded",
     }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v6",
     "gpu_stats_v5",
     "gpu_stats_v4",
     "gpu_stats_v3",
@@ -3472,6 +3488,10 @@ def create_app(
             out["gpu_stats_v5"] = dict(be_stats["gpu_stats_v5"])
         else:
             out["gpu_stats_v5"] = _stream_gpu_stats_v5_to_dict(None)
+        if isinstance(be_stats.get("gpu_stats_v6"), Mapping):
+            out["gpu_stats_v6"] = dict(be_stats["gpu_stats_v6"])
+        else:
+            out["gpu_stats_v6"] = _stream_gpu_stats_v6_to_dict(None, v5_base=out["gpu_stats_v5"])
         be_pv = be_stats.get("prefix_vault") if isinstance(be_stats.get("prefix_vault"), Mapping) else None
         if app.state.prefix_vault is not None and hasattr(app.state.prefix_vault, "stats") and callable(app.state.prefix_vault.stats):
             try:
@@ -4194,8 +4214,15 @@ def create_app(
         }
 
     @app.get("/v1/nexus/bus-probe")
-    async def nexus_bus_probe(probe_dir: str | None = None) -> dict[str, Any]:
-        from ..core.bus_probe import _probe_buses_both
+    async def nexus_bus_probe(
+        probe_dir: str | None = None,
+        num_layers: int = 32,
+        layer_bytes: int = 128 * 1024 * 1024,
+        vram_budget_mb: int = 4096,
+        ram_budget_mb: int = 8192,
+        lm_head_bytes: int = 0,
+    ) -> dict[str, Any]:
+        from ..core.bus_probe import _probe_buses_both, compute_bus_partition_plan
 
         be = getattr(app.state, "backend", None)
         cloud_h = getattr(be, "_cloud", None) if be is not None else None
@@ -4204,6 +4231,18 @@ def create_app(
             include_gpu=cloud_h is not None,
             cloud_handle=cloud_h,
         )
+        n_layers = max(0, int(num_layers))
+        l_bytes = max(0, int(layer_bytes))
+        partition_plan = compute_bus_partition_plan(
+            total_layer_bytes=n_layers * l_bytes,
+            num_layers=n_layers,
+            vram_budget_bytes=max(0, int(vram_budget_mb)) * 1024 * 1024,
+            ram_budget_bytes=max(0, int(ram_budget_mb)) * 1024 * 1024,
+            gpu_ro_vram_gbps=(agg.gpu_ro_vram_gbps if agg.gpu_ro_vram_gbps > 0.0 else agg.gpu_d2d_vram_gbps),
+            ram_bw_gbps=agg.ram_bw_gbps,
+            pcie_gbps=agg.gpu_pcie_bw_gbps,
+            lm_head_bytes=max(0, int(lm_head_bytes)),
+        )
         return {
             "version": __version__,
             "codename": CODENAME,
@@ -4211,6 +4250,7 @@ def create_app(
             "gpu_ro_vram_gbps": agg.gpu_ro_vram_gbps,
             "gpu_d2d_vram_gbps": agg.gpu_d2d_vram_gbps,
             "aggregate_local_bw_gbps": agg.aggregate_local_bw_gbps,
+            "bus_partition_plan": partition_plan.to_dict(),
             "honest_note": agg.honest_note,
         }
 

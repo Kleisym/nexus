@@ -1,6 +1,6 @@
-# NEXUS v56.0 OLYMPUS + Nexter v6.0 OMEGA
+# NEXUS v57.0 HYPERBUS + Nexter v6.0 OMEGA
 
-**Run models that exceed your RAM, VRAM, or disk budget from a single standalone, zero-dependency C++20 inference engine — streaming `.safetensors`/HF directories (`BF16`/`F16`/`F32`, VLM nested `text_config`, fused `qkv_proj`/`gate_up_proj`), `.pt`/`.pth`/`.bin`, `.onnx`, `.npz`/MLX (via lossless cached `format_bridge.py`), `.gguf`, and `.nxls`/`.nxar` checkpoints with bounded-RSS sliding-window `mmap`, GPU-resident full-graph V3 (`GpuResidentSession`, `Part1`–`Part53`, Wave64 LDS-`X` `BF16`/`F16` + 8-row/WG vectorized K-quants, `smallm_v2`, fused `Q+K+V` `M=1` & `qkv_norm_rope_kv`, cross-layer `res_norm_chain`, bit-exact block-sparse `FFN_DOWN` `tau=0.0`, batched GPU argmax `KL == 0.0`, 2nd async DMA queue), concurrent Dual-Bus `GDDR5 + DDR4` row-split `lm_head`, adaptive GPU-MTP break-even gating (`NEXUS_GPU_MTP`), RO-VRAM/D2D/PCIe/RAM `AggregateBusProfile` prober, `21`-shader Vulkan parity (`OFF` default), `IQ1_M (29)` & `FP8_E4M3 (38)` direct-I/O sparse n-gram tables, 3-tier MoE Hot-Expert LRU-K2, MLA latent KV, looped layers, native `extract_embedding_f32`, universal `KL == 0.0` `SpeculativePairRunner`, 6-family structural classification, CUDA/HIP `19/19` format parity, and instant pre-thinking prefix recall.**
+**Run models that exceed your RAM, VRAM, or disk budget from a single standalone, zero-dependency C++20 inference engine — streaming `.safetensors`/HF directories (`BF16`/`F16`/`F32`, VLM nested `text_config`, fused `qkv_proj`/`gate_up_proj`), `.pt`/`.pth`/`.bin`, `.onnx`, `.npz`/MLX (via lossless cached `format_bridge.py`), `.gguf`, and `.nxls`/`.nxar` checkpoints with bounded-RSS sliding-window `mmap`, 8-row tile-interleaved 32-lane `uint` SoA K-quants (`Part54`–`Part57`, `57` OpenCL parts, byte-parallel `as_uchar4` + `vload_half`/`vload_half2`, `0.00%` VRAM bloat, `0 B` spill), strict 4-lane atomic bus domain partitioning (`GDDR5_RESIDENT` / `DUAL_BUS_CONCURRENT` / `DDR4_HOST_LOCAL` / `PCIE_ASYNC_PREFILL_DMA`, zero partial-layer PCIe ping-pong), zero-logits Dual-Bus partial GPU argmax (`KL == 0.0`) + Dual-Bus FFN row-split, fused single-submit GPU-resident PLE (`gpu_calls 30 → 15`), break-even gated 100% GPU-resident `NextN`/`MTP`, CPU `Q6_K` 4-row AVX2 (`1.34×` `4.6B` CPU), MT RO DDR4 bus probe (`32.096 GB/s`, aggregate local ceiling **`194.958 GB/s`**), `NexusStreamGpuHooksV4` (`40 B`) + `NexusStreamGpuStatsV6` (`368 B`), `23`-shader Vulkan parity (`OFF` default), `IQ1_M (29)` & `FP8_E4M3 (38)` direct-I/O sparse n-gram tables, 3-tier MoE Hot-Expert LRU-K2, MLA latent KV, looped layers, native `extract_embedding_f32`, universal `KL == 0.0` `SpeculativePairRunner`, 6-family structural classification, CUDA/HIP `19/19` format parity, and instant pre-thinking prefix recall.**
 
 *(Standalone `disk_context` remains at `48.0.0`.)*
 
@@ -30,10 +30,10 @@ nexus run <model_path> --draft-model <draft_path> --gpu auto --stream auto
 # 4. Extract L2-normalized embeddings natively (lm_head-skip, pooling=last|mean|cls)
 nexus embed <model_path> --text "example text" --pooling last
 
-# 5. Probe single-bus & aggregate multi-bus bandwidths (RO-VRAM, D2D, PCIe, RAM) & serve OpenAI/Anthropic/Responses + v56 API via C++20 NativeStreamingBackend
+# 5. Probe single-bus, MT RO DDR4 & aggregate multi-bus bandwidths / 4-lane bus partition plan & serve API via C++20 NativeStreamingBackend
 nexus bus-probe
 nexus serve <model_path> --gpu auto --ram-mb 4096 --vram-mb 2048
-#    v56 endpoint: GET /v1/nexus/bus-probe (AggregateBusProfile + 4 v56 Prometheus metrics)
+#    v57 endpoint: GET /v1/nexus/bus-probe (AggregateBusProfile + BusPartitionPlan + 5 v57 Prometheus metrics)
 #    v54 endpoints: POST /v1/embeddings · POST /v1/rerank · POST /v1/nexus/multimodal/recall · GET /v1/nexus/capabilities
 #    Prefix warm & stats: POST /v1/nexus/prefix/warm · GET /v1/nexus/prefix/stats
 #    Universal multimodal first-read: POST /v1/nexus/multimodal/ingest · GET /v1/nexus/bandwidth/report
@@ -42,7 +42,7 @@ nexus serve <model_path> --gpu auto --ram-mb 4096 --vram-mb 2048
 # 6. Benchmark real models side-by-side against any external reference binary (anonymized structural labels)
 python bench/bench_real_models.py --model <path> --baseline-bench <exe> --gpu auto --anonymize
 
-# 7. Embedded zero-CDN Studio UI & 19-Proof Ceiling-Breaker Lab
+# 7. Embedded zero-CDN Studio UI & 20-Proof Ceiling-Breaker Lab
 nexus studio
 nexus refutation
 ```
@@ -79,10 +79,10 @@ All numbers in this repo are strictly labeled by what they actually measure:
 
 | Level | Scope | What It Proves (and Does Not Prove) | Repo Artifacts |
 |---|---|---|---|
-| **L1 — Kernel Micro-Bench** | Single operator (`GEMV`/`GEMM`, FWHT, codec, CRC32, BPE, attention tile) | Isolates SIMD/OpenCL efficiency, spill (`0 B`), and numerical error vs reference. Does **not** predict full-model `tok/s`. | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `bench_33`–`bench_36`, `b41`–`b42`, `b47`–`b48` (`v56_universal.json`), `nexus_tests.exe`, `nexus-worker --self-test` |
-| **L2 — Synthetic Multi-Layer Operator Bench** | Small/medium multi-layer graphs (`4–48L`, synthetic weights) | Validates graph fusion, KV paging, MoE routing, speculative verify logic, and memory caps deterministically. Untrained random weights do **not** reflect real acceptance rates. | `bench_13`–`bench_40` & `b41`–`b52` (v56: [`v56_universal.json`](bench/results/v56_universal.json) — `6/6` `ok`, `230.36 s`, `zero_sleep=true`, `19/19` proofs; v55: [`v55_universal.json`](bench/results/v55_universal.json); v54: [`v54_aether.json`](bench/results/v54_aether.json)) |
-| **L3 — Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop inside C++20 `NexusRuntime` / `NexusStreamingRuntime` | Proves standalone independence, `reset()` determinism, peak-RAM caps, and parity between streaming and full-RAM execution. | `nexus_runtime_test` (**`981/981`**, Tests `1`–`32`), **`228`** pytest tests, **`29/29`** `disk_context`, **`11/11`** `resource_limiter`, `b47`–`b52` |
-| **L4 — Real Model Checkpoints vs External Baseline** | Multi-billion-parameter real checkpoints measured side-by-side against an external reference binary on identical hardware | Honest end-to-end prefill/decode `tok/s`, peak RAM/VRAM, bus utilization vs measured RO-VRAM/D2D copy, and parity on real weights. | `bench/bench_real_models.py` → v56: [`bench/results/v56_real_models.json`](bench/results/v56_real_models.json) (`7/7` configs `status: "ok"`); historical v55–v51 preserved |
+| **L1 — Kernel Micro-Bench** | Single operator (`GEMV`/`GEMM`, FWHT, codec, CRC32, BPE, attention tile) | Isolates SIMD/OpenCL efficiency, spill (`0 B`), and numerical error vs reference. Does **not** predict full-model `tok/s`. | `bench_01`–`bench_11`, `bench_22` A1–A3/A5, `bench_33`–`bench_36`, `b41`–`b42`, `b47`–`b48`, `b53`–`b54` (`v57_universal.json`), `nexus_tests.exe`, `nexus-worker --self-test` |
+| **L2 — Synthetic Multi-Layer Operator Bench** | Small/medium multi-layer graphs (`4–48L`, synthetic weights) | Validates graph fusion, KV paging, MoE routing, speculative verify logic, and memory caps deterministically. Untrained random weights do **not** reflect real acceptance rates. | `bench_13`–`bench_40` & `b41`–`b58` (v57: [`v57_universal.json`](bench/results/v57_universal.json) — `6/6` `ok`, `199.292 s`, `zero_sleep=true`, `20/20` proofs; v56: [`v56_universal.json`](bench/results/v56_universal.json); v55: [`v55_universal.json`](bench/results/v55_universal.json); v54: [`v54_aether.json`](bench/results/v54_aether.json)) |
+| **L3 — Standalone End-to-End Runtime** | Full tokenizer → streaming loader → forward → KV → sampler loop inside C++20 `NexusRuntime` / `NexusStreamingRuntime` | Proves standalone independence, `reset()` determinism, peak-RAM caps, and parity between streaming and full-RAM execution. | `nexus_runtime_test` (**`1048/1048`**, Tests `1`–`36`), **`238`** pytest tests, **`29/29`** `disk_context`, **`11/11`** `resource_limiter`, `b53`–`b58` |
+| **L4 — Real Model Checkpoints vs External Baseline** | Multi-billion-parameter real checkpoints measured side-by-side against an external reference binary on identical hardware | Honest end-to-end prefill/decode `tok/s`, peak RAM/VRAM, bus utilization vs measured RO-VRAM/D2D copy, and parity on real weights. | `bench/bench_real_models.py` → v57: [`bench/results/v57_real_models.json`](bench/results/v57_real_models.json) (`7/7` configs `status: "ok"`); historical v56–v51 preserved |
 
 ---
 
@@ -103,7 +103,31 @@ NEXUS does **not** claim blanket `KL == 0` across every mode. Fidelity depends e
 
 ---
 
-## What's New in NEXUS v56.0 OLYMPUS (`56.0.0`)
+## What's New in NEXUS v57.0 HYPERBUS (`57.0.0`)
+
+- **OpenCL `Part54`–`Part57` (`57` Parts) — 8-Row Tile-Interleaved 32-Lane `uint` SoA K-Quants (`0.00%` VRAM Bloat):** Byte-parallel `convert_float4(as_uchar4(...))` + hardware `vload_half`/`vload_half2` (`< 16,380 B` CRLF-equiv each, immutable `Part2` SHA-256, `0` `fma(`, `0` `volatile __local`, **`0 B` spill across all kernels**, `156/156` PASS, `vram_after=0`). On real `4096×12288` FFN shape (`b54`):
+  - **`Q4_K` M=1:** **`100.97 GB/s`** vs AoS `71.14` / `8r 72.06` (**`+40.1%` vs `8r`**)
+  - **`Q6_K` M=1:** **`138.56 GB/s`** vs AoS `136.09` / `8r 111.72` (**`+24.0%` vs `8r`**)
+  - **`IQ4_XS` M=1:** **`155.22 GB/s`** vs AoS `88.78` / `8r 85.16` (**`+82.3%` vs `8r`**)
+  - Includes fused `nx_ple_combine_norm_f32` (`[L, M, PD]` layout), `nx_res_norm_chain_scaled_f32`, `nx_mtp_concat_norm_f32`, `nx_q4_k_soa_qkv_m1_w64`, and bit-exact block-sparse `nx_q4_k_soa_down_sparse_m1_w64` (`0.0e+00`).
+- **Real-Model Wins (`v56 → v57` & External Vulkan Reference):**
+  - **`9.2B` DeltaNet GPU:** `19.948 →` **`23.161 tok/s`** (**`+16.1%`** vs v56, **`1.37×`** vs external Vulkan `16.859`!), **`117.212 GB/s`** (**`71.97%`** of measured `162.86 GB/s` RO-VRAM, **`45.79%`** of nominal `256 GB/s` GDDR5!), `kquant_soa_tensors_uploaded=250`, `3,973,088 B` PCIe logits saved (`KL == 0.0`).
+  - **`4.6B` SWA+PLE GPU:** `30.096 →` **`33.133 tok/s`** (**`+10.1%`** vs v56, **`1.69×`** vs external Vulkan `19.618`!), **`gpu_calls` halved `30 → 15`** via fused single-submit GPU-resident PLE (`ple_fused_resident_calls=15`), `7,339,976 B` PCIe logits saved.
+  - **`4.6B` SWA+PLE CPU (`Q6_K` 4-row AVX2):** `6.830 →` **`9.156 tok/s`** (**`1.34×`** vs v56!), `p64: 46.846 →` **`58.384`** (`+24.6%`).
+  - **`9.2B` `6G/2G` multi-bus (Atomic Bus Domain Isolation + Zero-Logits Dual-Bus):** **`gpu_calls` slashed `160 → 16` (`10×` fewer)**, **`pcie_pingpong_prevented=124`**, **`dual_bus_split_calls=8`**, **`dual_bus_argmax_pcie_saved_bytes=416,704 B`**, `kquant_soa_tensors_uploaded=125`, `16.83 GB` PCIe avoided, Instant Recall **`20.81×`**.
+  - **`1.5B` BF16 GPU:** `36.296 tok/s` (`p64: 410.288`, `pp: 141.699`, `112.05 GB/s` = `68.80%` RO-VRAM, `4,254,152 B` PCIe logits saved).
+- **Strict 4-Lane Bus Domain Partitioner, `NexusStreamGpuHooksV4` (`40 B`) & `NexusStreamGpuStatsV6` (`368 B`):** Additive `NEXUS_V57_HYPERBUS_ABI_DEFINED` with atomic whole-layer VRAM admission (`NEXUS_BUS_PARTITION_ATOMIC`), zero-logits Dual-Bus partial GPU argmax (`KL == 0.0`), Dual-Bus FFN row-split (`ST_DOWN`/`ST_GATE`/`ST_UP`), break-even gated 100% GPU-resident `NextN`/`MTP` (with online `< 25%` acceptance pause after 4 proposals), MT RO DDR4 bus probe (`32.096 GB/s`, **`aggregate_local_bw_gbps = 194.958 GB/s`**), and CPU `Q6_K` 4-row AVX2 (`max_err=2.38e-07`).
+- **Vulkan `23`-Shader Parity (`OFF` Default), `BusPartitionPlan`, API, `20-Proof` Lab & Studio UI v57:** Adds `ple_combine_norm.comp` (`[L, M, PD]`) & `res_norm_chain_scaled.comp`, `BusPartitionPlan` / `compute_bus_partition_plan` in `GET /v1/nexus/bus-probe`, `gpu_stats_v6`, `5` v57 Prometheus metrics, Proof #20 `hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp` (`20/20`, `zero_sleep=true`), and Studio UI `v57.0 HYPERBUS` Card 20 (`cb-pill-hyperbus20`, `0` `innerHTML`, `0` CDNs). Standalone `disk_context` remains at `48.0.0`.
+
+> **Honest physical ceiling & storage note:** Software **cannot** widen physical DDR, PCIe, NVMe, or SATA traces or break Shannon limits (`tok/s <= BW / active_bytes_per_token`). `v57` gains come strictly from eliminating software bottlenecks: coalesced SoA K-quants (`+24%` to `+82.3%` over `8r`), whole-layer atomic bus isolation (cutting `9.2B 6G/2G` `gpu_calls 160 → 16`), fused single-submit PLE (`4.6B` GPU `30 → 15`), zero-logits Dual-Bus partial argmax, and `Q6_K` 4-row AVX2. Benchmark checkpoint storage is a **SATA HDD (~140 MB/s seq)**, so oversize HDD streaming remains physically storage-bound.
+
+| `v57.0 HYPERBUS` Live Verification Table | Status / Value | Artifact |
+|---|---|---|
+| Full `v57.0 HYPERBUS` suite (`v57_universal.json`) | **`6/6` `ok`** (`b53`–`b58`, `199.292 s`, `zero_sleep=true`, `20/20` proofs, `57` OpenCL parts) | [`bench/results/v57_universal.json`](bench/results/v57_universal.json) |
+| Real-model side-by-side (`--anonymize`, `7/7` configs) | **`7/7` `status: "ok"`**, `finite_logits=true`, `guard_ok=true`, `instant_recall_exact_parity=true` | [`bench/results/v57_real_models.json`](bench/results/v57_real_models.json) |
+| Native runtime & Python suites | `nexus_runtime_test` **`36/36` (`1048/1048`)**, `nexus-worker` **`156/156`**, **`238`** pytest tests, **`29/29`** `disk_context`, **`11/11`** `resource_limiter` | `native/nexus_runtime_test.cpp`, `bench/test_universal_suite.py` |
+
+## Prior Release: NEXUS v56.0 OLYMPUS (`56.0.0`)
 
 - **OpenCL `Part51`–`Part53` (`53` Parts), Wave64 LDS-`X`, `smallm_v2`, Fusion & Bit-Exact Block-Sparse `FFN_DOWN`:** Adds `Part51`–`Part53` (`< 16,380 B` CRLF-equiv each, immutable `Part2` SHA-256, `0` `fma(`, `0` `volatile __local`, **`0 B` spill across all `281` kernels**, `153/153` PASS, `vram_after=0`): read-only GDDR5 probe `nx_vram_ro_bw_probe_u4` (`nexus_cloud_probe_gpu_bandwidth_v2`), Wave64 LDS-`X` `uint4` kernels (auto-dispatched only where faster than `*_8r`: `bf16` M=1 `103.29→120.24 GB/s`, `f16` M=1 `70.25→122.73 GB/s` `+74.7%`), single-weight-read `smallm_v2` (`smallm_m4_bf16=87.2 GB/s`, `smallm_m4_q4k=38.2 GB/s`), batched multi-row argmax (`8*M` B vs `4*M*V` B), fused `nx_qkv_norm_rope_kv_f32` & `Q+K+V` `M=1`, cross-layer `res_norm_chain` fusion, `head_mode=4` pre-norm hidden return (`0.000000`), and bit-exact block-sparse `FFN_DOWN` (`NEXUS_GPU_SPARSE_FFN_TAU=0.0`, literal `0.000e+00` parity for `Q4_0`/`Q4_K`).
 - **Real-Model GPU V3 Wins (`v55 → v56` & External Vulkan Reference):**

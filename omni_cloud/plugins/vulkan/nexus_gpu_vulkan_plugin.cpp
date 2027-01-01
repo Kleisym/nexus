@@ -1,4 +1,4 @@
-// NEXUS v56.0 OLYMPUS Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v57.0 HYPERBUS Vulkan Compute Backend Plugin (ABI v3 + v2, default OFF).
 // Uses build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
 //   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, d_e8_lut)
@@ -7,7 +7,7 @@
 //   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
 //     IQ4_XS (23), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
 //   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, qkv_norm_rope_kv,
-//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax
+//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax, ple_combine_norm, res_norm_chain_scaled
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_nxq_tables.hpp"
@@ -36,6 +36,8 @@
 #include "deltanet_recur_spv.hpp"
 #include "argmax_spv.hpp"
 #include "batch_argmax_spv.hpp"
+#include "ple_combine_norm_spv.hpp"
+#include "res_norm_chain_scaled_spv.hpp"
 #endif
 
 #include <algorithm>
@@ -135,6 +137,7 @@ struct VulkanCtx {
     VkPipe p_nxq4{}, p_nxq2{}, p_nxq2_e8{}, p_rope{}, p_gqa{}, p_argmax{};
     VkPipe p_bf16{}, p_f16{}, p_q4k{}, p_q6k{}, p_iq4xs{}, p_q3k{}, p_deltanet{};
     VkPipe p_qkv_norm_rope_kv{}, p_batch_argmax{};
+    VkPipe p_ple_combine_norm{}, p_res_norm_chain_scaled{};
     VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, d_e8_lut{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, VkBuf> f32_bufs;
@@ -439,6 +442,65 @@ struct VulkanCtx {
         return dispatch_n(p_batch_argmax, bs, 2u, pc, sizeof(pc), 1u, M, 1u);
     }
 
+    bool dispatch_ple_combine_norm(const VkBuf& proj_in, const VkBuf& ple_tok_in,
+                                   const VkBuf* norm_w, const VkBuf& ple_out,
+                                   uint32_t M, uint32_t L, uint32_t PD, float eps) noexcept {
+        if (p_ple_combine_norm.pipe == VK_NULL_HANDLE || M == 0u || L == 0u || PD == 0u ||
+            L > props.limits.maxComputeWorkGroupCount[0] ||
+            M > props.limits.maxComputeWorkGroupCount[1]) {
+            return false;
+        }
+        if (static_cast<uint64_t>(M) > (UINT32_MAX / static_cast<uint64_t>(L))) return false;
+        const uint64_t ml = static_cast<uint64_t>(M) * static_cast<uint64_t>(L);
+        if (ml > (UINT32_MAX / static_cast<uint64_t>(PD))) return false;
+        const uint64_t total_bytes = ml * static_cast<uint64_t>(PD) * sizeof(float);
+        if (static_cast<uint64_t>(proj_in.bytes) < total_bytes ||
+            static_cast<uint64_t>(ple_tok_in.bytes) < total_bytes ||
+            static_cast<uint64_t>(ple_out.bytes) < total_bytes ||
+            (norm_w != nullptr && static_cast<uint64_t>(norm_w->bytes) < static_cast<uint64_t>(PD) * sizeof(float))) {
+            return false;
+        }
+        const VkBuf& nw = norm_w ? *norm_w : proj_in;
+        struct PushParams {
+            uint32_t M, L, PD;
+            float eps;
+            uint32_t has_norm_w;
+        } pc{M, L, PD, eps, norm_w ? 1u : 0u};
+        static_assert(sizeof(PushParams) == 20u, "ple_combine_norm push constants must be 20 bytes");
+        const VkBuf* bs[4]{&proj_in, &ple_tok_in, &nw, &ple_out};
+        return dispatch_n(p_ple_combine_norm, bs, 4u, &pc, sizeof(pc), L, M, 1u);
+    }
+
+    bool dispatch_res_norm_chain_scaled(const VkBuf& dst_x, const VkBuf& src_sub,
+                                        const VkBuf* w_post, const VkBuf* w_next,
+                                        const VkBuf& out_h, uint32_t M, uint32_t H,
+                                        float eps, float out_scale, bool has_post_norm) noexcept {
+        if (p_res_norm_chain_scaled.pipe == VK_NULL_HANDLE || M == 0u || H == 0u ||
+            M > props.limits.maxComputeWorkGroupCount[0]) {
+            return false;
+        }
+        if (static_cast<uint64_t>(M) > (UINT32_MAX / static_cast<uint64_t>(H))) return false;
+        const uint64_t total_bytes = static_cast<uint64_t>(M) * static_cast<uint64_t>(H) * sizeof(float);
+        const bool use_post_w = has_post_norm && (w_post != nullptr);
+        if (static_cast<uint64_t>(dst_x.bytes) < total_bytes ||
+            static_cast<uint64_t>(src_sub.bytes) < total_bytes ||
+            static_cast<uint64_t>(out_h.bytes) < total_bytes ||
+            (use_post_w && static_cast<uint64_t>(w_post->bytes) < static_cast<uint64_t>(H) * sizeof(float)) ||
+            (w_next != nullptr && static_cast<uint64_t>(w_next->bytes) < static_cast<uint64_t>(H) * sizeof(float))) {
+            return false;
+        }
+        const VkBuf& wp = use_post_w ? *w_post : src_sub;
+        const VkBuf& wn = w_next ? *w_next : src_sub;
+        struct PushParams {
+            uint32_t M, H;
+            float eps, out_scale;
+            uint32_t has_post_norm, has_post_w, has_next_w;
+        } pc{M, H, eps, out_scale, has_post_norm ? 1u : 0u, use_post_w ? 1u : 0u, w_next ? 1u : 0u};
+        static_assert(sizeof(PushParams) == 28u, "res_norm_chain_scaled push constants must be 28 bytes");
+        const VkBuf* bs[5]{&dst_x, &src_sub, &wp, &wn, &out_h};
+        return dispatch_n(p_res_norm_chain_scaled, bs, 5u, &pc, sizeof(pc), M, 1u, 1u);
+    }
+
     void release_locked() noexcept {
         if (device != VK_NULL_HANDLE) {
             (void)vkDeviceWaitIdle(device);
@@ -461,6 +523,7 @@ struct VulkanCtx {
             destroy_pipe(p_bf16); destroy_pipe(p_f16); destroy_pipe(p_q4k); destroy_pipe(p_q6k);
             destroy_pipe(p_iq4xs); destroy_pipe(p_q3k); destroy_pipe(p_deltanet);
             destroy_pipe(p_qkv_norm_rope_kv); destroy_pipe(p_batch_argmax);
+            destroy_pipe(p_ple_combine_norm); destroy_pipe(p_res_norm_chain_scaled);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -598,6 +661,8 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_deltanet_recur_spv, sizeof(nexus::vk_spv::k_deltanet_recur_spv), 10u, 36u, c->p_deltanet);
     (void)c->create_pipe(nexus::vk_spv::k_argmax_spv, sizeof(nexus::vk_spv::k_argmax_spv), 2u, 8u, c->p_argmax);
     (void)c->create_pipe(nexus::vk_spv::k_batch_argmax_spv, sizeof(nexus::vk_spv::k_batch_argmax_spv), 2u, 8u, c->p_batch_argmax);
+    (void)c->create_pipe(nexus::vk_spv::k_ple_combine_norm_spv, sizeof(nexus::vk_spv::k_ple_combine_norm_spv), 4u, 20u, c->p_ple_combine_norm);
+    (void)c->create_pipe(nexus::vk_spv::k_res_norm_chain_scaled_spv, sizeof(nexus::vk_spv::k_res_norm_chain_scaled_spv), 5u, 28u, c->p_res_norm_chain_scaled);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {

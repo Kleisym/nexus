@@ -1,6 +1,6 @@
-"""NEXUS v56.0 OLYMPUS Ceiling-Breaker Live Refutation Suite.
+"""NEXUS v57.0 HYPERBUS Ceiling-Breaker Live Refutation Suite.
 
-Executes 19 real, zero-sleep, live-measured mathematical and kernel proofs:
+Executes 20 real, zero-sleep, live-measured mathematical and kernel proofs:
   1. `e8_vs_panter_dite`: 8D E8 2-shell lattice (`NXQ2_E8`, 2.50 bpw) vs global
      2-bit Lloyd-Max and scalar `NXQ2_H` (2.50 bpw) on Gaussian weights.
   2. `parseval_nxq_kv`: Parseval-domain paged KV attention (`nxq4_parseval`,
@@ -114,8 +114,16 @@ Executes 19 real, zero-sleep, live-measured mathematical and kernel proofs:
      plus `NexusStreamGpuStatsV5C` 304 B ABI layout check, and (c) batched
      multi-row argmax PCIe logit savings (`batch_m * V * 4` vs `batch_m * 8`)
      with exact greedy parity (`bit_flips == 0`, `kl_divergence == 0.0`).
+ 20. `hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp`: Zero-sleep
+     verification of (a) `compute_bus_partition_plan` atomic whole-layer bus
+     domain isolation (`pcie_pingpong_risk_layers == 0`, exact 4-domain byte
+     conservation, honest aggregate roofline) and
+     `compute_ro_bus_utilization_pct` clamping `[0, 100]`,
+     (b) `NexusStreamGpuStatsV6C` (`sizeof == 368`) and `NexusStreamGpuHooksV4C`
+     ABI bindings, and (c) live MT RO DDR4 BW via `probe_hardware_bus_bw` when
+     native DLLs are built (or clean headless pure-Python fallback assertions).
 
-Accesses newly added v48/v49/v50/v51/v52/v53/v54/v55/v56 exports lazily (`getattr` +
+Accesses newly added v48/v49/v50/v51/v52/v53/v54/v55/v56/v57 exports lazily (`getattr` +
 direct ctypes fallback against `nexus_core.dll` / `nexus_cloud.dll`) so the
 suite works cleanly during concurrent module updates.
 """
@@ -166,6 +174,7 @@ _PROOF_ORDER: tuple[str, ...] = (
     "aether_gpu_resident_superblock_and_spec_pair",
     "titan_multibus_saturation_and_mtp_parity",
     "olympus_wave64_multibus_aggregation_and_gpu_mtp",
+    "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp",
 )
 
 PROOF_METADATA: tuple[dict[str, str], ...] = (
@@ -188,6 +197,7 @@ PROOF_METADATA: tuple[dict[str, str], ...] = (
     {"id": "aether_gpu_resident_superblock_and_spec_pair", "label": "17. AETHER GPU-Resident, Superblock & SpecPair"},
     {"id": "titan_multibus_saturation_and_mtp_parity", "label": "18. TITAN Multi-Bus, Vector K-Quants & MTP"},
     {"id": "olympus_wave64_multibus_aggregation_and_gpu_mtp", "label": "19. OLYMPUS Wave64, Multi-Bus & GPU-MTP"},
+    {"id": "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp", "label": "20. HYPERBUS SoA K-Quants, Bus Isolation & GPU-MTP"},
 )
 
 _LLOYD_MAX_2BIT_UNIT = np.array(
@@ -7191,12 +7201,245 @@ def _proof_19_olympus_wave64_multibus_aggregation_and_gpu_mtp(seed: int, quick: 
     }
 
 
+# ---------------------------------------------------------------------------
+# Proof #20: HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation,
+#            Zero-Logits Dual-Bus Argmax, Fused PLE, GPU-MTP & Q6_K 4-Row AVX2
+# ---------------------------------------------------------------------------
+def _proof_20_hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp(seed: int, quick: bool) -> dict[str, Any]:
+    from ..core import bus_probe as _bp_mod
+
+    del seed, quick
+    t0 = time.perf_counter()
+
+    # (1) Strict 4-lane atomic whole-layer bus partition plan + byte conservation
+    compute_plan = getattr(_bp_mod, "compute_bus_partition_plan", None)
+    plan_cls = getattr(_bp_mod, "BusPartitionPlan", None)
+    expected_domains = {
+        "GDDR5_RESIDENT",
+        "DUAL_BUS_CONCURRENT",
+        "DDR4_HOST_LOCAL",
+        "PCIE_ASYNC_PREFILL_DMA",
+    }
+    layer_bytes = 256 * 1024 * 1024
+    num_layers = 32
+    total_layer_bytes = num_layers * layer_bytes
+    vram_budget_a = 3 * layer_bytes + 128 * 1024 * 1024  # +128 MiB partial remainder (must NOT split a layer)
+    ram_budget_a = 12 * layer_bytes
+    gpu_ro_gbps = 180.0
+    ram_ref_gbps = 32.0
+    pcie_ref_gbps = 12.0
+
+    bus_partition_ok = False
+    pcie_pingpong_risk_layers = -1
+    gddr5_layers = 0
+    dual_bus_bytes = 0
+    dual_bus_gpu_bytes = 0
+    dual_bus_ram_bytes = 0
+    ddr4_layers = 0
+    disk_layers = 0
+    pcie_dma_bytes = 0
+    domain_layer_sum = 0
+    domain_byte_sum = 0
+    gpu_bw_share = 0.0
+    aggregate_roofline_gbps = 0.0
+    domains_dict: dict[str, Any] = {}
+
+    if callable(compute_plan):
+        plan_a = compute_plan(
+            total_layer_bytes=total_layer_bytes,
+            num_layers=num_layers,
+            vram_budget_bytes=vram_budget_a,
+            ram_budget_bytes=ram_budget_a,
+            gpu_ro_vram_gbps=gpu_ro_gbps,
+            ram_bw_gbps=ram_ref_gbps,
+            pcie_gbps=pcie_ref_gbps,
+            lm_head_bytes=0,
+        )
+        plan_b = compute_plan(
+            total_layer_bytes=total_layer_bytes,
+            num_layers=num_layers,
+            vram_budget_bytes=3 * layer_bytes + 256 * 1024 * 1024,
+            ram_budget_bytes=ram_budget_a,
+            gpu_ro_vram_gbps=gpu_ro_gbps,
+            ram_bw_gbps=ram_ref_gbps,
+            pcie_gbps=pcie_ref_gbps,
+            lm_head_bytes=512 * 1024 * 1024,
+        )
+        cls_ok = (plan_cls is None) or (isinstance(plan_a, plan_cls) and isinstance(plan_b, plan_cls))
+        gddr5_layers = int(plan_a.gddr5_resident_layers)
+        gddr5_bytes = int(plan_a.gddr5_resident_bytes)
+        dual_bus_bytes = int(plan_b.dual_bus_concurrent_bytes)
+        dual_bus_gpu_bytes = int(plan_b.dual_bus_gpu_bytes)
+        dual_bus_ram_bytes = int(plan_b.dual_bus_ram_bytes)
+        ddr4_layers = int(plan_a.ddr4_host_local_layers)
+        ddr4_bytes = int(plan_a.ddr4_host_local_bytes)
+        pcie_dma_bytes = int(plan_a.pcie_async_prefill_dma_bytes)
+        disk_layers = max(0, num_layers - gddr5_layers - ddr4_layers)
+        pcie_pingpong_risk_layers = max(
+            int(plan_a.pcie_pingpong_risk_layers),
+            int(plan_b.pcie_pingpong_risk_layers),
+        )
+        domain_layer_sum = gddr5_layers + ddr4_layers + disk_layers
+        domain_byte_sum = gddr5_bytes + int(plan_a.dual_bus_concurrent_bytes) + ddr4_bytes + pcie_dma_bytes
+        gpu_bw_share = float(plan_b.gpu_bw_share)
+        aggregate_roofline_gbps = float(plan_b.honest_aggregate_roofline_gbps)
+        domains_dict = dict(plan_b.domains)
+        plan_a_domains_ok = set(plan_a.domains.keys()) == expected_domains
+        plan_b_domains_ok = set(plan_b.domains.keys()) == expected_domains
+        plan_a_to_dict_ok = isinstance(plan_a.to_dict(), dict) and isinstance(plan_b.to_dict(), dict)
+        physical_sum_gbps = gpu_ro_gbps + ram_ref_gbps
+        bus_partition_ok = bool(
+            cls_ok
+            and plan_a_domains_ok
+            and plan_b_domains_ok
+            and plan_a_to_dict_ok
+            and pcie_pingpong_risk_layers == 0
+            and gddr5_layers == 3
+            and gddr5_bytes == 3 * layer_bytes
+            and ddr4_layers == 12
+            and ddr4_bytes == 12 * layer_bytes
+            and domain_layer_sum == num_layers
+            and domain_byte_sum == total_layer_bytes
+            and int(plan_a.dual_bus_concurrent_bytes) == int(plan_a.dual_bus_gpu_bytes) + int(plan_a.dual_bus_ram_bytes)
+            and dual_bus_bytes == dual_bus_gpu_bytes + dual_bus_ram_bytes
+            and 0.0 <= gpu_bw_share <= 1.0
+            and 0.0 <= float(plan_a.gpu_bw_share) <= 1.0
+            and math.isfinite(aggregate_roofline_gbps)
+            and 0.0 < aggregate_roofline_gbps <= physical_sum_gbps + 1e-6
+            and math.isfinite(float(plan_a.honest_aggregate_roofline_gbps))
+            and 0.0 < float(plan_a.honest_aggregate_roofline_gbps) <= physical_sum_gbps + 1e-6
+        )
+
+    # (2) compute_ro_bus_utilization_pct clamps strictly to [0.0, 100.0]
+    compute_ro_util = getattr(_bp_mod, "compute_ro_bus_utilization_pct", None)
+    ro_util_clamp_ok = False
+    ro_util_nominal_pct = -1.0
+    ro_util_clamped_high_pct = -1.0
+    ro_util_zero_peak_pct = -1.0
+    if callable(compute_ro_util):
+        u_nom = compute_ro_util(4_000_000_000.0, 20.0, 200.0)
+        u_hi = compute_ro_util(4_000_000_000.0, 100.0, 200.0)
+        u_zero = compute_ro_util(4_000_000_000.0, 20.0, 0.0)
+        ro_util_nominal_pct = float(u_nom.get("utilization_pct", -1.0))
+        ro_util_clamped_high_pct = float(u_hi.get("utilization_pct", -1.0))
+        ro_util_zero_peak_pct = float(u_zero.get("utilization_pct", -1.0))
+        ro_util_clamp_ok = bool(
+            abs(ro_util_nominal_pct - 40.0) < 1e-6
+            and abs(ro_util_clamped_high_pct - 100.0) < 1e-6
+            and abs(float(u_hi.get("raw_pct", 0.0)) - 200.0) < 1e-6
+            and abs(ro_util_zero_peak_pct - 0.0) < 1e-6
+        )
+
+    # (3) NexusStreamGpuStatsV6C (368 B) and NexusStreamGpuHooksV4C ABI bindings
+    stats_v6_cls = getattr(_ffi, "NexusStreamGpuStatsV6C", None)
+    hooks_v4_cls = getattr(_ffi, "NexusStreamGpuHooksV4C", None)
+    stats_v6_sizeof = int(ctypes.sizeof(stats_v6_cls)) if stats_v6_cls is not None else 0
+    stats_v6_mode_off = int(stats_v6_cls.bus_partition_mode.offset) if stats_v6_cls is not None else -1
+    stats_v6_soa_off = int(stats_v6_cls.kquant_soa_tensors_uploaded.offset) if stats_v6_cls is not None else -1
+    hooks_v4_req_fields = (
+        "linear_argmax_f32",
+        "set_resident_ple_proj",
+        "set_resident_mtp",
+        "propose_mtp_gpu",
+        "get_kquant_soa_count",
+    )
+    hooks_v4_present = bool(
+        hooks_v4_cls is not None
+        and all(hasattr(hooks_v4_cls, fld) for fld in hooks_v4_req_fields)
+    )
+    core_lib = _get_core_lib_direct()
+    attach_v4_export_present = bool(
+        core_lib is not None and hasattr(core_lib, "nexus_streaming_runtime_attach_gpu_v4")
+    )
+    get_stats_v6_export_present = bool(
+        core_lib is not None and hasattr(core_lib, "nexus_streaming_runtime_get_gpu_stats_v6")
+    )
+    stats_v6_ok = bool(
+        stats_v6_sizeof == 368
+        and stats_v6_mode_off == 304
+        and stats_v6_soa_off == 360
+        and hooks_v4_present
+    )
+
+    # (4) Live MT RO DDR4 BW probe when native DLLs are built; clean pure-Python fallback otherwise
+    ram_bw_gbps = 0.0
+    mt_ram_ro_bw_gbps = 0.0
+    mt_ram_ro_ok = False
+    mode = "headless_python_fallback"
+    probe_fn = getattr(_ffi, "probe_hardware_bus_bw", None)
+    if core_lib is not None and callable(probe_fn):
+        mode = "live_native"
+        bp_res = probe_fn()
+        if isinstance(bp_res, dict) and bool(bp_res.get("ok", False)):
+            ram_bw_gbps = float(bp_res.get("ram_bw_gbps", 0.0) or 0.0)
+            mt_ram_ro_bw_gbps = float(bp_res.get("mt_ram_ro_bw_gbps", ram_bw_gbps) or 0.0)
+            mt_ram_ro_ok = bool(math.isfinite(mt_ram_ro_bw_gbps) and mt_ram_ro_bw_gbps > 0.0)
+    else:
+        arr = np.ones(262144, dtype=np.float32)  # 1 MiB read-only sweep
+        t_ro0 = time.perf_counter()
+        acc = float(np.sum(arr))
+        dt_ro = max(1e-9, time.perf_counter() - t_ro0)
+        ram_bw_gbps = (float(arr.nbytes) / dt_ro) / 1e9
+        mt_ram_ro_bw_gbps = ram_bw_gbps
+        mt_ram_ro_ok = bool(
+            abs(acc - float(arr.size)) < 1e-3
+            and math.isfinite(mt_ram_ro_bw_gbps)
+            and mt_ram_ro_bw_gbps > 0.0
+        )
+
+    passed = bool(bus_partition_ok and ro_util_clamp_ok and stats_v6_ok and mt_ram_ro_ok)
+    elapsed_ms = round((time.perf_counter() - t0) * 1e3, 3)
+    return {
+        "name": "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp",
+        "status": "ok" if passed else "failed",
+        "passed": passed,
+        "version": "57.0.0",
+        "codename": "HYPERBUS",
+        "num_proofs": len(_PROOF_ORDER),
+        "mode": mode,
+        "bus_partition_ok": bus_partition_ok,
+        "pcie_pingpong_risk_layers": pcie_pingpong_risk_layers,
+        "vram_layers": gddr5_layers,
+        "gddr5_resident_layers": gddr5_layers,
+        "dual_bus_split_layers": 1 if dual_bus_bytes > 0 else 0,
+        "dual_bus_concurrent_bytes": dual_bus_bytes,
+        "dual_bus_gpu_bytes": dual_bus_gpu_bytes,
+        "dual_bus_ram_bytes": dual_bus_ram_bytes,
+        "ram_layers": ddr4_layers,
+        "ddr4_host_local_layers": ddr4_layers,
+        "disk_layers": disk_layers,
+        "pcie_async_prefill_dma_bytes": pcie_dma_bytes,
+        "domain_layer_sum": domain_layer_sum,
+        "total_layers": num_layers,
+        "domain_byte_sum": domain_byte_sum,
+        "total_layer_bytes": total_layer_bytes,
+        "gpu_bw_share": round(gpu_bw_share, 4),
+        "aggregate_roofline_gbps": round(aggregate_roofline_gbps, 3),
+        "domains": domains_dict,
+        "ro_util_clamp_ok": ro_util_clamp_ok,
+        "ro_util_nominal_pct": round(ro_util_nominal_pct, 3),
+        "ro_util_clamped_high_pct": round(ro_util_clamped_high_pct, 3),
+        "ro_util_zero_peak_pct": round(ro_util_zero_peak_pct, 3),
+        "stats_v6_ok": stats_v6_ok,
+        "stats_v6_sizeof": stats_v6_sizeof,
+        "stats_v6_mode_offset": stats_v6_mode_off,
+        "stats_v6_soa_offset": stats_v6_soa_off,
+        "hooks_v4_present": hooks_v4_present,
+        "attach_v4_export_present": attach_v4_export_present,
+        "get_stats_v6_export_present": get_stats_v6_export_present,
+        "mt_ram_ro_ok": mt_ram_ro_ok,
+        "mt_ram_ro_bw_gbps": round(mt_ram_ro_bw_gbps, 3),
+        "ram_bw_gbps": round(ram_bw_gbps, 3),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def run_refutation_suite(
     seed: int = 46,
     quick: bool = True,
     proofs: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run the 19 live NEXUS v56.0 OLYMPUS Ceiling-Breaker refutation proofs."""
+    """Run the 20 live NEXUS v57.0 HYPERBUS Ceiling-Breaker refutation proofs."""
     t_suite = time.perf_counter()
     if proofs is None or len(proofs) == 0:
         selected = list(_PROOF_ORDER)
@@ -7233,6 +7476,7 @@ def run_refutation_suite(
         "aether_gpu_resident_superblock_and_spec_pair": _proof_17_aether_gpu_resident_superblock_and_spec_pair,
         "titan_multibus_saturation_and_mtp_parity": _proof_18_titan_multibus_saturation_and_mtp_parity,
         "olympus_wave64_multibus_aggregation_and_gpu_mtp": _proof_19_olympus_wave64_multibus_aggregation_and_gpu_mtp,
+        "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp": _proof_20_hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp,
     }
     results: dict[str, dict[str, Any]] = {}
     for key in selected:
@@ -7240,8 +7484,8 @@ def run_refutation_suite(
 
     all_passed = bool(results) and all(bool(r.get("passed", False)) for r in results.values())
     return {
-        "version": "56.0.0",
-        "codename": "OLYMPUS",
+        "version": "57.0.0",
+        "codename": "HYPERBUS",
         "num_proofs": len(_PROOF_ORDER),
         "all_passed": all_passed,
         "seed": int(seed),

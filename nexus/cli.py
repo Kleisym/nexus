@@ -1,4 +1,4 @@
-"""NEXUS v56.0 OLYMPUS Command-Line Interface.
+"""NEXUS v57.0 HYPERBUS Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.

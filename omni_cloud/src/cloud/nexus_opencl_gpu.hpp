@@ -751,6 +751,36 @@ public:
     // v56.0 OLYMPUS: Probe real RO GDDR5 streaming BW (uint4), D2D copy BW, and H2D PCIe BW in GB/s (frees temp buffers).
     bool probe_bandwidth_v2(double* out_ro_gbps, double* out_d2d_gbps, double* out_pcie_gbps);
 
+    // v57.0 HYPERBUS: Single-sync M=1 linear+argmax, fused GPU PLE proj+norm, GPU-resident MTP proposer, SoA K-quant count.
+    // Note: when set_resident_ple_proj is active, run_resident_graph_f32 expects ple_inputs_or_null as [M, L, ple_dim]
+    // token embeddings already scaled by sqrt(ple_dim) (matching nexus_runtime.cpp compute_streamed_ple_inputs).
+    bool linear_argmax_f32(uint64_t tensor_id,
+                           int32_t qtype,
+                           const float* x_f32,
+                           uint32_t rows,
+                           uint32_t cols,
+                           int32_t* out_id,
+                           float* out_val,
+                           std::string* err_out = nullptr);
+    bool set_resident_ple_proj(uint64_t session_id,
+                               uint64_t tid_ple_model_proj,
+                               const float* ple_proj_norm_f32,
+                               uint32_t ple_dim,
+                               std::string* err_out = nullptr);
+    bool set_resident_mtp(uint64_t session_id,
+                          const float* enorm_f32,
+                          const float* hnorm_f32,
+                          const float* shared_head_norm_f32,
+                          uint64_t tid_eh_proj,
+                          uint64_t tid_lm_head,
+                          uint32_t hidden_dim,
+                          std::string* err_out = nullptr);
+    bool propose_mtp_gpu(uint64_t session_id,
+                         const float* emb_f32,
+                         int32_t* out_tok,
+                         std::string* err_out = nullptr);
+    uint64_t get_kquant_soa_count() const;
+
     void flush() noexcept override;
     void finish() noexcept override;
 

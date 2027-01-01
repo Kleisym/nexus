@@ -6,7 +6,9 @@ self-evolving drafters, spectral expert banks, and universal tier planning.
 
 from .bus_probe import (
     AggregateBusProfile,
+    BusPartitionPlan,
     HardwareBusProbe,
+    compute_bus_partition_plan,
     compute_bus_utilization_pct,
     compute_ro_bus_utilization_pct,
     probe_aggregate_buses,
@@ -75,6 +77,7 @@ from .verify import (
 __all__ = [
     "AdaptiveSpecRouter",
     "AggregateBusProfile",
+    "BusPartitionPlan",
     "CoalesceCandidate",
     "HardwareBusProbe",
     "HardwareProfile",
@@ -113,6 +116,7 @@ __all__ = [
     "certified_gumbel_sample_exact",
     "coalesce_moe_tree",
     "compact_kv_indices",
+    "compute_bus_partition_plan",
     "compute_bus_utilization_pct",
     "compute_ro_bus_utilization_pct",
     "moe_spec_gate",
