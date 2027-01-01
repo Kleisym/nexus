@@ -82,7 +82,7 @@ python scripts/resource_limiter.py self-test             # 11/11 checks
 
 | Dimension | NEXUS v58.0 SUPERNOVA | Strata (`Niko1221/Strata`) | External Vulkan Reference |
 |---|---|---|---|
-| **Model/architecture scope** | Universal (dense, hybrid DeltaNet-SSM, SWA+PLE, MoE, VLM; `.safetensors`/`.gguf`/`.pt`/`.onnx`/`.npz`) | MoE-centric (`Qwen3.8-Flash-Next`) | GGUF transformer/hybrid |
+| **Model/architecture scope** | Universal (dense, hybrid DeltaNet-SSM, SWA+PLE, MoE, VLM; `.safetensors`/`.gguf`/`.pt`/`.onnx`/`.npz`) | MoE-centric (sparse MoE architecture) | GGUF transformer/hybrid |
 | **GPU KV compression & streaming** | `FP32`, `Q8_0` (`75%`), `K8V4_ROT` FWHT-32 (`81.25%`, `5.3333×`), `HOST_RAM_STREAMING` + `disk_context` (`48.0.0`) | `int8`/`q4_0`/`k8v4` Hadamard + `--kv-streaming` | Standard KV cache |
 | **Bus-wall multiplier (`KL == 0.0`)** | Full-block native `NextN`/`MTP` (`2.46×` GPU / `2.67×` CPU) + adaptive Prompt-Lookup (`K<=5`) | `--mtp` + prompt-lookup | Optional external draft |
 | **Multi-bus MoE & memory** | Disjoint RAM/VRAM ownership + persistent `DualBusWorker` + lookahead prefetch + `4`-lane atomic partitioner | `mmap`/`resident-budget` + `STRATA_DISJOINT_ADAPT` + `STRATA_KV_PREFETCH` | Layer offload |

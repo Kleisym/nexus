@@ -124,7 +124,7 @@ NEXUS does **not** claim blanket `KL == 0` across every mode. Fidelity depends e
 
 | Capability / Axis | NEXUS v58.0 SUPERNOVA | Strata (`Niko1221/Strata`) | External Vulkan Reference |
 |---|---|---|---|
-| **Architecture scope** | Universal (dense, hybrid DeltaNet-SSM, SWA+PLE, MoE, VLM, `.safetensors`/`.gguf`/`.pt`/`.onnx`/`.npz`) | MoE-centric (`Qwen3.8-Flash-Next`) | GGUF transformer/hybrid |
+| **Architecture scope** | Universal (dense, hybrid DeltaNet-SSM, SWA+PLE, MoE, VLM, `.safetensors`/`.gguf`/`.pt`/`.onnx`/`.npz`) | MoE-centric (sparse MoE architecture) | GGUF transformer/hybrid |
 | **Compute backend** | Zero-dep C++20 + OpenCL (`60` parts, `0 B` spill) + `27`-shader Vulkan parity (`OFF`) + CUDA/HIP (`19/19`, `OFF`) | CUDA/HIP/Metal/SYCL | Vulkan shaders |
 | **Compressed / streaming KV** | `FP32`, `Q8_0`, `K8V4_ROT` (FWHT-32 `5.33×`), `HOST_RAM_STREAMING` + `disk_context` (`48.0.0`) | `int8`/`q4_0`/`k8v4` Hadamard + `--kv-streaming` | Standard KV cache |
 | **Speculative bus multiplier (`KL == 0.0`)** | Full-block native `NextN`/`MTP` (`81.8%` GPU / `100%` CPU on `9.2B`) + adaptive Prompt-Lookup (`K<=5`) | `--mtp` + prompt-lookup | Optional external draft |
