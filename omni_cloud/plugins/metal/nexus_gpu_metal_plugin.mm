@@ -1,6 +1,8 @@
-// NEXUS v60.0 ABSOLUTE Apple Silicon Metal GPU Backend Plugin (ABI v4/v3/v2, default OFF).
-// Uses unified-memory MTLBuffer (MTLResourceStorageModeShared) and 6 MSL compute kernels:
-//   bf16_gemv, q4_k_gemv, q6_k_gemv, flash_mla_decode_fp4, deltanet_chunk_wy, mxfp4_gemv.
+// NEXUS v61.0 OMNIPOTENCE Apple Silicon Metal GPU Backend Plugin (ABI v4.1/v4/v3/v2, default OFF).
+// Uses unified-memory MTLBuffer (MTLResourceStorageModeShared), batched async MTLCommandBuffer
+// execution (flushed on mtl_flush / mtl_finish / readback), and 10 MSL compute kernels:
+//   bf16_gemv, q4_k_gemv, q6_k_gemv, flash_mla_decode_fp4, deltanet_chunk_wy, mxfp4_gemv,
+//   i2s_gemv_m1, nvfp4_gemv_m1, fp8_block_gemm, quest_page_bounds.
 // Guards all ObjC++/Metal framework paths cleanly under __APPLE__ && NEXUS_METAL_ENABLED;
 // non-Apple builds compile as a clean stub reporting available=0 and capabilities()=0.
 
@@ -38,10 +40,14 @@ namespace {
     "q6_k_gemv",
     "flash_mla_decode_fp4",
     "deltanet_chunk_wy",
-    "mxfp4_gemv"
+    "mxfp4_gemv",
+    "i2s_gemv_m1",
+    "nvfp4_gemv_m1",
+    "fp8_block_gemm",
+    "quest_page_bounds"
 };
-static_assert(sizeof(kMetalShaderRegistry) / sizeof(kMetalShaderRegistry[0]) == 6u,
-              "NEXUS v60.0 ABSOLUTE Metal plugin must register 6 shaders");
+static_assert(sizeof(kMetalShaderRegistry) / sizeof(kMetalShaderRegistry[0]) == 10u,
+              "NEXUS v61.0 OMNIPOTENCE Metal plugin must register 10 shaders");
 
 static void set_err(char* err_buf, uint32_t err_cap, const char* msg) noexcept {
     if (!err_buf || err_cap == 0u || !msg) return;
@@ -53,15 +59,25 @@ static void set_err(char* err_buf, uint32_t err_cap, const char* msg) noexcept {
     if (qtype == 12) return static_cast<uint64_t>(cols / 256u) * 144ull;
     if (qtype == 14) return static_cast<uint64_t>(cols / 256u) * 210ull;
     if (qtype == 39) return static_cast<uint64_t>(cols / 32u) * 17ull;
+    if (qtype == 45) return static_cast<uint64_t>(cols / 128u) * 36ull;
+    if (qtype == 46) return static_cast<uint64_t>(cols / 16u) * 9ull;
     return 0ull;
 }
 
 [[maybe_unused]] static inline bool mtl_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
     if (qtype == 30) return true;
+    if (qtype == 46) return (cols & 15u) == 0u;
     if (qtype == 39) return (cols & 31u) == 0u;
+    if (qtype == 45) return (cols & 127u) == 0u;
     if (qtype == 12 || qtype == 14) return cols >= 256u && (cols & 255u) == 0u;
     return false;
+}
+
+[[maybe_unused]] static inline bool mtl_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > (SIZE_MAX / a)) return false;
+    out = a * b;
+    return true;
 }
 
 #if NEXUS_METAL_REAL_IMPL
@@ -96,12 +112,67 @@ struct MetalCtx {
     id<MTLComputePipelineState> p_flash_mla_fp4 = nil;
     id<MTLComputePipelineState> p_deltanet_wy = nil;
     id<MTLComputePipelineState> p_mxfp4 = nil;
+    id<MTLComputePipelineState> p_i2s = nil;
+    id<MTLComputePipelineState> p_nvfp4 = nil;
+    id<MTLComputePipelineState> p_fp8_block = nil;
+    id<MTLComputePipelineState> p_quest_bounds = nil;
+    id<MTLCommandBuffer> pending_cb = nil;
+    id<MTLComputeCommandEncoder> pending_enc = nil;
+    id<MTLCommandBuffer> last_committed_cb = nil;
+    uint32_t pending_ops = 0u;
+    static constexpr uint32_t kMaxBatchedOps = 64u;
     std::unordered_map<uint64_t, MetalQuantTensor> quant_tensors;
     std::unordered_map<uint64_t, MetalBuf> f32_bufs;
     std::unordered_map<uint64_t, MetalBuf> bf16_bufs;
     std::unordered_map<uint64_t, MetalBuf> u32_bufs;
 
+    id<MTLComputeCommandEncoder> begin_enc_locked() noexcept {
+        if (!queue) return nil;
+        if (!pending_cb) {
+            pending_cb = [queue commandBuffer];
+            if (!pending_cb) return nil;
+        }
+        if (!pending_enc) {
+            pending_enc = [pending_cb computeCommandEncoder];
+            if (!pending_enc) {
+                pending_cb = nil;
+                return nil;
+            }
+        }
+        return pending_enc;
+    }
+
+    void flush_locked() noexcept {
+        if (pending_enc) {
+            [pending_enc endEncoding];
+            pending_enc = nil;
+        }
+        if (pending_cb) {
+            [pending_cb commit];
+            last_committed_cb = pending_cb;
+            pending_cb = nil;
+            pending_ops = 0u;
+        }
+    }
+
+    bool finish_locked() noexcept {
+        flush_locked();
+        if (!last_committed_cb) return true;
+        id<MTLCommandBuffer> cb = last_committed_cb;
+        last_committed_cb = nil;
+        [cb waitUntilCompleted];
+        return [cb status] == MTLCommandBufferStatusCompleted;
+    }
+
+    void commit_op_locked() noexcept {
+        ++pending_ops;
+        if (pending_ops >= kMaxBatchedOps) {
+            flush_locked();
+        }
+    }
+
     void release_locked() noexcept {
+        (void)finish_locked();
         quant_tensors.clear();
         f32_bufs.clear();
         bf16_bufs.clear();
@@ -112,6 +183,10 @@ struct MetalCtx {
         p_flash_mla_fp4 = nil;
         p_deltanet_wy = nil;
         p_mxfp4 = nil;
+        p_i2s = nil;
+        p_nvfp4 = nil;
+        p_fp8_block = nil;
+        p_quest_bounds = nil;
         library = nil;
         queue = nil;
         device = nil;
@@ -147,7 +222,9 @@ struct MetalCtx {
 static uint64_t mtl_caps() noexcept {
     return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_UNIFIED_MEMORY | NEXUS_GPU_CAP_U32_BUF |
            NEXUS_GPU_CAP_FLASH_MLA_FP4 | NEXUS_GPU_CAP_DELTANET_WY |
-           NEXUS_GPU_CAP_MXFP4_NATIVE;
+           NEXUS_GPU_CAP_MXFP4_NATIVE | NEXUS_GPU_CAP_I2_S |
+           NEXUS_GPU_CAP_NVFP4 | NEXUS_GPU_CAP_FP8_BLOCK |
+           NEXUS_GPU_CAP_QUEST_KV;
 }
 
 static id<MTLLibrary> load_sibling_metallib(id<MTLDevice> dev) noexcept {
@@ -199,6 +276,10 @@ static int32_t mtl_init(void* raw, uint32_t device_index, uint64_t vram_budget_b
             c->p_flash_mla_fp4 = c->make_pipe("flash_mla_decode_fp4");
             c->p_deltanet_wy = c->make_pipe("deltanet_chunk_wy");
             c->p_mxfp4 = c->make_pipe("mxfp4_gemv");
+            c->p_i2s = c->make_pipe("i2s_gemv_m1");
+            c->p_nvfp4 = c->make_pipe("nvfp4_gemv_m1");
+            c->p_fp8_block = c->make_pipe("fp8_block_gemm");
+            c->p_quest_bounds = c->make_pipe("quest_page_bounds");
         }
         c->device_index = device_index;
         const uint64_t rec_ws = static_cast<uint64_t>([chosen recommendedMaxWorkingSetSize]);
@@ -246,8 +327,22 @@ static int32_t mtl_summary(void* raw, NexusGpuDeviceSummaryC* out) {
 }
 
 static uint64_t mtl_capabilities(void*) { return mtl_caps(); }
-static void mtl_flush(void*) {}
-static void mtl_finish(void*) {}
+static void mtl_flush(void* raw) {
+    auto* c = static_cast<MetalCtx*>(raw);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (c->ready) {
+        @autoreleasepool { c->flush_locked(); }
+    }
+}
+static void mtl_finish(void* raw) {
+    auto* c = static_cast<MetalCtx*>(raw);
+    if (!c) return;
+    std::lock_guard<std::mutex> lk(c->mu);
+    if (c->ready) {
+        @autoreleasepool { (void)c->finish_locked(); }
+    }
+}
 
 static uint64_t mtl_create_any(MetalCtx* c, std::unordered_map<uint64_t, MetalBuf>& m, size_t bytes,
                                const void* init, char* e, uint32_t ec) {
@@ -266,12 +361,6 @@ static uint64_t mtl_create_any(MetalCtx* c, std::unordered_map<uint64_t, MetalBu
     return id;
 }
 
-static inline bool mtl_mul_sz(size_t a, size_t b, size_t& out) noexcept {
-    if (a != 0u && b > (SIZE_MAX / a)) return false;
-    out = a * b;
-    return true;
-}
-
 static uint64_t mtl_create_f32(void* r, size_t n, const float* d, char* e, uint32_t ec) {
     size_t bytes = 0u;
     if (!mtl_mul_sz(n, sizeof(float), bytes)) { set_err(e, ec, "Metal buffer size overflow"); return 0ull; }
@@ -285,6 +374,7 @@ static int32_t mtl_write_f32(void* r, uint64_t id, size_t off, const float* src,
     if (!c->ready || it == c->f32_bufs.end()) return 0;
     const size_t cap = it->second.bytes / sizeof(float);
     if (off > cap || cnt > cap - off) return 0;
+    @autoreleasepool { (void)c->finish_locked(); }
     std::memcpy(static_cast<float*>([it->second.buf contents]) + off, src, cnt * sizeof(float));
     return 1;
 }
@@ -296,6 +386,9 @@ static int32_t mtl_read_f32(void* r, uint64_t id, size_t off, float* dst, size_t
     if (!c->ready || it == c->f32_bufs.end()) return 0;
     const size_t cap = it->second.bytes / sizeof(float);
     if (off > cap || cnt > cap - off) return 0;
+    @autoreleasepool {
+        if (!c->finish_locked()) return 0;
+    }
     std::memcpy(dst, static_cast<const float*>([it->second.buf contents]) + off, cnt * sizeof(float));
     return 1;
 }
@@ -305,6 +398,7 @@ static void mtl_destroy_f32(void* r, uint64_t id) {
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->f32_bufs.find(id);
     if (it == c->f32_bufs.end()) return;
+    @autoreleasepool { (void)c->finish_locked(); }
     c->vram_used = (c->vram_used >= it->second.bytes) ? (c->vram_used - it->second.bytes) : 0ull;
     c->f32_bufs.erase(it);
 }
@@ -322,6 +416,7 @@ static int32_t mtl_write_bf16(void* r, uint64_t id, size_t off, const uint16_t* 
     if (!c->ready || it == c->bf16_bufs.end()) return 0;
     const size_t cap = it->second.bytes / sizeof(uint16_t);
     if (off > cap || cnt > cap - off) return 0;
+    @autoreleasepool { (void)c->finish_locked(); }
     std::memcpy(static_cast<uint16_t*>([it->second.buf contents]) + off, src, cnt * sizeof(uint16_t));
     return 1;
 }
@@ -333,6 +428,9 @@ static int32_t mtl_read_bf16(void* r, uint64_t id, size_t off, uint16_t* dst, si
     if (!c->ready || it == c->bf16_bufs.end()) return 0;
     const size_t cap = it->second.bytes / sizeof(uint16_t);
     if (off > cap || cnt > cap - off) return 0;
+    @autoreleasepool {
+        if (!c->finish_locked()) return 0;
+    }
     std::memcpy(dst, static_cast<const uint16_t*>([it->second.buf contents]) + off, cnt * sizeof(uint16_t));
     return 1;
 }
@@ -342,6 +440,7 @@ static void mtl_destroy_bf16(void* r, uint64_t id) {
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->bf16_bufs.find(id);
     if (it == c->bf16_bufs.end()) return;
+    @autoreleasepool { (void)c->finish_locked(); }
     c->vram_used = (c->vram_used >= it->second.bytes) ? (c->vram_used - it->second.bytes) : 0ull;
     c->bf16_bufs.erase(it);
 }
@@ -359,6 +458,7 @@ static int32_t mtl_write_u32(void* r, uint64_t id, size_t off, const uint32_t* s
     if (!c->ready || it == c->u32_bufs.end()) return 0;
     const size_t cap = it->second.bytes / sizeof(uint32_t);
     if (off > cap || cnt > cap - off) return 0;
+    @autoreleasepool { (void)c->finish_locked(); }
     std::memcpy(static_cast<uint32_t*>([it->second.buf contents]) + off, src, cnt * sizeof(uint32_t));
     return 1;
 }
@@ -368,6 +468,7 @@ static void mtl_destroy_u32(void* r, uint64_t id) {
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->u32_bufs.find(id);
     if (it == c->u32_bufs.end()) return;
+    @autoreleasepool { (void)c->finish_locked(); }
     c->vram_used = (c->vram_used >= it->second.bytes) ? (c->vram_used - it->second.bytes) : 0ull;
     c->u32_bufs.erase(it);
 }
@@ -420,18 +521,18 @@ static void mtl_rm_quant(void* r, uint64_t tid) {
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->quant_tensors.find(tid);
     if (it == c->quant_tensors.end()) return;
+    @autoreleasepool { (void)c->finish_locked(); }
     c->vram_used = (c->vram_used >= it->second.storage.bytes) ? (c->vram_used - it->second.storage.bytes) : 0ull;
     c->quant_tensors.erase(it);
 }
 
-static int32_t mtl_dispatch_gemv(MetalCtx* c, id<MTLComputePipelineState> pso,
-                                 id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
-                                 uint32_t M, uint32_t N, uint32_t K, uint32_t add_to_y) noexcept {
+static int32_t mtl_encode_gemv_async(MetalCtx* c, id<MTLComputePipelineState> pso,
+                                     id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+                                     uint32_t M, uint32_t N, uint32_t K, uint32_t add_to_y) noexcept {
     if (!pso || !c->queue) return 0;
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        if (!cb || !enc) return 0;
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) return 0;
         struct GemvParams { uint32_t M, N, K, add_to_y; } pc{M, N, K, add_to_y};
         [enc setComputePipelineState:pso];
         [enc setBuffer:w offset:0 atIndex:0];
@@ -439,15 +540,34 @@ static int32_t mtl_dispatch_gemv(MetalCtx* c, id<MTLComputePipelineState> pso,
         [enc setBuffer:y offset:0 atIndex:2];
         [enc setBytes:&pc length:sizeof(pc) atIndex:3];
         [enc dispatchThreadgroups:MTLSizeMake(N, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        return ([cb status] == MTLCommandBufferStatusCompleted) ? 1 : 0;
+        c->commit_op_locked();
+        return 1;
+    }
+}
+
+static int32_t mtl_encode_gemv_bias_async(MetalCtx* c, id<MTLComputePipelineState> pso,
+                                          id<MTLBuffer> w, id<MTLBuffer> x, id<MTLBuffer> y,
+                                          id<MTLBuffer> bias, uint32_t M, uint32_t N, uint32_t K,
+                                          uint32_t add_to_y, uint32_t flags) noexcept {
+    if (!pso || !c->queue) return 0;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) return 0;
+        struct QuantGemvBiasParams { uint32_t M, N, K, add_to_y, flags; } pc{M, N, K, add_to_y, flags};
+        [enc setComputePipelineState:pso];
+        [enc setBuffer:w offset:0 atIndex:0];
+        [enc setBuffer:x offset:0 atIndex:1];
+        [enc setBuffer:y offset:0 atIndex:2];
+        [enc setBuffer:bias offset:0 atIndex:3];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:4];
+        [enc dispatchThreadgroups:MTLSizeMake(N, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        c->commit_op_locked();
+        return 1;
     }
 }
 
 static int32_t mtl_lin_quant_dev(void* r, uint64_t tid, uint64_t dx, uint64_t dy,
-                                 uint32_t M, uint32_t N, uint32_t K, uint64_t,
+                                 uint32_t M, uint32_t N, uint32_t K, uint64_t db,
                                  int32_t add_to_y, char* e, uint32_t ec) {
     auto* c = static_cast<MetalCtx*>(r);
     if (!c) return 0;
@@ -459,13 +579,36 @@ static int32_t mtl_lin_quant_dev(void* r, uint64_t tid, uint64_t dx, uint64_t dy
         set_err(e, ec, "Metal linear_quant_dev: missing tensor or buffer");
         return 0;
     }
+    const int32_t qt = it->second.qtype;
+    if (qt == 45 || qt == 46) {
+        id<MTLComputePipelineState> pso = (qt == 45) ? c->p_i2s : c->p_nvfp4;
+        uint32_t flags = 0u;
+        id<MTLBuffer> b_bias = ix->second.buf;
+        if (db != 0ull) {
+            auto ib = c->f32_bufs.find(db);
+            size_t need_b = 0u;
+            if (ib == c->f32_bufs.end() || !mtl_mul_sz(static_cast<size_t>(N), sizeof(float), need_b) || ib->second.bytes < need_b) {
+                set_err(e, ec, "Metal linear_quant_dev: invalid bias buffer");
+                return 0;
+            }
+            b_bias = ib->second.buf;
+            flags = 1u;
+        }
+        if (!mtl_encode_gemv_bias_async(c, pso, it->second.storage.buf, ix->second.buf, iy->second.buf,
+                                        b_bias, M, N, K, add_to_y ? 1u : 0u, flags)) {
+            set_err(e, ec, "Metal linear_quant_dev: pipeline unavailable or dispatch failed");
+            return 0;
+        }
+        c->gemm_calls++;
+        return 1;
+    }
     id<MTLComputePipelineState> pso = nil;
-    if (it->second.qtype == 30) pso = c->p_bf16;
-    else if (it->second.qtype == 12) pso = c->p_q4k;
-    else if (it->second.qtype == 14) pso = c->p_q6k;
-    else if (it->second.qtype == 39) pso = c->p_mxfp4;
-    if (!mtl_dispatch_gemv(c, pso, it->second.storage.buf, ix->second.buf, iy->second.buf,
-                           M, N, K, add_to_y ? 1u : 0u)) {
+    if (qt == 30) pso = c->p_bf16;
+    else if (qt == 12) pso = c->p_q4k;
+    else if (qt == 14) pso = c->p_q6k;
+    else if (qt == 39) pso = c->p_mxfp4;
+    if (!mtl_encode_gemv_async(c, pso, it->second.storage.buf, ix->second.buf, iy->second.buf,
+                               M, N, K, add_to_y ? 1u : 0u)) {
         set_err(e, ec, "Metal linear_quant_dev: pipeline unavailable or dispatch failed");
         return 0;
     }
@@ -497,14 +640,28 @@ static int32_t mtl_lin_quant_host(void* r, uint64_t tid, const float* x, float* 
         set_err(e, ec, "Metal scratch alloc failed");
         return 0;
     }
-    id<MTLComputePipelineState> pso = nil;
-    if (it->second.qtype == 30) pso = c->p_bf16;
-    else if (it->second.qtype == 12) pso = c->p_q4k;
-    else if (it->second.qtype == 14) pso = c->p_q6k;
-    else if (it->second.qtype == 39) pso = c->p_mxfp4;
-    if (!mtl_dispatch_gemv(c, pso, it->second.storage.buf, bx.buf, by.buf, M, N, K, 0u)) {
+    const int32_t qt = it->second.qtype;
+    int32_t enc_ok = 0;
+    if (qt == 45 || qt == 46) {
+        id<MTLComputePipelineState> pso = (qt == 45) ? c->p_i2s : c->p_nvfp4;
+        enc_ok = mtl_encode_gemv_bias_async(c, pso, it->second.storage.buf, bx.buf, by.buf, bx.buf, M, N, K, 0u, 0u);
+    } else {
+        id<MTLComputePipelineState> pso = nil;
+        if (qt == 30) pso = c->p_bf16;
+        else if (qt == 12) pso = c->p_q4k;
+        else if (qt == 14) pso = c->p_q6k;
+        else if (qt == 39) pso = c->p_mxfp4;
+        enc_ok = mtl_encode_gemv_async(c, pso, it->second.storage.buf, bx.buf, by.buf, M, N, K, 0u);
+    }
+    if (!enc_ok) {
         set_err(e, ec, "Metal linear_quant_host: pipeline unavailable or dispatch failed");
         return 0;
+    }
+    @autoreleasepool {
+        if (!c->finish_locked()) {
+            set_err(e, ec, "Metal linear_quant_host: command buffer execution failed");
+            return 0;
+        }
     }
     std::memcpy(y, [by.buf contents], y_bytes);
     c->gemm_calls++;
@@ -552,8 +709,8 @@ static int32_t mtl_flash_mla_decode_fp4(void* r, uint64_t d_q_nope, uint64_t d_q
         uint32_t flags;
     } pc{M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, stride, scale, flags};
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) { set_err(e, ec, "Metal flash_mla_decode_fp4: command encoder failed"); return 0; }
         [enc setComputePipelineState:c->p_flash_mla_fp4];
         [enc setBuffer:iqn->second.buf offset:0 atIndex:0];
         [enc setBuffer:b_qp offset:0 atIndex:1];
@@ -565,10 +722,8 @@ static int32_t mtl_flash_mla_decode_fp4(void* r, uint64_t d_q_nope, uint64_t d_q
         [enc setBuffer:iout->second.buf offset:0 atIndex:7];
         [enc setBytes:&pc length:sizeof(pc) atIndex:8];
         [enc dispatchThreadgroups:MTLSizeMake(n_heads, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        return ([cb status] == MTLCommandBufferStatusCompleted) ? 1 : 0;
+        c->commit_op_locked();
+        return 1;
     }
 }
 
@@ -598,8 +753,8 @@ static int32_t mtl_deltanet_chunk_wy(void* r, uint64_t d_q, uint64_t d_k, uint64
     }
     struct Params { uint32_t M, nqk, nv, dk, dv, chunk_size; } pc{M, nqk, nv, dk, dv, chunk_size};
     @autoreleasepool {
-        id<MTLCommandBuffer> cb = [c->queue commandBuffer];
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) { set_err(e, ec, "Metal deltanet_chunk_wy: command encoder failed"); return 0; }
         [enc setComputePipelineState:c->p_deltanet_wy];
         [enc setBuffer:iq->second.buf offset:0 atIndex:0];
         [enc setBuffer:ik->second.buf offset:0 atIndex:1];
@@ -610,10 +765,8 @@ static int32_t mtl_deltanet_chunk_wy(void* r, uint64_t d_q, uint64_t d_k, uint64
         [enc setBuffer:io->second.buf offset:0 atIndex:6];
         [enc setBytes:&pc length:sizeof(pc) atIndex:7];
         [enc dispatchThreadgroups:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
-        return ([cb status] == MTLCommandBufferStatusCompleted) ? 1 : 0;
+        c->commit_op_locked();
+        return 1;
     }
 }
 
@@ -635,20 +788,246 @@ static int32_t mtl_mxfp4_gemv_m1(void* r, uint64_t d_w_mxfp4, uint64_t d_x,
         set_err(e, ec, "Metal mxfp4_gemv_m1: pipeline or buffer missing");
         return 0;
     }
-    if (!mtl_dispatch_gemv(c, c->p_mxfp4, iw->second.buf, ix->second.buf, iy->second.buf,
-                           1u, N, K, add_to_y ? 1u : 0u)) {
+    if (!mtl_encode_gemv_async(c, c->p_mxfp4, iw->second.buf, ix->second.buf, iy->second.buf,
+                               1u, N, K, add_to_y ? 1u : 0u)) {
         set_err(e, ec, "Metal mxfp4_gemv_m1: dispatch failed");
         return 0;
     }
     if (d_bias_or_zero != 0ull && c->f32_bufs.count(d_bias_or_zero) != 0u) {
         const MetalBuf& bb = c->f32_bufs[d_bias_or_zero];
-        if (bb.bytes >= static_cast<size_t>(N) * sizeof(float)) {
+        size_t need_b = 0u;
+        if (mtl_mul_sz(static_cast<size_t>(N), sizeof(float), need_b) && bb.bytes >= need_b) {
+            @autoreleasepool {
+                if (!c->finish_locked()) {
+                    set_err(e, ec, "Metal mxfp4_gemv_m1: command buffer failed before bias add");
+                    return 0;
+                }
+            }
             const auto* bp = static_cast<const float*>([bb.buf contents]);
             auto* yp = static_cast<float*>([iy->second.buf contents]);
             for (uint32_t i = 0u; i < N; ++i) yp[i] += bp[i];
         }
     }
     c->gemm_calls++;
+    return 1;
+}
+
+static int32_t mtl_i2s_gemv_m1(void* r, uint64_t d_w_i2s, uint64_t d_x,
+                               uint64_t d_y, uint32_t N, uint32_t K,
+                               uint64_t d_bias_or_zero, int32_t add_to_y,
+                               char* e, uint32_t ec) {
+    auto* c = static_cast<MetalCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 127u) != 0u) {
+        set_err(e, ec, "Metal i2s_gemv_m1: invalid args");
+        return 0;
+    }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!mtl_mul_sz(static_cast<size_t>(N), static_cast<size_t>(K >> 7u) * 36u, need_w) ||
+        !mtl_mul_sz(static_cast<size_t>(K), sizeof(float), need_x) ||
+        !mtl_mul_sz(static_cast<size_t>(N), sizeof(float), need_y)) {
+        set_err(e, ec, "Metal i2s_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_i2s);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->p_i2s || iw == c->u32_bufs.end() ||
+        ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "Metal i2s_gemv_m1: pipeline or buffer missing");
+        return 0;
+    }
+    if (iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "Metal i2s_gemv_m1: buffer too small");
+        return 0;
+    }
+    uint32_t flags = 0u;
+    id<MTLBuffer> b_bias = ix->second.buf;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "Metal i2s_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        b_bias = ib->second.buf;
+        flags = 1u;
+    }
+    if (!mtl_encode_gemv_bias_async(c, c->p_i2s, iw->second.buf, ix->second.buf, iy->second.buf,
+                                    b_bias, 1u, N, K, add_to_y ? 1u : 0u, flags)) {
+        set_err(e, ec, "Metal i2s_gemv_m1: dispatch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+}
+
+static int32_t mtl_nvfp4_gemv_m1(void* r, uint64_t d_w_nvfp4, uint64_t d_x,
+                                 uint64_t d_y, uint32_t N, uint32_t K,
+                                 uint64_t d_bias_or_zero, int32_t add_to_y,
+                                 char* e, uint32_t ec) {
+    auto* c = static_cast<MetalCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 15u) != 0u) {
+        set_err(e, ec, "Metal nvfp4_gemv_m1: invalid args");
+        return 0;
+    }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!mtl_mul_sz(static_cast<size_t>(N), static_cast<size_t>(K >> 4u) * 9u, need_w) ||
+        !mtl_mul_sz(static_cast<size_t>(K), sizeof(float), need_x) ||
+        !mtl_mul_sz(static_cast<size_t>(N), sizeof(float), need_y)) {
+        set_err(e, ec, "Metal nvfp4_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_nvfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->p_nvfp4 || iw == c->u32_bufs.end() ||
+        ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "Metal nvfp4_gemv_m1: pipeline or buffer missing");
+        return 0;
+    }
+    if (iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "Metal nvfp4_gemv_m1: buffer too small");
+        return 0;
+    }
+    uint32_t flags = 0u;
+    id<MTLBuffer> b_bias = ix->second.buf;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "Metal nvfp4_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        b_bias = ib->second.buf;
+        flags = 1u;
+    }
+    if (!mtl_encode_gemv_bias_async(c, c->p_nvfp4, iw->second.buf, ix->second.buf, iy->second.buf,
+                                    b_bias, 1u, N, K, add_to_y ? 1u : 0u, flags)) {
+        set_err(e, ec, "Metal nvfp4_gemv_m1: dispatch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+}
+
+static int32_t mtl_fp8_block_gemm(void* r, uint64_t d_w_fp8, uint64_t d_scales,
+                                  uint64_t d_x, uint64_t d_y,
+                                  uint32_t M, uint32_t N, uint32_t K,
+                                  uint32_t block_r, uint32_t block_c,
+                                  uint64_t d_bias_or_zero, int32_t add_to_y,
+                                  char* e, uint32_t ec) {
+    auto* c = static_cast<MetalCtx*>(r);
+    if (!c || M == 0u || N == 0u || K == 0u) {
+        set_err(e, ec, "Metal fp8_block_gemm: invalid args");
+        return 0;
+    }
+    const uint32_t br = (block_r == 0u) ? 128u : block_r;
+    const uint32_t bc = (block_c == 0u) ? 128u : block_c;
+    const size_t sc_r = (static_cast<size_t>(N) + br - 1u) / br;
+    const size_t sc_c = (static_cast<size_t>(K) + bc - 1u) / bc;
+    size_t need_w = 0u, sc_elems = 0u, need_sc = 0u, x_elems = 0u, need_x = 0u, y_elems = 0u, need_y = 0u, need_b = 0u;
+    if (!mtl_mul_sz(static_cast<size_t>(N), static_cast<size_t>(K), need_w) ||
+        !mtl_mul_sz(sc_r, sc_c, sc_elems) ||
+        !mtl_mul_sz(sc_elems, sizeof(float), need_sc) ||
+        !mtl_mul_sz(static_cast<size_t>(M), static_cast<size_t>(K), x_elems) ||
+        !mtl_mul_sz(x_elems, sizeof(float), need_x) ||
+        !mtl_mul_sz(static_cast<size_t>(M), static_cast<size_t>(N), y_elems) ||
+        !mtl_mul_sz(y_elems, sizeof(float), need_y) ||
+        !mtl_mul_sz(static_cast<size_t>(N), sizeof(float), need_b)) {
+        set_err(e, ec, "Metal fp8_block_gemm: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_fp8);
+    auto is = c->f32_bufs.find(d_scales);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->p_fp8_block || iw == c->u32_bufs.end() ||
+        is == c->f32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "Metal fp8_block_gemm: pipeline or buffer missing");
+        return 0;
+    }
+    if (iw->second.bytes < need_w || is->second.bytes < need_sc ||
+        ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "Metal fp8_block_gemm: buffer too small");
+        return 0;
+    }
+    uint32_t flags = 0u;
+    id<MTLBuffer> b_bias = ix->second.buf;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_b) {
+            set_err(e, ec, "Metal fp8_block_gemm: invalid bias buffer");
+            return 0;
+        }
+        b_bias = ib->second.buf;
+        flags = 1u;
+    }
+    struct Fp8BlockGemmParams {
+        uint32_t M, N, K, block_r, block_c, add_to_y, flags;
+    } pc{M, N, K, br, bc, add_to_y ? 1u : 0u, flags};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) { set_err(e, ec, "Metal fp8_block_gemm: command encoder failed"); return 0; }
+        [enc setComputePipelineState:c->p_fp8_block];
+        [enc setBuffer:iw->second.buf offset:0 atIndex:0];
+        [enc setBuffer:is->second.buf offset:0 atIndex:1];
+        [enc setBuffer:ix->second.buf offset:0 atIndex:2];
+        [enc setBuffer:iy->second.buf offset:0 atIndex:3];
+        [enc setBuffer:b_bias offset:0 atIndex:4];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(N, M, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        c->commit_op_locked();
+    }
+    c->gemm_calls++;
+    return 1;
+}
+
+static int32_t mtl_quest_page_bounds(void* r, uint64_t d_k_pages,
+                                     uint64_t d_out_k_min, uint64_t d_out_k_max,
+                                     uint32_t num_pages, uint32_t page_size, uint32_t head_dim,
+                                     char* e, uint32_t ec) {
+    auto* c = static_cast<MetalCtx*>(r);
+    if (!c || num_pages == 0u || page_size == 0u || head_dim == 0u) {
+        set_err(e, ec, "Metal quest_page_bounds: invalid args");
+        return 0;
+    }
+    size_t pd = 0u, k_elems = 0u, need_k = 0u, need_out = 0u;
+    if (!mtl_mul_sz(static_cast<size_t>(num_pages), static_cast<size_t>(head_dim), pd) ||
+        !mtl_mul_sz(pd, static_cast<size_t>(page_size), k_elems) ||
+        !mtl_mul_sz(k_elems, sizeof(float), need_k) ||
+        !mtl_mul_sz(pd, sizeof(float), need_out)) {
+        set_err(e, ec, "Metal quest_page_bounds: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ik = c->f32_bufs.find(d_k_pages);
+    auto imn = c->f32_bufs.find(d_out_k_min);
+    auto imx = c->f32_bufs.find(d_out_k_max);
+    if (!c->ready || !c->p_quest_bounds || ik == c->f32_bufs.end() ||
+        imn == c->f32_bufs.end() || imx == c->f32_bufs.end()) {
+        set_err(e, ec, "Metal quest_page_bounds: pipeline or buffer missing");
+        return 0;
+    }
+    if (ik->second.bytes < need_k || imn->second.bytes < need_out || imx->second.bytes < need_out) {
+        set_err(e, ec, "Metal quest_page_bounds: buffer too small");
+        return 0;
+    }
+    struct QuestBoundsParams {
+        uint32_t num_pages, page_size, head_dim, flags;
+    } pc{num_pages, page_size, head_dim, 0u};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> enc = c->begin_enc_locked();
+        if (!enc) { set_err(e, ec, "Metal quest_page_bounds: command encoder failed"); return 0; }
+        [enc setComputePipelineState:c->p_quest_bounds];
+        [enc setBuffer:ik->second.buf offset:0 atIndex:0];
+        [enc setBuffer:imn->second.buf offset:0 atIndex:1];
+        [enc setBuffer:imx->second.buf offset:0 atIndex:2];
+        [enc setBytes:&pc length:sizeof(pc) atIndex:3];
+        const NSUInteger gx = static_cast<NSUInteger>((head_dim + 63u) / 64u);
+        [enc dispatchThreadgroups:MTLSizeMake(gx, num_pages, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        c->commit_op_locked();
+    }
     return 1;
 }
 
@@ -746,6 +1125,26 @@ static int32_t mtl_deltanet_chunk_wy(void*, uint64_t, uint64_t, uint64_t, uint64
 }
 static int32_t mtl_mxfp4_gemv_m1(void*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, int32_t,
                                  char* e, uint32_t ec) {
+    set_err(e, ec, "Metal backend is only available on Apple platforms");
+    return 0;
+}
+static int32_t mtl_i2s_gemv_m1(void*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, int32_t,
+                               char* e, uint32_t ec) {
+    set_err(e, ec, "Metal backend is only available on Apple platforms");
+    return 0;
+}
+static int32_t mtl_nvfp4_gemv_m1(void*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint64_t, int32_t,
+                                 char* e, uint32_t ec) {
+    set_err(e, ec, "Metal backend is only available on Apple platforms");
+    return 0;
+}
+static int32_t mtl_fp8_block_gemm(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                                  uint32_t, uint32_t, uint64_t, int32_t, char* e, uint32_t ec) {
+    set_err(e, ec, "Metal backend is only available on Apple platforms");
+    return 0;
+}
+static int32_t mtl_quest_page_bounds(void*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t,
+                                     char* e, uint32_t ec) {
     set_err(e, ec, "Metal backend is only available on Apple platforms");
     return 0;
 }
@@ -852,6 +1251,10 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.flash_mla_decode_fp4 = mtl_flash_mla_decode_fp4;
     vt3.deltanet_chunk_wy = mtl_deltanet_chunk_wy;
     vt3.mxfp4_gemv_m1 = mtl_mxfp4_gemv_m1;
+    vt3.i2s_gemv_m1 = mtl_i2s_gemv_m1;
+    vt3.nvfp4_gemv_m1 = mtl_nvfp4_gemv_m1;
+    vt3.fp8_block_gemm = mtl_fp8_block_gemm;
+    vt3.quest_page_bounds = mtl_quest_page_bounds;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

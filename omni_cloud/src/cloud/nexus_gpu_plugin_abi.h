@@ -1,13 +1,22 @@
 #pragma once
 
-/* Pure-C GPU Backend Plugin ABI v2/v3 for NEXUS v42.0 OMEGA.
+/* Pure-C GPU Backend Plugin ABI v2/v3/v4/v4.1 for NEXUS v61.0 OMNIPOTENCE.
  *
  * Strictly C-linkage POD structs and function pointers (zero C++ ABI / STL across DLL boundaries).
- * Plugins export (v3 preferred, v2 legacy fallback):
+ * Plugins export (v3 preferred, v2 legacy fallback; v4.0/v4.1 hooks append-only on VTableV3):
  *   int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);
  *   void    nexus_gpu_plugin_destroy_v3(void* ctx);
  *   int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx);
  *   void    nexus_gpu_plugin_destroy_v2(void* ctx);
+ *
+ * V4.1 quantization & sparse KV contracts:
+ *   - MXFP4 (qtype 39): 17 B / 32 (byte 0 UE8M0, bytes 1..16 interleaved E2M1 nibbles).
+ *   - FlashMLA FP4 plugin ABI: strictly 17 B / 32 OCP MXFP4 (interleaved nibbles).
+ *   - I2_S  (qtype 45): 36 B / 128 (bytes 0..31 packed 2-bit ternary MSB-first {00:0,01:+1,10:-1,11:0},
+ *                       bytes 32..35 little-endian FP32 scale).
+ *   - NVFP4 (qtype 46): 9 B / 16 (bytes 0..7 interleaved E2M1 nibbles lo->2j/hi->2j+1,
+ *                       byte 8 FP8 E4M3FN scale with NaN->0.0).
+ *   - FP8_E4M3 (qtype 38): raw E4M3FN [N, K] + FP32 scales [ceil(N/block_r), ceil(K/block_c)].
  */
 
 #include <stddef.h>
@@ -17,9 +26,24 @@
 extern "C" {
 #endif
 
-#define NEXUS_GPU_PLUGIN_ABI_VERSION_V2 2u
-#define NEXUS_GPU_PLUGIN_ABI_VERSION_V3 3u
-#define NEXUS_GPU_PLUGIN_ABI_VERSION_V4 4u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V2   2u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V3   3u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V4   4u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V4_1 0x00040001u
+#define NEXUS_GPU_PLUGIN_ABI_MINOR_V4_1   1u
+
+#ifndef NEXUS_QTYPE_FP8_E4M3
+#define NEXUS_QTYPE_FP8_E4M3 38
+#endif
+#ifndef NEXUS_QTYPE_MXFP4
+#define NEXUS_QTYPE_MXFP4 39
+#endif
+#ifndef NEXUS_QTYPE_I2_S
+#define NEXUS_QTYPE_I2_S 45
+#endif
+#ifndef NEXUS_QTYPE_NVFP4
+#define NEXUS_QTYPE_NVFP4 46
+#endif
 
 /* Capability bitmask flags returned by capabilities(). */
 #define NEXUS_GPU_CAP_QUANT       (1ull << 0)
@@ -63,6 +87,14 @@ extern "C" {
 #define NEXUS_GPU_CAP_DELTANET_WY            (1ull << 38)
 #define NEXUS_GPU_CAP_TREE_SPEC_VERIFY       (1ull << 39)
 #define NEXUS_GPU_CAP_MXFP4_NATIVE           (1ull << 40)
+#define NEXUS_GPU_CAP_DP4A                   (1ull << 41)
+#define NEXUS_GPU_CAP_WMMA                   (1ull << 42)
+#define NEXUS_GPU_CAP_GRAPHS                 (1ull << 43)
+#define NEXUS_GPU_CAP_I2_S                   (1ull << 44)
+#define NEXUS_GPU_CAP_NVFP4                  (1ull << 45)
+#define NEXUS_GPU_CAP_FP8_BLOCK              (1ull << 46)
+#define NEXUS_GPU_CAP_QUEST_KV               (1ull << 47)
+#define NEXUS_GPU_CAP_BATCH_GQA              (1ull << 48)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;
@@ -398,6 +430,38 @@ typedef struct NexusGpuPluginVTableV3 {
                               uint64_t d_y_f32, uint32_t M, uint32_t K, uint32_t N,
                               uint32_t rank, float scale,
                               char* err_buf, uint32_t err_cap);
+
+    /* Optional v4.1 OMNIPOTENCE append-only hooks (preserve V2/V3/V3.1/V4.0 prefix; check v3_struct_size before calling).
+     *   - i2s_gemv_m1: ternary I2_S (qtype 45, 36 B / 128) M=1 GEMV with optional bias & add_to_y.
+     *   - nvfp4_gemv_m1: NVFP4 (qtype 46, 9 B / 16) M=1 GEMV with optional bias & add_to_y.
+     *   - fp8_block_gemm: block-scaled FP8 E4M3FN (qtype 38) GEMM (block_r/block_c == 0 -> 128).
+     *   - quest_page_bounds: k_pages [num_pages, page_size, head_dim] -> k_min/k_max [num_pages, head_dim].
+     *   - batch_gqa_attend: optional multi-sequence batched GQA attention (NULL when unsupported).
+     *   - graph_cache_clear: optional CUDA/HIP graph cache invalidation (returns evicted count). */
+    int32_t (*i2s_gemv_m1)(void* ctx, uint64_t d_w_i2s_u32, uint64_t d_x_f32,
+                           uint64_t d_y_f32, uint32_t N, uint32_t K,
+                           uint64_t d_bias_or_zero, int32_t add_to_y,
+                           char* err_buf, uint32_t err_cap);
+    int32_t (*nvfp4_gemv_m1)(void* ctx, uint64_t d_w_nvfp4_u32, uint64_t d_x_f32,
+                             uint64_t d_y_f32, uint32_t N, uint32_t K,
+                             uint64_t d_bias_or_zero, int32_t add_to_y,
+                             char* err_buf, uint32_t err_cap);
+    int32_t (*fp8_block_gemm)(void* ctx, uint64_t d_w_fp8_u32, uint64_t d_block_scales_f32,
+                              uint64_t d_x_f32, uint64_t d_y_f32,
+                              uint32_t M, uint32_t N, uint32_t K,
+                              uint32_t block_r, uint32_t block_c,
+                              uint64_t d_bias_or_zero, int32_t add_to_y,
+                              char* err_buf, uint32_t err_cap);
+    int32_t (*quest_page_bounds)(void* ctx, uint64_t d_k_pages_f32,
+                                 uint64_t d_out_k_min_f32, uint64_t d_out_k_max_f32,
+                                 uint32_t num_pages, uint32_t page_size, uint32_t head_dim,
+                                 char* err_buf, uint32_t err_cap);
+    int32_t (*batch_gqa_attend)(void* ctx, uint64_t d_q_f32, uint64_t d_k_caches_u32,
+                                uint64_t d_v_caches_u32, uint64_t d_seq_lens_u32,
+                                uint64_t d_out_f32, uint32_t batch_size, uint32_t max_seq_len,
+                                uint32_t n_q_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                float inv_sqrt_d, char* err_buf, uint32_t err_cap);
+    int32_t (*graph_cache_clear)(void* ctx);
 } NexusGpuPluginVTableV3;
 
 typedef int32_t (*PfnNexusGpuPluginQueryV3)(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);

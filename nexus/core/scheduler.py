@@ -1,9 +1,10 @@
-"""NEXUS v60.0 ABSOLUTE — Continuous Batching Scheduler & Resumable Prefill Checkpointer.
+"""NEXUS v61.0 OMNIPOTENCE — Continuous Batching Scheduler & Resumable Prefill Checkpointer.
 
 Provides:
 - `ContinuousBatchScheduler`: thread-safe continuous batching up to
-  `max_batch_size=16` with shared Radix KV page refcounting and fair
-  preemption/aging so long or low-priority requests never starve or OOM.
+  `max_batch_size=16` with shared Radix KV page refcounting, fair
+  preemption/aging, and optional native `step_batch` weight-read amortization
+  (with seamless Python fallback when the native export is absent or disabled).
 - `ResumablePrefillCheckpointer`: atomic (`.tmp` + `fsync` + `os.replace`)
   disk/vault prefix checkpointing at a 4,096-token default interval with
   CRC32 integrity verification and sub-50ms metadata-only resume lookup.
@@ -102,12 +103,16 @@ class ContinuousBatchScheduler:
         page_size: int = _DEFAULT_PAGE_SIZE,
         aging_factor: float = 0.5,
         aging_preempt_threshold: float = 4.0,
+        native_runtime: Any = None,
+        use_native_step_batch: bool = True,
     ) -> None:
         self.max_batch_size = max(1, int(max_batch_size))
         self.total_kv_pages = max(1, int(total_kv_pages))
         self.page_size = max(1, int(page_size))
         self.aging_factor = max(0.0, float(aging_factor))
         self.aging_preempt_threshold = max(0.0, float(aging_preempt_threshold))
+        self.native_runtime = native_runtime
+        self.use_native_step_batch = bool(use_native_step_batch)
 
         self._lock = threading.RLock()
         self._tick: int = 0
@@ -116,6 +121,9 @@ class ContinuousBatchScheduler:
         self._waiting: dict[str, ScheduledSequence] = {}
         # Radix KV page table: page_key -> refcount (>= 1 while allocated)
         self._page_refs: dict[str, int] = {}
+        # Native step_batch slot table: slot_id (0..15) <-> seq_id
+        self._slot_to_seq: dict[int, str] = {}
+        self._seq_to_slot: dict[str, int] = {}
 
         # Counters
         self._submitted_total: int = 0
@@ -127,6 +135,10 @@ class ContinuousBatchScheduler:
         self._prefix_tokens_reused_total: int = 0
         self._wait_ticks_completed: int = 0
         self._admitted_total: int = 0
+        self._native_batch_steps_total: int = 0
+        self._fallback_batch_steps_total: int = 0
+        self._batch_tokens_total: int = 0
+        self._batch_weight_reads_saved_total: int = 0
 
     def _effective_priority(self, seq: ScheduledSequence) -> float:
         return float(seq.priority) + float(seq.age_ticks) * self.aging_factor
@@ -169,8 +181,31 @@ class ContinuousBatchScheduler:
                 victim_score = eff
         return victim
 
+    def _alloc_slot_locked(self, seq_id: str) -> Optional[int]:
+        if seq_id in self._seq_to_slot:
+            return self._seq_to_slot[seq_id]
+        cap = min(16, self.max_batch_size)
+        for slot in range(cap):
+            if slot not in self._slot_to_seq:
+                self._slot_to_seq[slot] = seq_id
+                self._seq_to_slot[seq_id] = slot
+                return slot
+        return None
+
+    def _free_slot_locked(self, seq_id: str) -> None:
+        slot = self._seq_to_slot.pop(seq_id, None)
+        if slot is not None:
+            self._slot_to_seq.pop(slot, None)
+            rt = self.native_runtime
+            if rt is not None and callable(getattr(rt, "reset_slot", None)):
+                try:
+                    rt.reset_slot(slot)
+                except Exception:
+                    pass
+
     def _preempt_locked(self, victim: ScheduledSequence) -> None:
         self._running.pop(victim.seq_id, None)
+        self._free_slot_locked(victim.seq_id)
         self._release_pages(victim.page_keys)
         victim.state = "preempted"
         victim.preempt_count += 1
@@ -282,18 +317,135 @@ class ContinuousBatchScheduler:
         """Alias for `step(advance_generated=0)`."""
         return self.step(advance_generated=0)
 
+    def step_batch(
+        self,
+        token_ids_by_seq: Optional[Mapping[str, int]] = None,
+        *,
+        vocab_size: int = 0,
+        step_fn: Any = None,
+    ) -> dict[str, Any]:
+        """Execute one continuous-batch decode step across active slots (B=1..16).
+
+        Dispatches a single native `step_batch(slot_ids, token_ids, out_logits_bv)`
+        call when `native_runtime` exposes it and `use_native_step_batch` is True,
+        amortizing weight reads across all active sequences. Falls back cleanly to
+        `step_fn` or Python slot tracking when the native export is absent/disabled.
+        """
+        import numpy as _np
+
+        with self._lock:
+            active = self.step(advance_generated=0)
+            if not active:
+                return {
+                    "ok": True,
+                    "mode": "empty",
+                    "batch_size": 0,
+                    "slot_ids": [],
+                    "seq_ids": [],
+                    "weight_reads_saved": 0,
+                    "logits": None,
+                }
+            batch = active[: min(16, self.max_batch_size)]
+            slot_ids: list[int] = []
+            seq_ids: list[str] = []
+            token_ids: list[int] = []
+            for seq in batch:
+                slot = self._alloc_slot_locked(seq.seq_id)
+                if slot is None:
+                    continue
+                if token_ids_by_seq is not None and seq.seq_id in token_ids_by_seq:
+                    tid = int(token_ids_by_seq[seq.seq_id])
+                elif seq.prompt_tokens:
+                    tid = int(seq.prompt_tokens[-1])
+                else:
+                    tid = 0
+                slot_ids.append(slot)
+                seq_ids.append(seq.seq_id)
+                token_ids.append(tid)
+
+            b = len(slot_ids)
+            if b == 0:
+                return {
+                    "ok": True,
+                    "mode": "empty",
+                    "batch_size": 0,
+                    "slot_ids": [],
+                    "seq_ids": [],
+                    "weight_reads_saved": 0,
+                    "logits": None,
+                }
+
+            eff_v = int(vocab_size)
+            rt = self.native_runtime
+            if eff_v <= 0 and rt is not None:
+                eff_v = int(getattr(rt, "_vocab_size", 0) or 0)
+            logits_out: Any = None
+            mode = "python_fallback"
+
+            if self.use_native_step_batch and rt is not None and callable(getattr(rt, "step_batch", None)) and eff_v > 0:
+                slots_arr = _np.asarray(slot_ids, dtype=_np.uint32)
+                toks_arr = _np.asarray(token_ids, dtype=_np.int32)
+                out_buf = _np.empty((b, eff_v), dtype=_np.float32)
+                rc = rt.step_batch(slots_arr, toks_arr, out_buf)
+                if rc == 0:
+                    logits_out = out_buf
+                    mode = "native_step_batch"
+                    self._native_batch_steps_total += 1
+                else:
+                    self._fallback_batch_steps_total += 1
+            else:
+                self._fallback_batch_steps_total += 1
+
+            if mode != "native_step_batch" and callable(step_fn):
+                res_list = step_fn(seq_ids, slot_ids, token_ids)
+                if res_list is not None:
+                    logits_out = res_list
+
+            reads_saved = max(0, b - 1)
+            self._batch_tokens_total += b
+            self._batch_weight_reads_saved_total += reads_saved
+
+            done_ids: list[str] = []
+            for sid in seq_ids:
+                seq_obj = self._running.get(sid)
+                if seq_obj is not None:
+                    seq_obj.generated_tokens += 1
+                    seq_obj.last_scheduled_tick = self._tick
+                    if seq_obj.generated_tokens >= seq_obj.max_new_tokens:
+                        done_ids.append(sid)
+            for sid in done_ids:
+                self.finish(sid)
+
+            return {
+                "ok": True,
+                "mode": mode,
+                "batch_size": b,
+                "slot_ids": slot_ids,
+                "seq_ids": seq_ids,
+                "token_ids": token_ids,
+                "weight_reads_saved": reads_saved,
+                "logits": logits_out,
+            }
+
+    def attach_native_runtime(self, native_runtime: Any) -> None:
+        """Bind or replace the native runtime handle used by `step_batch`."""
+        with self._lock:
+            self.native_runtime = native_runtime
+
     def finish(self, seq_id: str) -> bool:
         """Mark sequence finished and decrement all shared Radix KV page refcounts."""
         sid = str(seq_id)
         with self._lock:
             seq = self._running.pop(sid, None)
             if seq is not None:
+                self._free_slot_locked(sid)
                 self._release_pages(seq.page_keys)
                 seq.state = "finished"
                 self._completed_total += 1
                 return True
             seq = self._waiting.pop(sid, None)
             if seq is not None:
+                self._free_slot_locked(sid)
                 seq.state = "finished"
                 self._completed_total += 1
                 return True
@@ -305,12 +457,14 @@ class ContinuousBatchScheduler:
         with self._lock:
             seq = self._running.pop(sid, None)
             if seq is not None:
+                self._free_slot_locked(sid)
                 self._release_pages(seq.page_keys)
                 seq.state = "cancelled"
                 self._cancelled_total += 1
                 return True
             seq = self._waiting.pop(sid, None)
             if seq is not None:
+                self._free_slot_locked(sid)
                 seq.state = "cancelled"
                 self._cancelled_total += 1
                 return True
@@ -361,6 +515,16 @@ class ContinuousBatchScheduler:
                 "cancelled_total": int(self._cancelled_total),
                 "preemptions_total": int(self._preemptions_total),
                 "avg_wait_ticks": round(avg_wait, 4),
+                "native_step_batch_bound": bool(
+                    self.use_native_step_batch
+                    and self.native_runtime is not None
+                    and callable(getattr(self.native_runtime, "step_batch", None))
+                ),
+                "native_batch_steps_total": int(self._native_batch_steps_total),
+                "fallback_batch_steps_total": int(self._fallback_batch_steps_total),
+                "batch_tokens_total": int(self._batch_tokens_total),
+                "batch_weight_reads_saved_total": int(self._batch_weight_reads_saved_total),
+                "active_slots": int(len(self._slot_to_seq)),
             }
 
 

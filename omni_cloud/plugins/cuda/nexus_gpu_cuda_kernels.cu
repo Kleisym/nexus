@@ -1,15 +1,21 @@
-// NEXUS v60.0 ABSOLUTE Portable CUDA / AMD HIP-ROCm compute kernels.
-// Full 20/20 weight format parity (including OCP MXFP4 qtype 39):
+// NEXUS v61.0 OMNIPOTENCE Portable CUDA / AMD HIP-ROCm compute kernels.
+// Full 22/22 weight format parity (including FP8_E4M3 block-GEMM 38, OCP MXFP4 39, I2_S 45, NVFP4 46):
 //   F16 (1), Q4_0 (2), Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14),
 //   IQ2_XXS (16), IQ1_S (19), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29),
-//   BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43).
-// Includes FWHT-32 rotation, warp-cooperative GEMV (M<=8), shared-mem tiled GEMM (M>=9),
-// fused SwiGLU/GeGLU + down-projection, online softmax GQA/MLA attention, and NaN-safe argmax.
+//   BF16 (30), FP8_E4M3 (38), MXFP4 (39), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43),
+//   I2_S (45), NVFP4 (46).
+// Includes guarded __dp4a (sm_61+) and WMMA 16x16x16 Tensor Core (sm_80+) paths, FWHT-32 rotation,
+// warp-cooperative GEMV (M<=8), shared-mem tiled GEMM (M>=9), fused SwiGLU/GeGLU + down-projection,
+// online softmax GQA/MLA attention, Quest KV page bounds, and NaN-safe argmax.
 
 #include "nexus_cuda_hip_compat.hpp"
 #include "nexus_gpu_cuda_kernels.hpp"
 #include "kernels/nexus_iq_tables.hpp"
 #include "kernels/nexus_nxq_tables.hpp"
+
+#if NEXUS_CUDA_WMMA_AVAILABLE
+#include <mma.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -54,6 +60,8 @@ static inline bool cu_quant_valid_host(int32_t qtype, uint32_t cols) noexcept {
         case 1:
         case 30:
             return true;
+        case 46:
+            return (cols % 16u) == 0u;
         case 2:
         case 8:
         case 20:
@@ -62,6 +70,8 @@ static inline bool cu_quant_valid_host(int32_t qtype, uint32_t cols) noexcept {
         case 41:
         case 43:
             return (cols % 32u) == 0u;
+        case 45:
+            return (cols % 128u) == 0u;
         case 10:
         case 11:
         case 12:
@@ -270,6 +280,9 @@ __device__ __forceinline__ size_t cu_quant_row_bytes_dev(int32_t qtype, uint32_t
         case 22: return static_cast<size_t>(K / 256u) * 82u;
         case 23: return static_cast<size_t>(K / 256u) * 136u;
         case 29: return static_cast<size_t>(K / 256u) * 56u;
+        case 39: return static_cast<size_t>(K / 32u) * 17u;
+        case 45: return static_cast<size_t>(K / 128u) * 36u;
+        case 46: return static_cast<size_t>(K / 16u) * 9u;
         default: return 0u;
     }
 }
@@ -293,6 +306,35 @@ __device__ __forceinline__ float cu_dot_block32(int32_t qtype, const uint8_t* bp
         return d * blk;
     }
     if (qtype == 8) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 610) && (!defined(NEXUS_USE_HIP) || !NEXUS_USE_HIP)
+        float amax = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) amax = fmaxf(amax, fabsf(x32[j]));
+        if (amax == 0.0f) return 0.0f;
+        if (isfinite(amax)) {
+            const float x_scale = amax / 127.0f;
+            const float inv_xs = 127.0f / amax;
+            const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
+            int32_t sumi = 0;
+            for (uint32_t g = 0u; g < 8u; ++g) {
+                const uint32_t b0 = static_cast<uint8_t>(qs[g * 4u + 0u]);
+                const uint32_t b1 = static_cast<uint8_t>(qs[g * 4u + 1u]);
+                const uint32_t b2 = static_cast<uint8_t>(qs[g * 4u + 2u]);
+                const uint32_t b3 = static_cast<uint8_t>(qs[g * 4u + 3u]);
+                const int32_t w4 = static_cast<int32_t>(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+                const int32_t q0 = max(-127, min(127, __float2int_rn(x32[g * 4u + 0u] * inv_xs)));
+                const int32_t q1 = max(-127, min(127, __float2int_rn(x32[g * 4u + 1u] * inv_xs)));
+                const int32_t q2 = max(-127, min(127, __float2int_rn(x32[g * 4u + 2u] * inv_xs)));
+                const int32_t q3 = max(-127, min(127, __float2int_rn(x32[g * 4u + 3u] * inv_xs)));
+                const int32_t x4 = static_cast<int32_t>(
+                    (static_cast<uint32_t>(q0) & 0xFFu) |
+                    ((static_cast<uint32_t>(q1) & 0xFFu) << 8u) |
+                    ((static_cast<uint32_t>(q2) & 0xFFu) << 16u) |
+                    ((static_cast<uint32_t>(q3) & 0xFFu) << 24u));
+                sumi = __dp4a(w4, x4, sumi);
+            }
+            return (d * x_scale) * static_cast<float>(sumi);
+        }
+#endif
         const int8_t* qs = reinterpret_cast<const int8_t*>(bp + 2u);
         for (uint32_t j = 0u; j < 32u; ++j) blk += static_cast<float>(qs[j]) * x32[j];
         return d * blk;
@@ -713,7 +755,22 @@ __global__ void k_act_mul_fwht32(const float* __restrict__ G, const float* __res
     if (active) Out[idx] = v * nexus::nxq::kFwht32InvSqrt32;
 }
 
-// Warp-cooperative GEMV for M <= 8 across all 19 formats (1 warp = 1 output row per batch token).
+__device__ __forceinline__ float cu_e2m1_val_top(uint32_t nib) {
+    float v = 0.0f;
+    switch (nib & 7u) {
+        case 1u: v = 0.5f; break;
+        case 2u: v = 1.0f; break;
+        case 3u: v = 1.5f; break;
+        case 4u: v = 2.0f; break;
+        case 5u: v = 3.0f; break;
+        case 6u: v = 4.0f; break;
+        case 7u: v = 6.0f; break;
+        default: v = 0.0f; break;
+    }
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
+// Warp-cooperative GEMV for M <= 8 across all 22 formats (1 warp = 1 output row per batch token).
 __global__ void k_quant_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
                                   IqTablesDev tbl,
                                   const void* __restrict__ X, void* __restrict__ Y,
@@ -734,6 +791,62 @@ __global__ void k_quant_gemv_warp(int32_t qtype, const uint8_t* __restrict__ W,
     if (qtype == 1 || qtype == 30) {
         for (uint32_t c = lane; c < K; c += 32u) {
             acc += cu_dequant_raw16(qtype, rp, c) * cu_load_act(X, xbase + c, b16);
+        }
+    } else if (qtype == 39) {
+        const uint32_t nb = K >> 5u;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 17u;
+            const uint8_t e = bp[0];
+            const float sc = (e == 0xFFu) ? 0.0f : __uint_as_float((e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23u));
+            const uint32_t col0 = b << 5u;
+            float blk = 0.0f;
+            for (uint32_t j = 0u; j < 16u; ++j) {
+                const uint8_t q = bp[1u + j];
+                blk += cu_e2m1_val_top(q & 0x0Fu) * cu_load_act(X, xbase + col0 + j * 2u, b16);
+                blk += cu_e2m1_val_top(q >> 4u) * cu_load_act(X, xbase + col0 + j * 2u + 1u, b16);
+            }
+            acc += sc * blk;
+        }
+    } else if (qtype == 45) {
+        const uint32_t nb = K >> 7u;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 36u;
+            const float raw_sc = __uint_as_float(cu_rd_u32(bp + 32u));
+            const float sc = isfinite(raw_sc) ? raw_sc : 0.0f;
+            const uint32_t col0 = b << 7u;
+            float blk = 0.0f;
+            for (uint32_t j = 0u; j < 32u; ++j) {
+                const uint8_t q = bp[j];
+                const uint32_t c0 = col0 + (j << 2u);
+                const uint32_t t0 = (q >> 6u) & 3u, t1 = (q >> 4u) & 3u, t2 = (q >> 2u) & 3u, t3 = q & 3u;
+                blk += (t0 == 1u ? 1.0f : (t0 == 2u ? -1.0f : 0.0f)) * cu_load_act(X, xbase + c0, b16);
+                blk += (t1 == 1u ? 1.0f : (t1 == 2u ? -1.0f : 0.0f)) * cu_load_act(X, xbase + c0 + 1u, b16);
+                blk += (t2 == 1u ? 1.0f : (t2 == 2u ? -1.0f : 0.0f)) * cu_load_act(X, xbase + c0 + 2u, b16);
+                blk += (t3 == 1u ? 1.0f : (t3 == 2u ? -1.0f : 0.0f)) * cu_load_act(X, xbase + c0 + 3u, b16);
+            }
+            acc += sc * blk;
+        }
+    } else if (qtype == 46) {
+        const uint32_t nb = K >> 4u;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const uint8_t* bp = rp + static_cast<size_t>(b) * 9u;
+            const uint32_t eb = bp[8];
+            const uint32_t es = (eb & 0x80u) << 24u;
+            const uint32_t ee = (eb >> 3u) & 0x0Fu;
+            const uint32_t em = eb & 0x07u;
+            float sc = 0.0f;
+            if (!(ee == 0x0Fu && em == 0x07u)) {
+                if (ee == 0u) sc = (em == 0u) ? 0.0f : ((es != 0u ? -1.0f : 1.0f) * static_cast<float>(em) * (1.0f / 512.0f));
+                else sc = __uint_as_float(es | ((ee + 120u) << 23u) | (em << 20u));
+            }
+            const uint32_t col0 = b << 4u;
+            float blk = 0.0f;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint8_t q = bp[j];
+                blk += cu_e2m1_val_top(q & 0x0Fu) * cu_load_act(X, xbase + col0 + j * 2u, b16);
+                blk += cu_e2m1_val_top(q >> 4u) * cu_load_act(X, xbase + col0 + j * 2u + 1u, b16);
+            }
+            acc += sc * blk;
         }
     } else if (cu_is_block32_dev(qtype)) {
         const uint32_t nb = K >> 5u;
@@ -1679,6 +1792,71 @@ int launch_fwht32(const void* d_x, float* d_out, uint32_t M, uint32_t K,
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }
 
+#if NEXUS_CUDA_WMMA_AVAILABLE
+__global__ void k_quant_gemm_wmma_f16(int32_t qtype, const uint8_t* __restrict__ W,
+                                      const void* __restrict__ X, void* __restrict__ Y,
+                                      uint32_t M, uint32_t N, uint32_t K,
+                                      const float* __restrict__ bias, int add_to_y, int io_bf16) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    using namespace nvcuda;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t n0 = blockIdx.x * 16u;
+    const size_t row_bytes = static_cast<size_t>(K) * 2u;
+
+    __shared__ __half s_a[16u * 16u];
+    __shared__ __half s_b[16u * 16u];
+    __shared__ float s_c[16u * 16u];
+
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> frag_a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> frag_b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> frag_c;
+    wmma::fill_fragment(frag_c, 0.0f);
+
+    for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint32_t idx = lane; idx < 256u; idx += 32u) {
+            const uint32_t r = idx >> 4u;
+            const uint32_t c = idx & 15u;
+            const uint32_t gm = m0 + r;
+            const uint32_t gn = n0 + r;
+            const uint32_t gk = k0 + c;
+            const float xv = (gm < M && gk < K) ? cu_load_act(X, static_cast<size_t>(gm) * K + gk, io_bf16 != 0) : 0.0f;
+            const float wv = (gn < N && gk < K) ? cu_dequant_raw16(qtype, W + static_cast<size_t>(gn) * row_bytes, gk) : 0.0f;
+            s_a[idx] = __float2half_rn(xv);
+            s_b[idx] = __float2half_rn(wv);
+        }
+        __syncwarp();
+        wmma::load_matrix_sync(frag_a, s_a, 16);
+        wmma::load_matrix_sync(frag_b, s_b, 16);
+        wmma::mma_sync(frag_c, frag_a, frag_b, frag_c);
+        __syncwarp();
+    }
+    wmma::store_matrix_sync(s_c, frag_c, 16, wmma::mem_row_major);
+    __syncwarp();
+    for (uint32_t idx = lane; idx < 256u; idx += 32u) {
+        const uint32_t r = idx >> 4u;
+        const uint32_t c = idx & 15u;
+        const uint32_t gm = m0 + r;
+        const uint32_t gn = n0 + c;
+        if (gm < M && gn < N) {
+            float v = s_c[idx];
+            if (bias) v += bias[gn];
+            cu_store_act(Y, static_cast<size_t>(gm) * N + gn, v, io_bf16 != 0, add_to_y != 0);
+        }
+    }
+#else
+    (void)qtype; (void)W; (void)X; (void)Y; (void)M; (void)N; (void)K; (void)bias; (void)add_to_y; (void)io_bf16;
+#endif
+}
+
+static bool cu_current_device_has_wmma() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
+    int maj = 0;
+    return cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8;
+}
+#endif
+
 int launch_quant_gemm(int32_t qtype, const void* d_w, const void* d_x, void* d_y,
                       uint32_t M, uint32_t N, uint32_t K, const float* d_bias,
                       bool add_to_y, bool io_bf16, void* stream_raw) noexcept {
@@ -1686,7 +1864,16 @@ int launch_quant_gemm(int32_t qtype, const void* d_w, const void* d_x, void* d_y
     if (!iq_tables_ready() && upload_iq_tables(stream_raw) != 0) return -1;
     const IqTablesDev tbl = make_iq_tables_dev();
     auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
-    if (M >= 9u) {
+#if NEXUS_CUDA_WMMA_AVAILABLE
+    if ((qtype == 1 || qtype == 30) && M >= 16u && N >= 16u && K >= 16u && cu_current_device_has_wmma()) {
+        dim3 grid((N + 15u) / 16u, (M + 15u) / 16u, 1u);
+        k_quant_gemm_wmma_f16<<<grid, 32u, 0, st>>>(
+            qtype, static_cast<const uint8_t*>(d_w), d_x, d_y, M, N, K,
+            d_bias, add_to_y ? 1 : 0, io_bf16 ? 1 : 0);
+        return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+    }
+#endif
+    if (M >= 9u && qtype != 39 && qtype != 45 && qtype != 46) {
         dim3 block(16u, 16u, 1u);
         dim3 grid((N + 15u) / 16u, (M + 15u) / 16u, 1u);
         k_quant_gemm_tiled32<<<grid, block, 0, st>>>(
@@ -2514,6 +2701,205 @@ int launch_lora_delta_add(const float* d_x, const float* d_a, const float* d_b,
     if (!d_x || !d_a || !d_b || !d_y || M == 0u || K == 0u || N == 0u || rank == 0u) return -1;
     k_lora_delta_add<<<M, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
         d_x, d_a, d_b, d_y, M, K, N, rank, scale);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+// ===== V4.1 OMNIPOTENCE device kernels (I2_S 45, NVFP4 46, FP8_E4M3 38 block-GEMM, Quest bounds) =====
+
+__device__ __forceinline__ float cu_fp8_e4m3_to_f32(uint8_t b) {
+    const uint32_t s = (static_cast<uint32_t>(b) & 0x80u) << 24u;
+    const uint32_t e = (static_cast<uint32_t>(b) >> 3u) & 0x0Fu;
+    const uint32_t m = static_cast<uint32_t>(b) & 0x07u;
+    if (e == 0x0Fu && m == 0x07u) return 0.0f;
+    if (e == 0u) {
+        if (m == 0u) return 0.0f;
+        const float mag = static_cast<float>(m) * (1.0f / 512.0f);
+        return (s != 0u) ? -mag : mag;
+    }
+    return __uint_as_float(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+__device__ __forceinline__ float cu_trit_to_f32(uint32_t c) {
+    if (c == 1u) return 1.0f;
+    if (c == 2u) return -1.0f;
+    return 0.0f;
+}
+
+__global__ void k_i2s_gemv_m1(const uint8_t* __restrict__ W,
+                              const float* __restrict__ X,
+                              float* __restrict__ Y,
+                              uint32_t N,
+                              uint32_t K,
+                              const float* __restrict__ bias,
+                              int add_to_y) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    if (r >= N) return;
+
+    const uint32_t nb = K >> 7u;
+    const uint8_t* rp = W + static_cast<size_t>(r) * nb * 36u;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        const uint8_t* bp = rp + static_cast<size_t>(b) * 36u;
+        const float raw_sc = __uint_as_float(cu_rd_u32(bp + 32u));
+        const float sc = isfinite(raw_sc) ? raw_sc : 0.0f;
+        const float* x128 = X + (static_cast<size_t>(b) << 7u);
+        float blk = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const uint8_t q = bp[j];
+            const uint32_t c0 = j << 2u;
+            blk += cu_trit_to_f32((static_cast<uint32_t>(q) >> 6u) & 3u) * x128[c0];
+            blk += cu_trit_to_f32((static_cast<uint32_t>(q) >> 4u) & 3u) * x128[c0 + 1u];
+            blk += cu_trit_to_f32((static_cast<uint32_t>(q) >> 2u) & 3u) * x128[c0 + 2u];
+            blk += cu_trit_to_f32(static_cast<uint32_t>(q) & 3u) * x128[c0 + 3u];
+        }
+        acc += sc * blk;
+    }
+    acc = cu_warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (bias) acc += bias[r];
+        if (add_to_y) Y[r] += acc; else Y[r] = acc;
+    }
+}
+
+__global__ void k_nvfp4_gemv_m1(const uint8_t* __restrict__ W,
+                                const float* __restrict__ X,
+                                float* __restrict__ Y,
+                                uint32_t N,
+                                uint32_t K,
+                                const float* __restrict__ bias,
+                                int add_to_y) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    if (r >= N) return;
+
+    const uint32_t nb = K >> 4u;
+    const uint8_t* rp = W + static_cast<size_t>(r) * nb * 9u;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        const uint8_t* bp = rp + static_cast<size_t>(b) * 9u;
+        const float sc = cu_fp8_e4m3_to_f32(bp[8]);
+        const float* x16 = X + (static_cast<size_t>(b) << 4u);
+        float blk = 0.0f;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint8_t q = bp[j];
+            blk += kCuMxfp4E2m1Lut[q & 0x0Fu] * x16[j * 2u];
+            blk += kCuMxfp4E2m1Lut[q >> 4u] * x16[j * 2u + 1u];
+        }
+        acc += sc * blk;
+    }
+    acc = cu_warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (bias) acc += bias[r];
+        if (add_to_y) Y[r] += acc; else Y[r] = acc;
+    }
+}
+
+__global__ void k_fp8_block_gemm(const uint8_t* __restrict__ W,
+                                 const float* __restrict__ Scales,
+                                 const float* __restrict__ X,
+                                 float* __restrict__ Y,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t br,
+                                 uint32_t bc,
+                                 const float* __restrict__ bias,
+                                 int add_to_y) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint32_t m = blockIdx.y;
+    if (r >= N || m >= M) return;
+
+    const size_t n_sc_cols = (static_cast<size_t>(K) + bc - 1u) / bc;
+    const float* sr = Scales + static_cast<size_t>(r / br) * n_sc_cols;
+    const uint8_t* wr = W + static_cast<size_t>(r) * K;
+    const float* xr = X + static_cast<size_t>(m) * K;
+    float acc = 0.0f;
+    for (uint32_t k = lane; k < K; k += 32u) {
+        const float raw_sc = sr[k / bc];
+        const float sc = isfinite(raw_sc) ? raw_sc : 0.0f;
+        acc += (cu_fp8_e4m3_to_f32(wr[k]) * sc) * xr[k];
+    }
+    acc = cu_warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (bias) acc += bias[r];
+        const size_t yi = static_cast<size_t>(m) * N + r;
+        if (add_to_y) Y[yi] += acc; else Y[yi] = acc;
+    }
+}
+
+__global__ void k_quest_page_bounds(const float* __restrict__ k_pages,
+                                    float* __restrict__ out_k_min,
+                                    float* __restrict__ out_k_max,
+                                    uint32_t num_pages,
+                                    uint32_t page_size,
+                                    uint32_t head_dim) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t p = blockIdx.y;
+    if (p >= num_pages || d >= head_dim || page_size == 0u) return;
+
+    const size_t base = static_cast<size_t>(p) * page_size * head_dim + d;
+    bool valid = false;
+    float mn = 0.0f;
+    float mx = 0.0f;
+    for (uint32_t t = 0u; t < page_size; ++t) {
+        const float v = k_pages[base + static_cast<size_t>(t) * head_dim];
+        if (!isnan(v)) {
+            if (!valid) { mn = v; mx = v; valid = true; }
+            else { mn = fminf(mn, v); mx = fmaxf(mx, v); }
+        }
+    }
+    const size_t oi = static_cast<size_t>(p) * head_dim + d;
+    out_k_min[oi] = mn;
+    out_k_max[oi] = mx;
+}
+
+int launch_i2s_gemv_m1(const void* d_w_i2s, const float* d_x, float* d_y,
+                       uint32_t N, uint32_t K, const float* d_bias,
+                       bool add_to_y, void* stream_raw) noexcept {
+    if (!d_w_i2s || !d_x || !d_y || N == 0u || K == 0u || (K & 127u) != 0u) return -1;
+    dim3 grid((N + 3u) / 4u, 1u, 1u);
+    k_i2s_gemv_m1<<<grid, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        static_cast<const uint8_t*>(d_w_i2s), d_x, d_y, N, K, d_bias, add_to_y ? 1 : 0);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_nvfp4_gemv_m1(const void* d_w_nvfp4, const float* d_x, float* d_y,
+                         uint32_t N, uint32_t K, const float* d_bias,
+                         bool add_to_y, void* stream_raw) noexcept {
+    if (!d_w_nvfp4 || !d_x || !d_y || N == 0u || K == 0u || (K & 15u) != 0u) return -1;
+    dim3 grid((N + 3u) / 4u, 1u, 1u);
+    k_nvfp4_gemv_m1<<<grid, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        static_cast<const uint8_t*>(d_w_nvfp4), d_x, d_y, N, K, d_bias, add_to_y ? 1 : 0);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_fp8_block_gemm(const uint8_t* d_w_fp8, const float* d_block_scales,
+                          const float* d_x, float* d_y,
+                          uint32_t M, uint32_t N, uint32_t K,
+                          uint32_t block_r, uint32_t block_c,
+                          const float* d_bias, bool add_to_y,
+                          void* stream_raw) noexcept {
+    if (!d_w_fp8 || !d_block_scales || !d_x || !d_y || M == 0u || N == 0u || K == 0u) return -1;
+    const uint32_t br = (block_r == 0u) ? 128u : block_r;
+    const uint32_t bc = (block_c == 0u) ? 128u : block_c;
+    dim3 grid((N + 3u) / 4u, M, 1u);
+    k_fp8_block_gemm<<<grid, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_w_fp8, d_block_scales, d_x, d_y, M, N, K, br, bc, d_bias, add_to_y ? 1 : 0);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_quest_page_bounds(const float* d_k_pages, float* d_out_k_min, float* d_out_k_max,
+                             uint32_t num_pages, uint32_t page_size, uint32_t head_dim,
+                             void* stream_raw) noexcept {
+    if (!d_k_pages || !d_out_k_min || !d_out_k_max ||
+        num_pages == 0u || page_size == 0u || head_dim == 0u) {
+        return -1;
+    }
+    dim3 grid((head_dim + 63u) / 64u, num_pages, 1u);
+    k_quest_page_bounds<<<grid, 64u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_k_pages, d_out_k_min, d_out_k_max, num_pages, page_size, head_dim);
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }
 

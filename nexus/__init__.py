@@ -1,4 +1,4 @@
-"""NEXUS v60.0 ABSOLUTE — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v61.0 OMNIPOTENCE — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -234,6 +234,25 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "make_stream_gpu_hooks_v7": (".native_ffi", "make_stream_gpu_hooks_v7"),
     "detect_quantized_checkpoint_format": (".core.format_bridge", "detect_quantized_checkpoint_format"),
     "build_quant_format_bridge_meta": (".core.format_bridge", "build_quant_format_bridge_meta"),
+    # v61.0 OMNIPOTENCE lazy exports
+    "OmnipotenceAutoProfile": (".core.bus_probe", "OmnipotenceAutoProfile"),
+    "compute_omnipotence_launch_profile": (".core.bus_probe", "compute_omnipotence_launch_profile"),
+    "NEXUS_QTYPE_I2_S": (".native_ffi", "NEXUS_QTYPE_I2_S"),
+    "NEXUS_QTYPE_NVFP4": (".native_ffi", "NEXUS_QTYPE_NVFP4"),
+    "NexusStreamGpuHooksV8C": (".native_ffi", "NexusStreamGpuHooksV8C"),
+    "NexusStreamGpuStatsV10C": (".native_ffi", "NexusStreamGpuStatsV10C"),
+    "NexusStreamGpuHooksV8": (".native_ffi", "NexusStreamGpuHooksV8"),
+    "NexusStreamGpuStatsV10": (".native_ffi", "NexusStreamGpuStatsV10"),
+    "make_stream_gpu_hooks_v8": (".native_ffi", "make_stream_gpu_hooks_v8"),
+    "DisaggregatedPDCoordinator": (".cloud.supercluster", "DisaggregatedPDCoordinator"),
+    "build_pd_ssl_context": (".cloud.supercluster", "build_pd_ssl_context"),
+    "convert_awq_to_native": (".core.format_bridge", "convert_awq_to_native"),
+    "convert_gptq_to_native": (".core.format_bridge", "convert_gptq_to_native"),
+    "convert_fp8_block_to_native": (".core.format_bridge", "convert_fp8_block_to_native"),
+    "pack_i2s_weights": (".core.format_bridge", "pack_i2s_weights"),
+    "unpack_i2s_weights": (".core.format_bridge", "unpack_i2s_weights"),
+    "pack_nvfp4_weights": (".core.format_bridge", "pack_nvfp4_weights"),
+    "unpack_nvfp4_weights": (".core.format_bridge", "unpack_nvfp4_weights"),
 }
 
 
@@ -486,4 +505,23 @@ __all__ = [
     "make_stream_gpu_hooks_v7",
     "detect_quantized_checkpoint_format",
     "build_quant_format_bridge_meta",
+    # v61.0 OMNIPOTENCE exports
+    "OmnipotenceAutoProfile",
+    "compute_omnipotence_launch_profile",
+    "NEXUS_QTYPE_I2_S",
+    "NEXUS_QTYPE_NVFP4",
+    "NexusStreamGpuHooksV8C",
+    "NexusStreamGpuStatsV10C",
+    "NexusStreamGpuHooksV8",
+    "NexusStreamGpuStatsV10",
+    "make_stream_gpu_hooks_v8",
+    "DisaggregatedPDCoordinator",
+    "build_pd_ssl_context",
+    "convert_awq_to_native",
+    "convert_gptq_to_native",
+    "convert_fp8_block_to_native",
+    "pack_i2s_weights",
+    "unpack_i2s_weights",
+    "pack_nvfp4_weights",
+    "unpack_nvfp4_weights",
 ]

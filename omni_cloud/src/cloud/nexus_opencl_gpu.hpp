@@ -961,6 +961,76 @@ public:
                            float* y_f32,
                            std::string* err_out = nullptr);
 
+    // v61.0 OMNIPOTENCE: Part66-Part68 prefill v3 (benchmark-gated vs Part56/Part63),
+    // pointer-array continuous-batch GQA, Quest page bounds, I2_S (45, 36 B/128),
+    // NVFP4 (46, 9 B/16), block-scaled FP8_E4M3FN GEMM, EAGLE micro-drafter,
+    // and grammar FSM logit masking. Persistent scratch pool eliminates per-call allocs.
+    bool soa_gemm_prefill_v3_gpu(uint64_t tid,
+                                 int32_t qtype,
+                                 const float* x_f32,
+                                 uint32_t M,
+                                 uint32_t rows,
+                                 uint32_t cols,
+                                 float* y_f32,
+                                 std::string* err_out = nullptr);
+    bool batch_seq_gqa_attend_ptrs_gpu(const float* q_f32,
+                                       const float* const* k_cache_ptrs,
+                                       const float* const* v_cache_ptrs,
+                                       const uint32_t* seq_lens,
+                                       uint32_t batch_size,
+                                       uint32_t max_seq_len,
+                                       uint32_t n_q_heads,
+                                       uint32_t n_kv_heads,
+                                       uint32_t head_dim,
+                                       float inv_sqrt_d,
+                                       float* out_f32,
+                                       std::string* err_out = nullptr);
+    bool quest_page_bounds_gpu(const float* k_pages_f32,
+                               uint32_t num_pages,
+                               uint32_t page_size,
+                               uint32_t head_dim,
+                               float* out_k_min_f32,
+                               float* out_k_max_f32,
+                               std::string* err_out = nullptr);
+    bool i2s_gemv_m1_gpu(uint64_t tid,
+                         const float* x_f32,
+                         uint32_t rows,
+                         uint32_t cols,
+                         float* y_f32,
+                         std::string* err_out = nullptr);
+    bool nvfp4_gemv_m1_gpu(uint64_t tid,
+                           const float* x_f32,
+                           uint32_t rows,
+                           uint32_t cols,
+                           float* y_f32,
+                           std::string* err_out = nullptr);
+    bool fp8_block_gemm_gpu(const uint8_t* w_fp8,
+                            const float* block_scales_f32,
+                            uint32_t rows,
+                            uint32_t cols,
+                            uint32_t block_r,
+                            uint32_t block_c,
+                            const float* x_f32,
+                            uint32_t M,
+                            float* y_f32,
+                            std::string* err_out = nullptr);
+    bool eagle_micro_draft_gpu(const float* hidden_f32,
+                               const float* token_emb_f32,
+                               const float* w_fuse_f32,
+                               const float* rms_w_or_null,
+                               float rms_eps,
+                               const float* w_head_f32,
+                               uint32_t hidden_dim,
+                               uint32_t vocab_size,
+                               float* out_hidden_f32,
+                               float* out_logits_f32,
+                               std::string* err_out = nullptr);
+    bool grammar_mask_logits_gpu(float* logits_f32,
+                                 uint32_t vocab_size,
+                                 const uint64_t* allow_bitmask,
+                                 uint32_t num_words,
+                                 std::string* err_out = nullptr);
+
     void flush() noexcept override;
     void finish() noexcept override;
 

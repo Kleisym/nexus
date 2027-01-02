@@ -1,0 +1,42 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint num_pages;
+    uint page_size;
+    uint head_dim;
+    uint flags;
+} pc;
+
+// Quest per-page key min/max bounds extractor.
+// k_pages: [num_pages, page_size, head_dim] -> out_k_min, out_k_max: [num_pages, head_dim].
+layout(std430, binding = 0) readonly buffer KPages   { float k_pages[]; };
+layout(std430, binding = 1) writeonly buffer OutMin  { float out_k_min[]; };
+layout(std430, binding = 2) writeonly buffer OutMax  { float out_k_max[]; };
+
+void main() {
+    uint d = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint p = gl_WorkGroupID.y;
+    if (p >= pc.num_pages || d >= pc.head_dim || pc.page_size == 0u) return;
+
+    uint base = p * pc.page_size * pc.head_dim + d;
+    bool valid = false;
+    float mn = 0.0;
+    float mx = 0.0;
+    for (uint t = 0u; t < pc.page_size; ++t) {
+        float v = k_pages[base + t * pc.head_dim];
+        if (!isnan(v)) {
+            if (!valid) {
+                mn = v;
+                mx = v;
+                valid = true;
+            } else {
+                mn = min(mn, v);
+                mx = max(mx, v);
+            }
+        }
+    }
+    uint out_i = p * pc.head_dim + d;
+    out_k_min[out_i] = mn;
+    out_k_max[out_i] = mx;
+}

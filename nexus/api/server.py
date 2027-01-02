@@ -1,4 +1,4 @@
-"""NEXUS v60.0 ABSOLUTE — Production Universal FastAPI Server.
+"""NEXUS v61.0 OMNIPOTENCE — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -41,6 +41,7 @@ from ..native_ffi import (
     _stream_gpu_stats_v7_to_dict,
     _stream_gpu_stats_v8_to_dict,
     _stream_gpu_stats_v9_to_dict,
+    _stream_gpu_stats_v10_to_dict,
     isa_name,
     native_available,
 )
@@ -112,6 +113,16 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("lora_apply_calls", "nexus_lora_apply_calls_total", "counter", "Total hot-swap LoRA delta apply calls."),
     ("prefix_checkpoints_saved", "nexus_prefix_checkpoints_saved_total", "counter", "Total resumable prefill prefix checkpoints saved."),
     ("prefix_checkpoints_resumed", "nexus_prefix_checkpoints_resumed_total", "counter", "Total resumable prefill prefix checkpoints resumed."),
+    ("batch_step_calls", "nexus_batch_step_calls_total", "counter", "Total native continuous step_batch calls."),
+    ("batch_step_tokens", "nexus_batch_step_tokens_total", "counter", "Total tokens decoded via native continuous step_batch."),
+    ("batch_weight_reads_saved", "nexus_batch_weight_reads_saved_total", "counter", "Total weight reads avoided via B>1 continuous batching."),
+    ("quest_pages_selected", "nexus_quest_pages_selected_total", "counter", "Total KV pages selected by Quest sparse page-bound selector."),
+    ("grammar_masked_steps", "nexus_grammar_masked_steps_total", "counter", "Total decode steps constrained by grammar/JSON-schema FSM masking."),
+    ("grammar_masked_tokens_total", "nexus_grammar_masked_tokens_total", "counter", "Total disallowed vocabulary tokens masked to -INFINITY by grammar FSM."),
+    ("eagle_draft_proposed", "nexus_eagle_draft_proposed_total", "counter", "Total native EAGLE micro-drafter tokens proposed."),
+    ("eagle_draft_accepted", "nexus_eagle_draft_accepted_total", "counter", "Total native EAGLE micro-drafter tokens accepted."),
+    ("i2s_nvfp4_gemm_calls", "nexus_i2s_nvfp4_gemm_calls_total", "counter", "Total native I2_S and NVFP4 GEMM calls."),
+    ("fp8_block_gemm_calls", "nexus_fp8_block_gemm_calls_total", "counter", "Total block-scaled FP8_E4M3 GEMM calls."),
 )
 _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
     {
@@ -143,9 +154,20 @@ _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
         "lora_apply_calls",
         "prefix_checkpoints_saved",
         "prefix_checkpoints_resumed",
+        "batch_step_calls",
+        "batch_step_tokens",
+        "batch_weight_reads_saved",
+        "quest_pages_selected",
+        "grammar_masked_steps",
+        "grammar_masked_tokens_total",
+        "eagle_draft_proposed",
+        "eagle_draft_accepted",
+        "i2s_nvfp4_gemm_calls",
+        "fp8_block_gemm_calls",
     }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v10",
     "gpu_stats_v9",
     "gpu_stats_v8",
     "gpu_stats_v7",
@@ -2819,7 +2841,11 @@ def create_app(
 
     from ..core.scheduler import ContinuousBatchScheduler
 
-    app.state.continuous_scheduler = ContinuousBatchScheduler(max_batch_size=16)
+    _sched_native_rt = backend if (backend is not None and callable(getattr(backend, "step_batch", None))) else getattr(backend, "_rt", None)
+    app.state.continuous_scheduler = ContinuousBatchScheduler(
+        max_batch_size=16,
+        native_runtime=_sched_native_rt,
+    )
 
     app.state.backend = backend
     app.state.diffusion_backend = diffusion_backend
@@ -3691,6 +3717,10 @@ def create_app(
             out["gpu_stats_v9"] = dict(be_stats["gpu_stats_v9"])
         else:
             out["gpu_stats_v9"] = _stream_gpu_stats_v9_to_dict(None, v8_base=out["gpu_stats_v8"])
+        if isinstance(be_stats.get("gpu_stats_v10"), Mapping):
+            out["gpu_stats_v10"] = dict(be_stats["gpu_stats_v10"])
+        else:
+            out["gpu_stats_v10"] = _stream_gpu_stats_v10_to_dict(None, v9_base=out["gpu_stats_v9"])
         cs_obj = getattr(app.state, "continuous_scheduler", None)
         out["continuous_scheduler"] = (
             cs_obj.stats()
@@ -4394,6 +4424,10 @@ def create_app(
                     "NXQ4_H",
                     "NXQ2_E8",
                     "NXQ_MIX",
+                    "MXFP4",
+                    "I2_S",
+                    "NVFP4",
+                    "FP8_E4M3",
                 ],
             },
             "gpu_hook_tier": gpu_hook_tier,
@@ -4419,6 +4453,9 @@ def create_app(
                 "/v1/nexus/auto-profile",
                 "/v1/nexus/frontier-profile",
                 "/v1/nexus/absolute-profile",
+                "/v1/nexus/omnipotence-profile",
+                "/v1/nexus/batch/step",
+                "/v1/nexus/grammar/compile",
                 "/v1/nexus/scheduler/stats",
                 "/v1/nexus/lora/load",
                 "/v1/nexus/lora/unload",
@@ -4634,6 +4671,160 @@ def create_app(
             prefill_checkpoint_interval=max(256, int(prefill_checkpoint_interval)),
         )
         return prof.to_dict()
+
+    @app.get("/v1/nexus/omnipotence-profile")
+    async def nexus_omnipotence_profile(
+        ctx: int = 300000,
+        ram_mb: int = 0,
+        vram_mb: int = 0,
+        backend: str = "auto",
+        metal: bool = False,
+        mla_kv_mode: str = "auto",
+        quest_kv: bool | None = None,
+        quest_page_size: int = 64,
+        quest_budget_pages: int = 0,
+        eagle_head: bool | None = None,
+        step_batch_size: int = 0,
+        max_batch_size: int = 16,
+        grammar_fsm: bool = True,
+        prefill_checkpoint_interval: int = 4096,
+        lora_path: str | None = None,
+        model_path: str | None = None,
+    ) -> dict[str, Any]:
+        from ..core.bus_probe import compute_omnipotence_launch_profile
+
+        if model_path is not None and "\x00" in model_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid model_path")
+        if lora_path is not None and "\x00" in lora_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid lora_path")
+        be = getattr(app.state, "backend", None)
+        target_manifest: Any = None
+        cand_path_raw = model_path or getattr(be, "model_path", None)
+        if cand_path_raw:
+            cand_p = Path(str(cand_path_raw))
+            if cand_p.exists():
+                target_manifest = cand_p
+        if target_manifest is None:
+            be_stats: dict[str, Any] = {}
+            if be is not None and callable(getattr(be, "stats", None)):
+                try:
+                    raw_bs = be.stats()
+                    if isinstance(raw_bs, Mapping):
+                        be_stats = dict(raw_bs)
+                except Exception:
+                    be_stats = {}
+            target_manifest = {
+                "format": str(be_stats.get("source_format") or be_stats.get("native_format") or "unknown"),
+                "structural_kind": "dense",
+                "total_model_bytes": int(be_stats.get("total_model_bytes") or 0),
+                "num_layers": int(be_stats.get("num_layers") or 0),
+                "hidden_dim": int(be_stats.get("hidden_dim") or 0),
+                "vocab_size": int(be_stats.get("vocab_size") or 0),
+            }
+        prof = compute_omnipotence_launch_profile(
+            target_manifest,
+            ram_budget_bytes=(int(ram_mb) * 1024 * 1024 if int(ram_mb) > 0 else None),
+            vram_budget_bytes=(int(vram_mb) * 1024 * 1024 if int(vram_mb) > 0 else None),
+            context_tokens=max(128, int(ctx)),
+            preferred_backend=str(backend or "auto"),
+            prefer_metal=bool(metal),
+            mla_kv_mode=str(mla_kv_mode or "auto"),
+            quest_kv=quest_kv,
+            quest_page_size=max(8, int(quest_page_size)),
+            quest_budget_pages=max(0, int(quest_budget_pages)),
+            eagle_head=eagle_head,
+            step_batch_size=max(0, int(step_batch_size)),
+            max_batch_size=max(1, min(16, int(max_batch_size))),
+            grammar_fsm=bool(grammar_fsm),
+            lora_path=lora_path,
+            prefill_checkpoint_interval=max(256, int(prefill_checkpoint_interval)),
+        )
+        return prof.to_dict()
+
+    @app.post("/v1/nexus/batch/step")
+    async def nexus_batch_step(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=400)
+        cs_obj = getattr(app.state, "continuous_scheduler", None)
+        if cs_obj is None or not callable(getattr(cs_obj, "step_batch", None)):
+            return JSONResponse({"ok": False, "error": "continuous scheduler unavailable"}, status_code=503)
+        sub_list = body.get("submit")
+        if sub_list is not None:
+            if not isinstance(sub_list, list) or len(sub_list) > 64:
+                return JSONResponse({"ok": False, "error": "submit must be a list of <= 64 entries"}, status_code=400)
+            for item in sub_list:
+                if not isinstance(item, Mapping):
+                    return JSONResponse({"ok": False, "error": "each submit entry must be an object"}, status_code=400)
+                sid = str(item.get("seq_id") or "").strip()
+                ptoks = item.get("prompt_tokens")
+                if not sid or not isinstance(ptoks, list) or len(ptoks) > 131072:
+                    return JSONResponse({"ok": False, "error": "submit requires seq_id and prompt_tokens list"}, status_code=400)
+                try:
+                    cs_obj.submit(
+                        sid,
+                        [int(t) for t in ptoks],
+                        max_new_tokens=max(1, int(item.get("max_new_tokens", 16))),
+                        priority=int(item.get("priority", 0)),
+                    )
+                except ValueError as exc:
+                    return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        tok_map_raw = body.get("token_ids")
+        tok_map: dict[str, int] | None = None
+        if isinstance(tok_map_raw, Mapping):
+            try:
+                tok_map = {str(k): int(v) for k, v in tok_map_raw.items()}
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "token_ids values must be integers"}, status_code=400)
+        try:
+            vocab_sz = max(0, int(body.get("vocab_size", 0) or 0))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "vocab_size must be an integer"}, status_code=400)
+        res = cs_obj.step_batch(tok_map, vocab_size=vocab_sz)
+        logits = res.pop("logits", None)
+        if logits is not None:
+            res["has_logits"] = True
+            res["logits_shape"] = list(getattr(logits, "shape", ()))
+        else:
+            res["has_logits"] = False
+        return JSONResponse({"version": __version__, "codename": CODENAME, **res})
+
+    @app.post("/v1/nexus/grammar/compile")
+    async def nexus_grammar_compile(request: Request) -> JSONResponse:
+        from ..core.native_backend import compile_json_grammar_fsm
+
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=400)
+        if "response_format" in body and isinstance(body["response_format"], Mapping):
+            rf = dict(body["response_format"])
+        elif "json_schema" in body and isinstance(body["json_schema"], Mapping):
+            rf = {"type": "json_schema", "json_schema": dict(body["json_schema"])}
+        elif "schema" in body and isinstance(body["schema"], Mapping):
+            rf = {"type": "json_schema", "json_schema": {"schema": dict(body["schema"])}}
+        elif "type" in body:
+            rf = dict(body)
+        else:
+            rf = {"type": "json_object"}
+        try:
+            vocab_sz = max(0, int(body.get("vocab_size", 0) or 0))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "vocab_size must be an integer"}, status_code=400)
+        be = getattr(app.state, "backend", None)
+        tok = getattr(be, "_tok", None) if be is not None else None
+        compiled = compile_json_grammar_fsm(rf, tokenizer=tok, vocab_size=vocab_sz)
+        status = 200 if compiled.get("ok") else 400
+        return JSONResponse({"version": __version__, "codename": CODENAME, **compiled}, status_code=status)
 
     @app.get("/v1/nexus/scheduler/stats")
     async def nexus_scheduler_stats() -> dict[str, Any]:

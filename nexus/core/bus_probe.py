@@ -1515,6 +1515,192 @@ def compute_absolute_launch_profile(
     )
 
 
+@dataclass
+class OmnipotenceAutoProfile:
+    """NEXUS v61.0 OMNIPOTENCE launch profile spanning V8 hooks, Quest/ShadowKV, EAGLE, I2_S/NVFP4/FP8, grammar FSM & native batching."""
+
+    version: str = "61.0.0"
+    codename: str = "OMNIPOTENCE"
+    format: str = "unknown"
+    structural_kind: str = "dense"
+    backend: str = "opencl"
+    hook_tier_target: str = "v8"
+    context_tokens: int = 300000
+    ram_budget_bytes: int = 0
+    vram_budget_bytes: int = 0
+    step_batch_enabled: bool = True
+    step_batch_size: int = 4
+    max_batch_size: int = 16
+    quest_kv_enabled: bool = False
+    quest_page_size: int = 64
+    quest_budget_pages: int = 16
+    shadow_kv_enabled: bool = False
+    eagle_draft_enabled: bool = False
+    grammar_fsm_enabled: bool = True
+    i2s_enabled: bool = True
+    nvfp4_enabled: bool = True
+    fp8_block_gemm_enabled: bool = True
+    numa_moe_enabled: bool = False
+    disaggregated_pd_ready: bool = True
+    honest_single_tok_ceiling_tok_s: float = 0.0
+    physical_ceiling_disclosed: bool = True
+    base_absolute_profile: dict[str, Any] = field(default_factory=dict)
+    recommended_env: dict[str, str] = field(default_factory=dict)
+    honest_note: str = HONEST_AUTO_PROFILE_NOTE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": str(self.version),
+            "codename": str(self.codename),
+            "format": str(self.format),
+            "structural_kind": str(self.structural_kind),
+            "backend": str(self.backend),
+            "hook_tier_target": str(self.hook_tier_target),
+            "context_tokens": int(self.context_tokens),
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "vram_budget_bytes": int(self.vram_budget_bytes),
+            "step_batch_enabled": bool(self.step_batch_enabled),
+            "step_batch_size": int(self.step_batch_size),
+            "max_batch_size": int(self.max_batch_size),
+            "quest_kv_enabled": bool(self.quest_kv_enabled),
+            "quest_page_size": int(self.quest_page_size),
+            "quest_budget_pages": int(self.quest_budget_pages),
+            "shadow_kv_enabled": bool(self.shadow_kv_enabled),
+            "eagle_draft_enabled": bool(self.eagle_draft_enabled),
+            "grammar_fsm_enabled": bool(self.grammar_fsm_enabled),
+            "i2s_enabled": bool(self.i2s_enabled),
+            "nvfp4_enabled": bool(self.nvfp4_enabled),
+            "fp8_block_gemm_enabled": bool(self.fp8_block_gemm_enabled),
+            "numa_moe_enabled": bool(self.numa_moe_enabled),
+            "disaggregated_pd_ready": bool(self.disaggregated_pd_ready),
+            "honest_single_tok_ceiling_tok_s": round(float(self.honest_single_tok_ceiling_tok_s), 3),
+            "physical_ceiling_disclosed": bool(self.physical_ceiling_disclosed),
+            "base_absolute_profile": dict(self.base_absolute_profile),
+            "recommended_env": dict(self.recommended_env),
+            "honest_note": str(self.honest_note),
+        }
+
+
+def compute_omnipotence_launch_profile(
+    model_path_or_manifest: Any,
+    *,
+    ram_budget_bytes: int | None = None,
+    vram_budget_bytes: int | None = None,
+    bus_profile: Any = None,
+    context_tokens: int = 300000,
+    preferred_backend: str = "auto",
+    prefer_metal: bool = False,
+    mla_kv_mode: str = "auto",
+    quest_kv: bool | None = None,
+    quest_page_size: int = 64,
+    quest_budget_pages: int = 0,
+    eagle_head: bool | None = None,
+    step_batch_size: int = 0,
+    max_batch_size: int = 16,
+    grammar_fsm: bool = True,
+    lora_path: str | os.PathLike[str] | None = None,
+    prefill_checkpoint_interval: int = 4096,
+) -> OmnipotenceAutoProfile:
+    """Compute a NEXUS v61.0 OMNIPOTENCE launch profile from probed hardware & checkpoint."""
+    m = _coerce_manifest_dict(model_path_or_manifest)
+    abs_prof = compute_absolute_launch_profile(
+        model_path_or_manifest,
+        ram_budget_bytes=ram_budget_bytes,
+        vram_budget_bytes=vram_budget_bytes,
+        bus_profile=bus_profile,
+        context_tokens=context_tokens,
+        preferred_backend=preferred_backend,
+        prefer_metal=prefer_metal,
+        mla_kv_mode=mla_kv_mode,
+        lora_path=lora_path,
+        tree_spec=True,
+        continuous_batch=True,
+        max_batch_size=max_batch_size,
+        prefill_checkpoint_interval=prefill_checkpoint_interval,
+    )
+    abs_d = abs_prof.to_dict()
+    eff_vram_b = int(abs_prof.vram_budget_bytes)
+    eff_ram_b = int(abs_prof.ram_budget_bytes)
+    ctx = max(128, int(context_tokens))
+    gib = 1024 * 1024 * 1024
+    eff_max_b = max(1, min(16, int(max_batch_size)))
+
+    if int(step_batch_size) > 0:
+        eff_batch = max(1, min(eff_max_b, int(step_batch_size)))
+    elif eff_vram_b >= 8 * gib:
+        eff_batch = min(eff_max_b, 8)
+    elif eff_vram_b >= 3 * gib:
+        eff_batch = min(eff_max_b, 4)
+    elif eff_ram_b >= 12 * gib:
+        eff_batch = min(eff_max_b, 4)
+    else:
+        eff_batch = min(eff_max_b, 2)
+
+    q_ps = max(8, int(quest_page_size))
+    total_pages = max(1, (ctx + q_ps - 1) // q_ps)
+    eff_quest = bool(quest_kv) if quest_kv is not None else (ctx >= 4096 or (0 < eff_vram_b < 8 * gib))
+    if int(quest_budget_pages) > 0:
+        q_budget = min(total_pages, int(quest_budget_pages))
+    else:
+        q_budget = min(total_pages, max(4, min(64, total_pages // 4)))
+
+    shadow_kv_on = ctx >= 32768
+    has_moe = bool(m.get("has_moe", False))
+    numa_moe_on = bool(has_moe and eff_ram_b >= 8 * gib)
+    eff_eagle = bool(eagle_head) if eagle_head is not None else (eff_vram_b >= 2 * gib or eff_ram_b >= 8 * gib)
+    hook_target = "cpu" if abs_prof.backend == "cpu" else "v8"
+
+    rec_env = dict(abs_prof.recommended_env)
+    rec_env.update(
+        {
+            "NEXUS_HOOK_TIER_TARGET": hook_target,
+            "NEXUS_STEP_BATCH": "1",
+            "NEXUS_STEP_BATCH_SIZE": str(eff_batch),
+            "NEXUS_QUEST_KV": "1" if eff_quest else "0",
+            "NEXUS_QUEST_PAGE_SIZE": str(q_ps),
+            "NEXUS_QUEST_BUDGET_PAGES": str(q_budget),
+            "NEXUS_SHADOW_KV": "1" if shadow_kv_on else "0",
+            "NEXUS_EAGLE_DRAFT": "1" if eff_eagle else "0",
+            "NEXUS_GRAMMAR_FSM": "1" if grammar_fsm else "0",
+            "NEXUS_I2_S": "1",
+            "NEXUS_NVFP4": "1",
+            "NEXUS_FP8_BLOCK_GEMM": "1",
+            "NEXUS_NUMA_MOE": "1" if numa_moe_on else "0",
+        }
+    )
+
+    return OmnipotenceAutoProfile(
+        version="61.0.0",
+        codename="OMNIPOTENCE",
+        format=str(abs_prof.format),
+        structural_kind=str(abs_prof.structural_kind),
+        backend=str(abs_prof.backend),
+        hook_tier_target=hook_target,
+        context_tokens=ctx,
+        ram_budget_bytes=eff_ram_b,
+        vram_budget_bytes=eff_vram_b,
+        step_batch_enabled=True,
+        step_batch_size=eff_batch,
+        max_batch_size=eff_max_b,
+        quest_kv_enabled=eff_quest,
+        quest_page_size=q_ps,
+        quest_budget_pages=q_budget,
+        shadow_kv_enabled=shadow_kv_on,
+        eagle_draft_enabled=eff_eagle,
+        grammar_fsm_enabled=bool(grammar_fsm),
+        i2s_enabled=True,
+        nvfp4_enabled=True,
+        fp8_block_gemm_enabled=True,
+        numa_moe_enabled=numa_moe_on,
+        disaggregated_pd_ready=True,
+        honest_single_tok_ceiling_tok_s=float(abs_prof.honest_single_tok_ceiling_tok_s),
+        physical_ceiling_disclosed=True,
+        base_absolute_profile=abs_d,
+        recommended_env=rec_env,
+        honest_note=HONEST_AUTO_PROFILE_NOTE,
+    )
+
+
 __all__ = [
     "AbsoluteAutoProfile",
     "AggregateBusProfile",
@@ -1525,12 +1711,14 @@ __all__ = [
     "HONEST_CEILING_NOTE",
     "HONEST_PARTITION_NOTE",
     "HardwareBusProbe",
+    "OmnipotenceAutoProfile",
     "SupernovaAutoProfile",
     "compute_absolute_launch_profile",
     "compute_auto_launch_profile",
     "compute_bus_partition_plan",
     "compute_bus_utilization_pct",
     "compute_frontier_launch_profile",
+    "compute_omnipotence_launch_profile",
     "compute_ro_bus_utilization_pct",
     "probe_aggregate_buses",
     "probe_hardware_buses",

@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+    uint flags;
+} pc;
+
+// NVFP4 GEMV (qtype == 46): 9 B / 16 weights.
+//   bytes [0..7]: 16 packed E2M1 nibbles (interleaved: low nibble -> 2*j, high nibble -> 2*j + 1)
+//   byte  [8]:    FP8 E4M3FN block scale (0x7F/0xFF NaN -> 0.0)
+//   flags & 1u:   add bias[row]
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+layout(std430, binding = 3) readonly buffer Bias    { float bias_vals[]; };
+
+shared float s_red[64];
+
+const float kE2m1[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float fp8_e4m3_to_f32(uint b) {
+    uint s = (b & 0x80u) << 24u;
+    uint e = (b >> 3u) & 0x0Fu;
+    uint m = b & 0x07u;
+    if (e == 0x0Fu && m == 0x07u) return 0.0;
+    if (e == 0u) {
+        if (m == 0u) return 0.0;
+        float mag = float(m) * (1.0 / 512.0);
+        return (s != 0u) ? -mag : mag;
+    }
+    return uintBitsToFloat(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N || m >= pc.M || pc.K == 0u || (pc.K & 15u) != 0u) return;
+
+    uint nb = pc.K >> 4u;
+    uint row_base = row * nb * 9u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 9u;
+        float sc = fp8_e4m3_to_f32(read_byte(bp + 8u));
+        uint col0 = x_base + (b << 4u);
+        float blk = 0.0;
+        for (uint j = 0u; j < 8u; ++j) {
+            uint q = read_byte(bp + j);
+            blk += kE2m1[q & 0x0Fu] * x_vals[col0 + j * 2u];
+            blk += kE2m1[q >> 4u] * x_vals[col0 + j * 2u + 1u];
+        }
+        acc += sc * blk;
+    }
+
+    s_red[lane] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    if (lane == 0u) {
+        float sum = s_red[0];
+        if ((pc.flags & 1u) != 0u) sum += bias_vals[row];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

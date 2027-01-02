@@ -26,7 +26,9 @@ set(NEXUS_VK_SHADERS
     sparse_indexer_scores iq1_m_gemv_w64
     deltanet_chunk_wy tree_spec_attend
     flash_mla_decode_fp4 lora_delta_add
-    mxfp4_gemv_w64)
+    mxfp4_gemv_w64
+    i2s_gemv_m1 nvfp4_gemv_m1
+    fp8_block_gemm quest_page_bounds)
 
 if(NEXUS_GLSLC OR NEXUS_GLSLANG)
     set(NEXUS_VK_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated_spv")

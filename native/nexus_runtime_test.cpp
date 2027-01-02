@@ -16,6 +16,7 @@
  */
 
 #include "nexus_c_api.h"
+#include "nexus_gguf_reader.hpp"
 
 #include <algorithm>
 #include <array>
@@ -10487,10 +10488,661 @@ static void test_56_v60_absolute_e2e() {
     std::filesystem::remove(ckpt, ec);
 }
 
+static void test_57_v61_abi_sizes_and_null_guards() {
+    static_assert(sizeof(NexusStreamGpuHooksV8) == 48u, "HooksV8 must be 48 B");
+    static_assert(sizeof(NexusStreamGpuStatsV10) == 744u, "StatsV10 must be 744 B");
+    check_ok(NEXUS_V61_OMNIPOTENCE_ABI_DEFINED == 1, "t57 NEXUS_V61_OMNIPOTENCE_ABI_DEFINED");
+    check_ok(NEXUS_QTYPE_MXFP4 == 39, "t57 MXFP4 == 39 preserved");
+    check_ok(NEXUS_QTYPE_I2_S == 45, "t57 I2_S == 45");
+    check_ok(NEXUS_QTYPE_NVFP4 == 46, "t57 NVFP4 == 46");
+    check_ok(nexus_streaming_runtime_attach_gpu_v8(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != 0,
+             "t57 attach_gpu_v8 null rt");
+    check_ok(nexus_streaming_runtime_get_gpu_stats_v10(nullptr, nullptr) != 0, "t57 stats_v10 null");
+    check_ok(nexus_streaming_runtime_step_batch(nullptr, nullptr, nullptr, 1u, nullptr) != 0, "t57 step_batch null");
+    check_ok(nexus_streaming_runtime_reset_slot(nullptr, 0u) != 0, "t57 reset_slot null");
+    check_ok(nexus_streaming_runtime_set_quest_kv_config(nullptr, 1, 4u, 2u) != 0, "t57 quest null");
+    check_ok(nexus_streaming_runtime_set_grammar_mask(nullptr, 1, nullptr, 0u) != 0, "t57 grammar null");
+    check_ok(nexus_streaming_runtime_attach_eagle_head(nullptr, nullptr, nullptr, 0u, 0u) != 0, "t57 eagle null");
+    std::printf("[INFO] Test 57 (v61.0 ABI HooksV8=48B StatsV10=744B & null guards) complete\n");
+}
+
+static void build_v61_qtype_gguf(
+    const std::filesystem::path& path,
+    uint32_t seed,
+    int32_t qtype,
+    uint32_t V, uint32_t H, uint32_t I, uint32_t L, uint32_t NH, uint32_t NKV, uint32_t HD
+) {
+    std::mt19937 rng(seed);
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& nm, std::vector<uint64_t> dims, const std::vector<float>& v) {
+        std::vector<uint8_t> b(v.size() * 4u);
+        std::memcpy(b.data(), v.data(), b.size());
+        tensors.push_back({nm, std::move(dims), 0u, std::move(b)});
+    };
+    auto add_w = [&](const std::string& nm, uint32_t rows, uint32_t cols, float sc) {
+        const auto wf = make_rand(rng, static_cast<size_t>(rows) * cols, sc);
+        if (qtype == NEXUS_QTYPE_I2_S) {
+            std::vector<uint8_t> b(static_cast<size_t>(rows) * (cols / 128u) * 36u, 0u);
+            check_ok(nexus_i2_s_pack(wf.data(), rows, cols, b.data()) == 0, "v61 i2_s pack test weight");
+            tensors.push_back({nm, {cols, rows}, static_cast<uint32_t>(qtype), std::move(b)});
+        } else if (qtype == NEXUS_QTYPE_NVFP4) {
+            std::vector<uint8_t> b(static_cast<size_t>(rows) * (cols / 16u) * 9u, 0u);
+            check_ok(nexus_nvfp4_pack(wf.data(), rows, cols, b.data()) == 0, "v61 nvfp4 pack test weight");
+            tensors.push_back({nm, {cols, rows}, static_cast<uint32_t>(qtype), std::move(b)});
+        } else if (qtype == NEXUS_QTYPE_FP8_E4M3) {
+            std::vector<uint8_t> b(static_cast<size_t>(rows) * cols, 0x38u); // FP8 E4M3 1.0
+            tensors.push_back({nm, {cols, rows}, static_cast<uint32_t>(qtype), std::move(b)});
+        } else if (qtype == 0) {
+            add_f32(nm, {cols, rows}, wf);
+        } else {
+            auto b = pack_weight(qtype, wf, rows, cols);
+            check_ok(!b.empty(), "v61 quant pack test weight");
+            tensors.push_back({nm, {cols, rows}, static_cast<uint32_t>(qtype), std::move(b)});
+        }
+    };
+    const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_w("output.weight", V, H, 0.1f);
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        add_f32(p + "attn_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",  {H}, std::vector<float>(H, 1.0f));
+        add_w(p + "attn_q.weight",      QDIM, H, 0.04f);
+        add_w(p + "attn_k.weight",      KVDIM, H, 0.04f);
+        add_w(p + "attn_v.weight",      KVDIM, H, 0.04f);
+        add_w(p + "attn_output.weight", H, QDIM, 0.04f);
+        add_w(p + "ffn_gate.weight",    I, H, 0.04f);
+        add_w(p + "ffn_up.weight",      I, H, 0.04f);
+        add_w(p + "ffn_down.weight",    H, I, 0.04f);
+    }
+    write_stream_gguf_file(path, tensors, true, L, NH, NKV, HD, I);
+}
+
+static void test_58_v61_i2s_nvfp4_metadata_and_runtime() {
+    uint32_t be = 0u, bb = 0u;
+    check_ok(nexus::gguf::ggml_type_layout(NEXUS_QTYPE_MXFP4, be, bb) && be == 32u && bb == 17u,
+             "t58 MXFP4 layout 32/17 unchanged");
+    check_ok(nexus::gguf::ggml_type_layout(NEXUS_QTYPE_I2_S, be, bb) && be == 128u && bb == 36u,
+             "t58 I2_S layout 128/36");
+    check_ok(nexus::gguf::ggml_type_layout(NEXUS_QTYPE_NVFP4, be, bb) && be == 16u && bb == 9u,
+             "t58 NVFP4 layout 16/9");
+
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto i2s_p = tmp / "nexus_v61_t58_i2s.gguf";
+    const auto nv_p  = tmp / "nexus_v61_t58_nvfp4.gguf";
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+
+    build_v61_qtype_gguf(i2s_p, 61058u, NEXUS_QTYPE_I2_S, 32u, 128u, 128u, 1u, 4u, 2u, 32u);
+    NexusStreamingRuntime* rt_i2 = nexus_streaming_runtime_open_gguf(i2s_p.string().c_str(), &cfg);
+    check_ok(rt_i2 != nullptr, "t58 open I2_S GGUF");
+    if (rt_i2) {
+        const int32_t toks[4] = {1, 2, 3, 4};
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_i2, toks, 4u, 0u, logits.data()) == 0 && all_finite(logits),
+                 "t58 I2_S forward finite");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt_i2, &v10) == 0 && v10.i2s_nvfp4_gemm_calls > 0ull,
+                 "t58 I2_S stats counter > 0");
+        nexus_streaming_runtime_destroy(rt_i2);
+    }
+
+    build_v61_qtype_gguf(nv_p, 61059u, NEXUS_QTYPE_NVFP4, 32u, 64u, 128u, 1u, 2u, 1u, 32u);
+    NexusStreamingRuntime* rt_nv = nexus_streaming_runtime_open_gguf(nv_p.string().c_str(), &cfg);
+    check_ok(rt_nv != nullptr, "t58 open NVFP4 GGUF");
+    if (rt_nv) {
+        const int32_t toks[4] = {2, 4, 6, 8};
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_nv, toks, 4u, 0u, logits.data()) == 0 && all_finite(logits),
+                 "t58 NVFP4 forward finite");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt_nv, &v10) == 0 && v10.i2s_nvfp4_gemm_calls > 0ull,
+                 "t58 NVFP4 stats counter > 0");
+        nexus_streaming_runtime_destroy(rt_nv);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(i2s_p, ec);
+    std::filesystem::remove(nv_p, ec);
+    std::printf("[INFO] Test 58 (v61.0 I2_S=45 & NVFP4=46 metadata & runtime) complete\n");
+}
+
+static void test_59_v61_step_batch_parity() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v61_t59_batch.gguf";
+    const uint32_t V = 32u;
+    build_v61_qtype_gguf(path, 61059u, 0, V, 64u, 128u, 2u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t59 open runtime");
+    if (rt) {
+        // Validation guards
+        uint32_t bad_dup[2] = {1u, 1u};
+        uint32_t bad_oob[1] = {16u};
+        int32_t bad_tok[1] = {99};
+        int32_t ok_tok[2] = {1, 2};
+        std::vector<float> tmp_out(2u * V);
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 0u, tmp_out.data()) != 0, "t59 reject B=0");
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 17u, tmp_out.data()) != 0, "t59 reject B=17");
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 2u, tmp_out.data()) != 0, "t59 reject duplicate slot");
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_oob, ok_tok, 1u, tmp_out.data()) != 0, "t59 reject slot>=16");
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, bad_tok, 1u, tmp_out.data()) != 0, "t59 reject OOB tok");
+
+        // Compute sequential references for 8 distinct sequences of length 3
+        const uint32_t seq_lens[8] = {3u, 3u, 3u, 3u, 3u, 3u, 3u, 3u};
+        std::vector<std::vector<int32_t>> seqs(8u);
+        std::vector<std::vector<float>> refs(8u, std::vector<float>(V));
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            seqs[b] = {static_cast<int32_t>((b * 3u + 1u) % V),
+                       static_cast<int32_t>((b * 5u + 2u) % V),
+                       static_cast<int32_t>((b * 7u + 3u) % V)};
+            nexus_streaming_runtime_reset(rt);
+            for (uint32_t t = 0u; t < seq_lens[b]; ++t) {
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[b][t], 1u, t, refs[b].data()) == 0, "t59 seq ref");
+            }
+        }
+
+        // Test B=1 exact parity
+        nexus_streaming_runtime_reset(rt);
+        uint32_t s1[1] = {0u};
+        std::vector<float> out1(V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t tk[1] = {seqs[0][t]};
+            check_ok(nexus_streaming_runtime_step_batch(rt, s1, tk, 1u, out1.data()) == 0 && all_finite(out1), "t59 B=1 step");
+        }
+        const float d1 = max_abs_diff(refs[0], out1);
+        check_ok(d1 <= 1e-5f, "t59 B=1 parity vs sequential");
+
+        // Test B=4 parity
+        nexus_streaming_runtime_reset(rt);
+        uint32_t s4[4] = {0u, 1u, 2u, 3u};
+        std::vector<float> out4(4u * V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t tk[4] = {seqs[0][t], seqs[1][t], seqs[2][t], seqs[3][t]};
+            check_ok(nexus_streaming_runtime_step_batch(rt, s4, tk, 4u, out4.data()) == 0 && all_finite(out4), "t59 B=4 step");
+        }
+        float max_d4 = 0.0f;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            std::vector<float> row(out4.begin() + static_cast<ptrdiff_t>(b * V),
+                                   out4.begin() + static_cast<ptrdiff_t>((b + 1u) * V));
+            max_d4 = (std::max)(max_d4, max_abs_diff(refs[b], row));
+        }
+        check_ok(max_d4 <= 1e-4f, "t59 B=4 parity vs sequential");
+
+        // Test B=8 parity + stats
+        nexus_streaming_runtime_reset(rt);
+        uint32_t s8[8] = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
+        std::vector<float> out8(8u * V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t tk[8];
+            for (uint32_t b = 0u; b < 8u; ++b) tk[b] = seqs[b][t];
+            check_ok(nexus_streaming_runtime_step_batch(rt, s8, tk, 8u, out8.data()) == 0 && all_finite(out8), "t59 B=8 step");
+        }
+        float max_d8 = 0.0f;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            std::vector<float> row(out8.begin() + static_cast<ptrdiff_t>(b * V),
+                                   out8.begin() + static_cast<ptrdiff_t>((b + 1u) * V));
+            max_d8 = (std::max)(max_d8, max_abs_diff(refs[b], row));
+        }
+        check_ok(max_d8 <= 1e-4f, "t59 B=8 parity vs sequential");
+
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0 &&
+                 v10.batch_step_calls == 3ull && v10.batch_step_tokens == 24ull &&
+                 v10.batch_weight_reads_saved == 42ull,
+                 "t59 batch_step stats & weight reads saved (3*7*2=42)");
+        std::printf("[INFO] Test 59 (v61.0 step_batch parity): d1=%.2e d4=%.2e d8=%.2e saved=%llu\n",
+                    d1, max_d4, max_d8, static_cast<unsigned long long>(v10.batch_weight_reads_saved));
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_60_v61_reset_slot_isolation() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v61_t60_slot.gguf";
+    const uint32_t V = 32u;
+    build_v61_qtype_gguf(path, 61060u, 0, V, 64u, 128u, 2u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t60 open runtime");
+    if (rt) {
+        check_ok(nexus_streaming_runtime_reset_slot(rt, 16u) != 0, "t60 reject slot>=16");
+        std::vector<float> ref_s0(V), ref_s1_fresh(V);
+        const int32_t seq0[4] = {1, 4, 7, 10};
+        const int32_t seq1[3] = {2, 5, 8};
+        const int32_t tok_fresh = 13;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seq0[t], 1u, t, ref_s0.data()) == 0, "t60 ref0");
+        }
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, &tok_fresh, 1u, 0u, ref_s1_fresh.data()) == 0, "t60 ref1 fresh");
+
+        nexus_streaming_runtime_reset(rt);
+        uint32_t slots[2] = {0u, 1u};
+        std::vector<float> out2(2u * V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t toks[2] = {seq0[t], seq1[t]};
+            check_ok(nexus_streaming_runtime_step_batch(rt, slots, toks, 2u, out2.data()) == 0, "t60 pre-reset step");
+        }
+        check_ok(nexus_streaming_runtime_reset_slot(rt, 1u) == 0, "t60 reset slot 1");
+        int32_t next_toks[2] = {seq0[3], tok_fresh};
+        check_ok(nexus_streaming_runtime_step_batch(rt, slots, next_toks, 2u, out2.data()) == 0, "t60 post-reset step");
+        std::vector<float> got0(out2.begin(), out2.begin() + static_cast<ptrdiff_t>(V));
+        std::vector<float> got1(out2.begin() + static_cast<ptrdiff_t>(V), out2.end());
+        const float d0 = max_abs_diff(ref_s0, got0);
+        const float d1 = max_abs_diff(ref_s1_fresh, got1);
+        check_ok(d0 <= 1e-4f && d1 <= 1e-4f, "t60 slot 0 preserved & slot 1 restarted at pos 0");
+        std::printf("[INFO] Test 60 (v61.0 reset_slot isolation): d0=%.2e d1=%.2e\n", d0, d1);
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_61_v61_quest_kv_config_and_budget() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v61_t61_quest.gguf";
+    const uint32_t V = 32u;
+    build_v61_qtype_gguf(path, 61061u, 0, V, 64u, 128u, 1u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t61 open runtime");
+    if (rt) {
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 1, 0u, 2u) != 0, "t61 reject page_size=0");
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 1, 2u, 0u) != 0, "t61 reject budget=0");
+        const int32_t toks[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        std::vector<float> l_full(V), l_qall(V), l_qsel(V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, toks, 10u, 0u, l_full.data()) == 0, "t61 full fwd");
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 1, 2u, 10u) == 0, "t61 quest budget>=pages");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, toks, 10u, 0u, l_qall.data()) == 0, "t61 quest all fwd");
+        const float d_all = max_abs_diff(l_full, l_qall);
+        check_ok(d_all <= 1e-5f, "t61 quest budget>=pages matches full GQA");
+
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 1, 2u, 2u) == 0, "t61 quest tight budget=2");
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, toks, 10u, 0u, l_qsel.data()) == 0 && all_finite(l_qsel),
+                 "t61 quest tight fwd finite");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0 &&
+                 v10.quest_pages_total > v10.quest_pages_selected && v10.quest_pages_selected > 0ull,
+                 "t61 quest prunes KV pages");
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 0, 0u, 0u) == 0, "t61 quest disable");
+        std::printf("[INFO] Test 61 (v61.0 Quest KV): d_all=%.2e sel=%llu/%llu\n",
+                    d_all,
+                    static_cast<unsigned long long>(v10.quest_pages_selected),
+                    static_cast<unsigned long long>(v10.quest_pages_total));
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_62_v61_grammar_mask_enforcement() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v61_t62_gram.gguf";
+    const uint32_t V = 32u;
+    build_v61_qtype_gguf(path, 61062u, 0, V, 64u, 128u, 1u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t62 open runtime");
+    if (rt) {
+        uint64_t zero_mask[1] = {0ull};
+        uint64_t allow_mask[1] = {(1ull << 1u) | (1ull << 5u) | (1ull << 11u)};
+        check_ok(nexus_streaming_runtime_set_grammar_mask(rt, 1, zero_mask, 1u) != 0, "t62 reject all-zero mask");
+        check_ok(nexus_streaming_runtime_set_grammar_mask(rt, 1, allow_mask, 0u) != 0, "t62 reject num_words=0");
+        check_ok(nexus_streaming_runtime_set_grammar_mask(rt, 1, allow_mask, 1u) == 0, "t62 enable mask {1,5,11}");
+
+        const int32_t toks[4] = {2, 3, 4, 6};
+        std::vector<float> logits(V);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, toks, 4u, 0u, logits.data()) == 0, "t62 masked fwd");
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        uint32_t n_neg_inf = 0u;
+        for (uint32_t v = 0u; v < V; ++v) {
+            const bool ok_tok = (v == 1u || v == 5u || v == 11u);
+            if (ok_tok) {
+                check_ok(std::isfinite(logits[v]), "t62 allowed token finite");
+            } else {
+                check_ok(logits[v] == neg_inf, "t62 disallowed token is -INFINITY");
+                ++n_neg_inf;
+            }
+        }
+        check_ok(n_neg_inf == V - 3u, "t62 exact 29 tokens masked");
+
+        uint32_t slots[2] = {0u, 1u};
+        int32_t btoks[2] = {2, 3};
+        std::vector<float> blogits(2u * V);
+        check_ok(nexus_streaming_runtime_step_batch(rt, slots, btoks, 2u, blogits.data()) == 0, "t62 masked step_batch");
+        for (uint32_t b = 0u; b < 2u; ++b) {
+            for (uint32_t v = 0u; v < V; ++v) {
+                const bool ok_tok = (v == 1u || v == 5u || v == 11u);
+                const float val = blogits[static_cast<size_t>(b) * V + v];
+                check_ok(ok_tok ? std::isfinite(val) : (val == neg_inf), "t62 step_batch mask enforced");
+            }
+        }
+
+        NexusGenerateParams gp{};
+        gp.temperature = 0.0f;
+        gp.repetition_penalty = 1.0f;
+        gp.eos_token_id = -1;
+        std::vector<int32_t> out_toks(6, -1);
+        uint32_t n_gen = 0u;
+        check_ok(nexus_streaming_runtime_generate_wave(rt, toks, 4u, 6u, &gp, 0u, out_toks.data(), &n_gen) == 0 && n_gen == 6u,
+                 "t62 masked generate_wave");
+        for (uint32_t i = 0u; i < n_gen; ++i) {
+            check_ok(out_toks[i] == 1 || out_toks[i] == 5 || out_toks[i] == 11, "t62 emitted token in grammar");
+        }
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0 &&
+                 v10.grammar_masked_steps > 0ull && v10.grammar_masked_tokens_total > 0ull,
+                 "t62 grammar stats populated");
+        check_ok(nexus_streaming_runtime_set_grammar_mask(rt, 0, nullptr, 0u) == 0, "t62 disable grammar");
+        std::printf("[INFO] Test 62 (v61.0 Grammar FSM Mask): steps=%llu masked=%llu\n",
+                    static_cast<unsigned long long>(v10.grammar_masked_steps),
+                    static_cast<unsigned long long>(v10.grammar_masked_tokens_total));
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_63_v61_eagle_head_kl0() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v61_t63_eagle.gguf";
+    build_cyclic_gguf_v60(path, 0); // V=16, H=32
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+    cfg.enable_ngram_draft = 0u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t63 open cyclic runtime");
+    if (rt) {
+        const uint32_t V = 16u, H = 32u;
+        std::vector<float> w_fuse(static_cast<size_t>(H) * 2u * H, 0.0f);
+        std::vector<float> w_head(static_cast<size_t>(V) * H, 0.0f);
+        for (uint32_t i = 0u; i < H; ++i) w_fuse[static_cast<size_t>(i) * 2u * H + H + i] = 1.0f;
+        for (uint32_t t = 0u; t < V; ++t) {
+            const uint32_t nt = (t >= 1u && t <= 4u) ? ((t % 4u) + 1u) : 1u;
+            w_head[static_cast<size_t>(nt) * H + (t % H)] = 5.0f;
+        }
+        check_ok(nexus_streaming_runtime_attach_eagle_head(rt, w_fuse.data(), nullptr, H, V) != 0, "t63 reject partial NULL");
+        check_ok(nexus_streaming_runtime_attach_eagle_head(rt, w_fuse.data(), w_head.data(), H + 1u, V) != 0, "t63 reject bad H");
+        std::vector<float> nan_fuse = w_fuse;
+        nan_fuse[0] = std::numeric_limits<float>::quiet_NaN();
+        check_ok(nexus_streaming_runtime_attach_eagle_head(rt, nan_fuse.data(), w_head.data(), H, V) != 0, "t63 reject NaN");
+        check_ok(nexus_streaming_runtime_attach_eagle_head(rt, w_fuse.data(), w_head.data(), H, V) == 0, "t63 attach eagle");
+
+        const int32_t prompt[4] = {1, 2, 3, 4};
+        NexusGenerateParams gp{};
+        gp.temperature = 0.0f;
+        gp.repetition_penalty = 1.0f;
+        gp.eos_token_id = -1;
+        std::vector<int32_t> out_ar(10, -1), out_ea(10, -1);
+        uint32_t n_ar = 0u, n_ea = 0u;
+        check_ok(nexus_streaming_runtime_generate_wave(rt, prompt, 4u, 10u, &gp, 0u, out_ar.data(), &n_ar) == 0, "t63 AR");
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_generate_wave(rt, prompt, 4u, 10u, &gp, 2u, out_ea.data(), &n_ea) == 0, "t63 EAGLE");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0, "t63 stats_v10");
+        check_ok(out_ea == out_ar, "t63 EAGLE KL == 0.0 (bit-exact parity)");
+        check_ok(v10.eagle_draft_proposed > 0ull, "t63 EAGLE proposed > 0");
+        check_ok(nexus_streaming_runtime_attach_eagle_head(rt, nullptr, nullptr, 0u, 0u) == 0, "t63 detach eagle");
+        std::printf("[INFO] Test 63 (v61.0 EAGLE head): prop=%llu acc=%llu kl0=1\n",
+                    static_cast<unsigned long long>(v10.eagle_draft_proposed),
+                    static_cast<unsigned long long>(v10.eagle_draft_accepted));
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+struct MockGpuCtxV8 {
+    MockGpuCtxV7 v7;
+    uint64_t prefill_v3_calls = 0ull;
+    uint64_t batch_gqa_calls = 0ull;
+    uint64_t quest_bounds_calls = 0ull;
+    uint64_t i2s_m1_calls = 0ull;
+    uint64_t nvfp4_m1_calls = 0ull;
+    uint64_t fp8_block_calls = 0ull;
+
+    static int32_t prefill_v3_fn(void* ctx, uint64_t tid, int32_t qtype, const float* x, uint32_t M, uint32_t rows, uint32_t cols, float* y) {
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || tid == 0ull || !x || !y || M < 32u) return 0;
+        self->prefill_v3_calls += 1ull;
+        return MockGpuCtxV7::linear_wrap(&self->v7, tid, qtype, x, M, rows, cols, y);
+    }
+    static int32_t batch_gqa_fn(void* ctx, uint64_t sid, uint32_t layer_idx, const float* q,
+                                const float* const* kp, const float* const* vp, const uint32_t* slens,
+                                uint32_t B, uint32_t max_seq, uint32_t NH, uint32_t NKV, uint32_t HD,
+                                float inv_sqrt_d, float* out) {
+        (void)sid; (void)layer_idx; (void)q; (void)kp; (void)vp; (void)slens;
+        (void)max_seq; (void)NH; (void)NKV; (void)HD; (void)inv_sqrt_d; (void)out;
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || !kp || !vp || !slens || B == 0u) return 0;
+        self->batch_gqa_calls += 1ull;
+        return 0; // Fall back to exact CPU batch attention after confirming hook dispatch
+    }
+    static int32_t quest_bounds_fn(void* ctx, uint64_t sid, uint32_t layer_idx, const float* k_pages,
+                                   uint32_t P, uint32_t psz, uint32_t HD, float* kmin, float* kmax) {
+        (void)sid; (void)layer_idx;
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || !k_pages || !kmin || !kmax || P == 0u || psz == 0u || HD == 0u) return 0;
+        self->quest_bounds_calls += 1ull;
+        for (uint32_t p = 0u; p < P; ++p) {
+            for (uint32_t d = 0u; d < HD; ++d) {
+                float mn = k_pages[(static_cast<size_t>(p) * psz) * HD + d];
+                float mx = mn;
+                for (uint32_t j = 1u; j < psz; ++j) {
+                    const float val = k_pages[(static_cast<size_t>(p) * psz + j) * HD + d];
+                    if (val < mn) mn = val;
+                    if (val > mx) mx = val;
+                }
+                kmin[static_cast<size_t>(p) * HD + d] = mn;
+                kmax[static_cast<size_t>(p) * HD + d] = mx;
+            }
+        }
+        return 1;
+    }
+    static int32_t i2s_m1_fn(void* ctx, uint64_t tid, const float* x, uint32_t rows, uint32_t cols, float* y) {
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || tid == 0ull || !x || !y) return 0;
+        MockGpuTensor* t = self->v7.v6.v2.base.find(tid);
+        if (!t || t->qtype != NEXUS_QTYPE_I2_S || t->rows != rows || t->cols != cols) return 0;
+        self->i2s_m1_calls += 1ull;
+        if (nexus_i2_s_gemm_f32(t->raw.data(), rows, cols, x, y, 1u) != 0) return 0;
+        self->v7.v6.v2.base.linear_calls += 1ull;
+        return 1;
+    }
+    static int32_t nvfp4_m1_fn(void* ctx, uint64_t tid, const float* x, uint32_t rows, uint32_t cols, float* y) {
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || tid == 0ull || !x || !y) return 0;
+        MockGpuTensor* t = self->v7.v6.v2.base.find(tid);
+        if (!t || t->qtype != NEXUS_QTYPE_NVFP4 || t->rows != rows || t->cols != cols) return 0;
+        self->nvfp4_m1_calls += 1ull;
+        if (nexus_nvfp4_gemm_f32(t->raw.data(), rows, cols, x, y, 1u) != 0) return 0;
+        self->v7.v6.v2.base.linear_calls += 1ull;
+        return 1;
+    }
+    static int32_t fp8_block_fn(void* ctx, const uint8_t* w_fp8, const float* scales,
+                                uint32_t rows, uint32_t cols, uint32_t br, uint32_t bc,
+                                const float* x, uint32_t M, float* y) {
+        auto* self = static_cast<MockGpuCtxV8*>(ctx);
+        if (!self || !w_fp8 || !scales || !x || !y) return 0;
+        self->fp8_block_calls += 1ull;
+        return (nexus_fp8_e4m3_block_gemm_f32(w_fp8, scales, rows, cols, br, bc, x, y, M) == 0) ? 1 : 0;
+    }
+};
+
+static NexusStreamGpuHooksV8 make_mock_v8_hooks() {
+    NexusStreamGpuHooksV8 h8{};
+    h8.soa_gemm_prefill_v3_gpu = &MockGpuCtxV8::prefill_v3_fn;
+    h8.batch_seq_gqa_attend_gpu = &MockGpuCtxV8::batch_gqa_fn;
+    h8.quest_page_bounds_gpu = &MockGpuCtxV8::quest_bounds_fn;
+    h8.i2s_gemv_m1_gpu = &MockGpuCtxV8::i2s_m1_fn;
+    h8.nvfp4_gemv_m1_gpu = &MockGpuCtxV8::nvfp4_m1_fn;
+    h8.fp8_block_gemm_gpu = &MockGpuCtxV8::fp8_block_fn;
+    return h8;
+}
+
+static void test_64_v61_hooks_v8_dispatch_and_counters() {
+    const auto tmp = std::filesystem::temp_directory_path();
+    const auto q4k_p = tmp / "nexus_v61_t64_q4k.gguf";
+    const auto i2s_p = tmp / "nexus_v61_t64_i2s.gguf";
+    const auto nv_p  = tmp / "nexus_v61_t64_nvfp4.gguf";
+    const auto fp8_p = tmp / "nexus_v61_t64_fp8.gguf";
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 64u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamGpuHooksV8 h8 = make_mock_v8_hooks();
+
+    auto make_h1 = [](MockGpuCtxV8& m) {
+        m.v7.v6.v2.base.max_bytes = 8u * 1024u * 1024u;
+        NexusStreamGpuHooks h1{};
+        h1.user_ctx = &m;
+        h1.put_tensor = [](void* c, uint64_t t, int32_t q, const void* d, uint64_t n, uint32_t r, uint32_t k) {
+            return MockGpuCtxV7::put_wrap(&static_cast<MockGpuCtxV8*>(c)->v7, t, q, d, n, r, k);
+        };
+        h1.linear_f32 = [](void* c, uint64_t t, int32_t q, const float* x, uint32_t M, uint32_t r, uint32_t k, float* y) {
+            return MockGpuCtxV7::linear_wrap(&static_cast<MockGpuCtxV8*>(c)->v7, t, q, x, M, r, k, y);
+        };
+        h1.stream_linear_f32 = [](void* c, int32_t q, const void* d, uint64_t n, const float* x, uint32_t M, uint32_t r, uint32_t k, uint64_t cap, float* y) {
+            return MockGpuCtxV7::stream_wrap(&static_cast<MockGpuCtxV8*>(c)->v7, q, d, n, x, M, r, k, cap, y);
+        };
+        h1.remove_tensor = [](void* c, uint64_t t) {
+            MockGpuCtxV7::remove_wrap(&static_cast<MockGpuCtxV8*>(c)->v7, t);
+        };
+        h1.vram_budget_bytes = 8u * 1024u * 1024u;
+        return h1;
+    };
+
+    // Q4_K M=32 prefill v3 + batch_seq_gqa + quest_page_bounds
+    build_v61_qtype_gguf(q4k_p, 61064u, NEXUS_QTYPE_Q4_K, 32u, 256u, 256u, 1u, 4u, 2u, 64u);
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(q4k_p.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t64 open Q4_K");
+    if (rt) {
+        MockGpuCtxV8 mock;
+        NexusStreamGpuHooks h1 = make_h1(mock);
+        check_ok(nexus_streaming_runtime_attach_gpu_v8(rt, &h1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &h8) == 0,
+                 "t64 attach_gpu_v8 Q4_K");
+        std::vector<int32_t> p32(32u);
+        for (uint32_t i = 0u; i < 32u; ++i) p32[i] = static_cast<int32_t>(i % 32u);
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, p32.data(), 32u, 0u, logits.data()) == 0, "t64 prefill v3");
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 1, 4u, 2u) == 0, "t64 quest on");
+        const int32_t t1 = 3;
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, &t1, 1u, 32u, logits.data()) == 0, "t64 quest bounds");
+        check_ok(nexus_streaming_runtime_set_quest_kv_config(rt, 0, 0u, 0u) == 0, "t64 quest off");
+        uint32_t slots[4] = {0u, 1u, 2u, 3u};
+        int32_t btoks[4] = {1, 2, 3, 4};
+        std::vector<float> bout(4u * 32u);
+        check_ok(nexus_streaming_runtime_step_batch(rt, slots, btoks, 4u, bout.data()) == 0, "t64 batch gqa");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0, "t64 stats_v10 Q4_K");
+        check_ok(mock.prefill_v3_calls > 0ull && v10.opencl_prefill_v3_calls > 0ull &&
+                 mock.quest_bounds_calls > 0ull && mock.batch_gqa_calls > 0ull,
+                 "t64 prefill_v3 + quest_bounds + batch_gqa fired");
+        nexus_streaming_runtime_attach_gpu_v8(rt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        check_ok(mock.v7.v6.v2.base.slots.empty() && mock.v7.v6.v2.base.bytes_resident == 0ull, "t64 Q4_K 0 B leak");
+        nexus_streaming_runtime_destroy(rt);
+    }
+
+    // I2_S M=1 GPU hook
+    build_v61_qtype_gguf(i2s_p, 61065u, NEXUS_QTYPE_I2_S, 32u, 128u, 128u, 1u, 4u, 2u, 32u);
+    NexusStreamingRuntime* rt_i = nexus_streaming_runtime_open_gguf(i2s_p.string().c_str(), &cfg);
+    check_ok(rt_i != nullptr, "t64 open I2_S");
+    if (rt_i) {
+        MockGpuCtxV8 mock;
+        NexusStreamGpuHooks h1 = make_h1(mock);
+        check_ok(nexus_streaming_runtime_attach_gpu_v8(rt_i, &h1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &h8) == 0,
+                 "t64 attach_gpu_v8 I2_S");
+        const int32_t tok = 1;
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_i, &tok, 1u, 0u, logits.data()) == 0, "t64 I2_S M=1");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt_i, &v10) == 0 &&
+                 mock.i2s_m1_calls > 0ull && v10.i2s_nvfp4_gemm_calls > 0ull,
+                 "t64 i2s_gemv_m1_gpu fired");
+        nexus_streaming_runtime_attach_gpu_v8(rt_i, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        nexus_streaming_runtime_destroy(rt_i);
+    }
+
+    // NVFP4 M=1 GPU hook
+    build_v61_qtype_gguf(nv_p, 61066u, NEXUS_QTYPE_NVFP4, 32u, 64u, 128u, 1u, 2u, 1u, 32u);
+    NexusStreamingRuntime* rt_n = nexus_streaming_runtime_open_gguf(nv_p.string().c_str(), &cfg);
+    check_ok(rt_n != nullptr, "t64 open NVFP4");
+    if (rt_n) {
+        MockGpuCtxV8 mock;
+        NexusStreamGpuHooks h1 = make_h1(mock);
+        check_ok(nexus_streaming_runtime_attach_gpu_v8(rt_n, &h1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &h8) == 0,
+                 "t64 attach_gpu_v8 NVFP4");
+        const int32_t tok = 2;
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_n, &tok, 1u, 0u, logits.data()) == 0, "t64 NVFP4 M=1");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt_n, &v10) == 0 &&
+                 mock.nvfp4_m1_calls > 0ull && v10.i2s_nvfp4_gemm_calls > 0ull,
+                 "t64 nvfp4_gemv_m1_gpu fired");
+        nexus_streaming_runtime_attach_gpu_v8(rt_n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        nexus_streaming_runtime_destroy(rt_n);
+    }
+
+    // FP8_E4M3 block-GEMM GPU hook (uses stream_linear_f32=nullptr so run_weight_f32 hits fp8_block_gemm_gpu)
+    build_v61_qtype_gguf(fp8_p, 61067u, NEXUS_QTYPE_FP8_E4M3, 32u, 64u, 128u, 1u, 2u, 1u, 32u);
+    NexusStreamingRuntime* rt_f = nexus_streaming_runtime_open_gguf(fp8_p.string().c_str(), &cfg);
+    check_ok(rt_f != nullptr, "t64 open FP8");
+    if (rt_f) {
+        MockGpuCtxV8 mock;
+        NexusStreamGpuHooks h1 = make_h1(mock);
+        h1.put_tensor = nullptr;
+        h1.vram_budget_bytes = 0ull;
+        check_ok(nexus_streaming_runtime_attach_gpu_v8(rt_f, &h1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &h8) == 0,
+                 "t64 attach_gpu_v8 FP8");
+        const int32_t tok = 3;
+        std::vector<float> logits(32u);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt_f, &tok, 1u, 0u, logits.data()) == 0 && all_finite(logits),
+                 "t64 FP8 block-GEMM");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt_f, &v10) == 0 &&
+                 mock.fp8_block_calls > 0ull && v10.fp8_block_gemm_calls > 0ull,
+                 "t64 fp8_block_gemm_gpu fired");
+        nexus_streaming_runtime_attach_gpu_v8(rt_f, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        nexus_streaming_runtime_destroy(rt_f);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(q4k_p, ec);
+    std::filesystem::remove(i2s_p, ec);
+    std::filesystem::remove(nv_p, ec);
+    std::filesystem::remove(fp8_p, ec);
+    std::printf("[INFO] Test 64 (v61.0 HooksV8 all 6 callbacks & StatsV10 counters) complete\n");
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== NEXUS v60.0 ABSOLUTE Native Runtime Tests ===\n");
+    std::printf("=== NEXUS v61.0 OMNIPOTENCE Native Runtime Tests ===\n");
     test_tokenizers();
     test_dense_runtime_qtype(0,                   "Dense F32 / FP32 KV",       1e-4f, NEXUS_RT_KV_FP32);
     test_dense_runtime_qtype(NEXUS_QTYPE_Q4_0,    "Dense Q4_0 / FP32 KV",      1e-3f, NEXUS_RT_KV_FP32);
@@ -10554,6 +11206,14 @@ int main() {
     test_54_v60_prefix_checkpoint_resume_exact_parity();
     test_55_v60_tree_spec_kl0_and_breakeven_pause();
     test_56_v60_absolute_e2e();
+    test_57_v61_abi_sizes_and_null_guards();
+    test_58_v61_i2s_nvfp4_metadata_and_runtime();
+    test_59_v61_step_batch_parity();
+    test_60_v61_reset_slot_isolation();
+    test_61_v61_quest_kv_config_and_budget();
+    test_62_v61_grammar_mask_enforcement();
+    test_63_v61_eagle_head_kl0();
+    test_64_v61_hooks_v8_dispatch_and_counters();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

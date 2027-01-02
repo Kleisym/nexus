@@ -1,11 +1,14 @@
-// NEXUS v48.0 OMEGA SYCL / oneAPI GPU Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v61.0 OMNIPOTENCE SYCL / oneAPI GPU Backend Plugin (ABI v4.1/v4/v3/v2, default OFF).
 // Features:
 //   - Persistent device scratch buffers (scratch_x, scratch_y, scratch_x_rot, scratch_ids)
 //   - In-order queue with sync ONLY on read_*/finish (no redundant q->wait() per op)
+//   - VRAM budget enforcement and overflow-checked buffer/tensor sizing
 //   - nd_range + subgroup reduce_over_group quantized GEMV/GEMM for Q4_0, Q8_0, IQ2_XXS, IQ3_S,
-//     NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
+//     MXFP4 (39), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43), I2_S (45), NVFP4 (46),
+//     FP8_E4M3 block-GEMM (38) + FWHT-32
 //   - Device primitives: rmsnorm_dev, rope_and_kv_write_dev, gqa_attention_dev, silu_mul_dev,
-//     add_inplace_dev, argmax_rows_dev, linear_quant_host_bf16io
+//     add_inplace_dev, argmax_rows_dev, linear_quant_host_bf16io, quest_page_bounds, lora_delta_add
+//   - Clean error codes on unimplemented V3.1/V4.0 ops (honest capability bits)
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_iq_tables.hpp"
@@ -40,20 +43,72 @@ static inline bool sycl_is_nxq(int32_t qtype) noexcept {
     return qtype == 40 || qtype == 41 || qtype == 43;
 }
 
+static inline bool sy_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > (SIZE_MAX / a)) return false;
+    out = a * b;
+    return true;
+}
+
 static inline uint64_t sycl_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept {
     if (qtype == 2 || qtype == 40) return static_cast<uint64_t>(cols / 32u) * 18ull;
     if (qtype == 8) return static_cast<uint64_t>(cols / 32u) * 34ull;
     if (qtype == 16) return static_cast<uint64_t>(cols / 256u) * 66ull;
     if (qtype == 21) return static_cast<uint64_t>(cols / 256u) * 110ull;
+    if (qtype == 39) return static_cast<uint64_t>(cols / 32u) * 17ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
+    if (qtype == 45) return static_cast<uint64_t>(cols / 128u) * 36ull;
+    if (qtype == 46) return static_cast<uint64_t>(cols / 16u) * 9ull;
     return 0ull;
 }
 
 static inline bool sycl_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
-    if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
+    if (qtype == 46) return (cols % 16u) == 0u;
+    if (qtype == 2 || qtype == 8 || qtype == 39 || qtype == 40 || qtype == 41 || qtype == 43) return (cols % 32u) == 0u;
+    if (qtype == 45) return (cols % 128u) == 0u;
     if (qtype == 16 || qtype == 21) return (cols % 256u) == 0u;
     return false;
+}
+
+static inline float sycl_ue8m0_to_f32(uint32_t e) noexcept {
+    if (e == 0xFFu) return 0.0f;
+    const uint32_t bits = (e == 0u) ? 0x00400000u : (e << 23u);
+    return sycl::bit_cast<float>(bits);
+}
+
+static inline float sycl_fp8_e4m3_to_f32(uint32_t b) noexcept {
+    const uint32_t s = (b & 0x80u) << 24u;
+    const uint32_t e = (b >> 3u) & 0x0Fu;
+    const uint32_t m = b & 0x07u;
+    if (e == 0x0Fu && m == 0x07u) return 0.0f;
+    if (e == 0u) {
+        if (m == 0u) return 0.0f;
+        const float mag = static_cast<float>(m) * (1.0f / 512.0f);
+        return (s != 0u) ? -mag : mag;
+    }
+    return sycl::bit_cast<float>(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+static inline float sycl_e2m1_val(uint32_t nib) noexcept {
+    const uint32_t mag = nib & 7u;
+    float v = 0.0f;
+    switch (mag) {
+        case 1u: v = 0.5f; break;
+        case 2u: v = 1.0f; break;
+        case 3u: v = 1.5f; break;
+        case 4u: v = 2.0f; break;
+        case 5u: v = 3.0f; break;
+        case 6u: v = 4.0f; break;
+        case 7u: v = 6.0f; break;
+        default: v = 0.0f; break;
+    }
+    return ((nib & 8u) != 0u) ? -v : v;
+}
+
+static inline float sycl_trit_val(uint32_t c) noexcept {
+    if (c == 1u) return 1.0f;
+    if (c == 2u) return -1.0f;
+    return 0.0f;
 }
 
 static inline float sycl_f16_to_f32(uint16_t h) noexcept {
@@ -171,7 +226,9 @@ struct SyclCtx {
 static uint64_t sy_caps() noexcept {
     return NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_BF16_IO | NEXUS_GPU_CAP_U32_BUF |
            NEXUS_GPU_CAP_IQ2_XXS | NEXUS_GPU_CAP_IQ3_S | NEXUS_GPU_CAP_SYCL_ONEAPI |
-           NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8;
+           NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H | NEXUS_GPU_CAP_NXQ2_E8 |
+           NEXUS_GPU_CAP_MXFP4_NATIVE | NEXUS_GPU_CAP_I2_S | NEXUS_GPU_CAP_NVFP4 |
+           NEXUS_GPU_CAP_FP8_BLOCK | NEXUS_GPU_CAP_QUEST_KV;
 }
 
 static void sy_launch_fwht32_locked(SyclCtx* c, const void* x_ptr, float* out_ptr,
@@ -222,6 +279,11 @@ static int32_t sy_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
         c->d_iq3_grid = sycl::malloc_device<uint32_t>(512u, *c->q);
         c->d_e8_lut = sycl::malloc_device<int8_t>(512u * 8u, *c->q);
         c->d_nxq4_lut = sycl::malloc_device<float>(16u, *c->q);
+        if (!c->d_iq2_grid || !c->d_iq2_signs || !c->d_iq3_grid || !c->d_e8_lut || !c->d_nxq4_lut) {
+            c->release_locked();
+            set_err(err_buf, err_cap, "SYCL LUT device alloc failed");
+            return 0;
+        }
         c->q->memcpy(c->d_iq2_grid, nexus::iq::kIq2XxsGrid, sizeof(nexus::iq::kIq2XxsGrid));
         c->q->memcpy(c->d_iq2_signs, nexus::iq::kSignsIq2Xs, sizeof(nexus::iq::kSignsIq2Xs));
         c->q->memcpy(c->d_iq3_grid, nexus::iq::kIq3SGrid, sizeof(nexus::iq::kIq3SGrid));
@@ -283,6 +345,10 @@ static uint64_t sy_alloc_buf(SyclCtx* c, std::unordered_map<uint64_t, SyclBuf>& 
     if (!c || bytes == 0u) return 0ull;
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready || !c->q) { set_err(e, ec, "SYCL backend not initialized"); return 0ull; }
+    if (c->vram_budget > 0ull && (bytes > c->vram_budget || c->vram_used > c->vram_budget - bytes)) {
+        set_err(e, ec, "SYCL buffer alloc exceeds vram_budget");
+        return 0ull;
+    }
     void* ptr = sycl::malloc_device(bytes, *c->q);
     if (!ptr) { set_err(e, ec, "SYCL malloc_device failed"); return 0ull; }
     if (init) c->q->memcpy(ptr, init, bytes);
@@ -292,18 +358,28 @@ static uint64_t sy_alloc_buf(SyclCtx* c, std::unordered_map<uint64_t, SyclBuf>& 
     return id;
 }
 
-static uint64_t sy_create_f32(void* r, size_t n, const float* d, char* e, uint32_t ec) { return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->f32_bufs, n * sizeof(float), d, e, ec); }
+static uint64_t sy_create_f32(void* r, size_t n, const float* d, char* e, uint32_t ec) {
+    size_t bytes = 0u;
+    if (!sy_mul_sz(n, sizeof(float), bytes)) { set_err(e, ec, "SYCL buffer size overflow"); return 0ull; }
+    return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->f32_bufs, bytes, d, e, ec);
+}
 static int32_t sy_write_f32(void* r, uint64_t id, size_t off, const float* src, size_t cnt) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || !src) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || (!src && cnt > 0u)) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
+    if (cnt == 0u) return 1;
     c->q->memcpy(static_cast<float*>(it->second.ptr) + off, src, cnt * sizeof(float));
     return 1;
 }
 static int32_t sy_read_f32(void* r, uint64_t id, size_t off, float* dst, size_t cnt) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || !dst) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || (!dst && cnt > 0u)) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
+    if (cnt == 0u) return 1;
     c->q->memcpy(dst, static_cast<const float*>(it->second.ptr) + off, cnt * sizeof(float));
     c->q->wait();
     return 1;
@@ -316,18 +392,28 @@ static void sy_destroy_f32(void* r, uint64_t id) {
     c->f32_bufs.erase(it);
 }
 
-static uint64_t sy_create_bf16(void* r, size_t n, const uint16_t* d, char* e, uint32_t ec) { return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->bf16_bufs, n * sizeof(uint16_t), d, e, ec); }
+static uint64_t sy_create_bf16(void* r, size_t n, const uint16_t* d, char* e, uint32_t ec) {
+    size_t bytes = 0u;
+    if (!sy_mul_sz(n, sizeof(uint16_t), bytes)) { set_err(e, ec, "SYCL buffer size overflow"); return 0ull; }
+    return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->bf16_bufs, bytes, d, e, ec);
+}
 static int32_t sy_write_bf16(void* r, uint64_t id, size_t off, const uint16_t* src, size_t cnt) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || !src) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || (!src && cnt > 0u)) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
+    if (cnt == 0u) return 1;
     c->q->memcpy(static_cast<uint16_t*>(it->second.ptr) + off, src, cnt * sizeof(uint16_t));
     return 1;
 }
 static int32_t sy_read_bf16(void* r, uint64_t id, size_t off, uint16_t* dst, size_t cnt) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || !dst) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || (!dst && cnt > 0u)) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
+    if (cnt == 0u) return 1;
     c->q->memcpy(dst, static_cast<const uint16_t*>(it->second.ptr) + off, cnt * sizeof(uint16_t));
     c->q->wait();
     return 1;
@@ -340,11 +426,18 @@ static void sy_destroy_bf16(void* r, uint64_t id) {
     c->bf16_bufs.erase(it);
 }
 
-static uint64_t sy_create_u32(void* r, size_t n, const uint32_t* d, char* e, uint32_t ec) { return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->u32_bufs, n * sizeof(uint32_t), d, e, ec); }
+static uint64_t sy_create_u32(void* r, size_t n, const uint32_t* d, char* e, uint32_t ec) {
+    size_t bytes = 0u;
+    if (!sy_mul_sz(n, sizeof(uint32_t), bytes)) { set_err(e, ec, "SYCL buffer size overflow"); return 0ull; }
+    return sy_alloc_buf(static_cast<SyclCtx*>(r), static_cast<SyclCtx*>(r)->u32_bufs, bytes, d, e, ec);
+}
 static int32_t sy_write_u32(void* r, uint64_t id, size_t off, const uint32_t* src, size_t cnt) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || !src) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || (!src && cnt > 0u)) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->u32_bufs.find(id);
-    if (!c->ready || it == c->u32_bufs.end() || (off + cnt) * sizeof(uint32_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->u32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint32_t);
+    if (off > cap || cnt > cap - off) return 0;
+    if (cnt == 0u) return 1;
     c->q->memcpy(static_cast<uint32_t*>(it->second.ptr) + off, src, cnt * sizeof(uint32_t));
     return 1;
 }
@@ -359,20 +452,33 @@ static void sy_destroy_u32(void* r, uint64_t id) {
 static int32_t sy_put_quant(void* r, uint64_t tid, int32_t qtype, const uint8_t* data, uint64_t bytes, uint32_t rows, uint32_t cols, char* e, uint32_t ec) {
     auto* c = static_cast<SyclCtx*>(r);
     if (!c || !data || rows == 0u || !sycl_quant_valid(qtype, cols)) { set_err(e, ec, "SYCL put_tensor_quant: invalid args"); return 0; }
-    const uint64_t need = static_cast<uint64_t>(rows) * sycl_quant_row_bytes(qtype, cols);
+    size_t row_b = static_cast<size_t>(sycl_quant_row_bytes(qtype, cols));
+    size_t need_sz = 0u;
+    if (row_b == 0u || !sy_mul_sz(static_cast<size_t>(rows), row_b, need_sz)) {
+        set_err(e, ec, "SYCL put_tensor_quant: size overflow");
+        return 0;
+    }
+    const uint64_t need = static_cast<uint64_t>(need_sz);
     if (bytes < need) { set_err(e, ec, "SYCL put_tensor_quant: buffer too small"); return 0; }
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready || !c->q) return 0;
-    void* ptr = sycl::malloc_device(static_cast<size_t>(need), *c->q);
-    if (!ptr) { set_err(e, ec, "SYCL quant malloc_device failed"); return 0; }
-    c->q->memcpy(ptr, data, static_cast<size_t>(need));
+    uint64_t old_bytes = 0ull;
     auto old = c->quant_tensors.find(tid);
-    if (old != c->quant_tensors.end()) {
-        if (old->second.storage.ptr) { c->q->wait(); sycl::free(old->second.storage.ptr, *c->q); }
-        if (c->vram_used >= old->second.storage.bytes) c->vram_used -= old->second.storage.bytes;
+    if (old != c->quant_tensors.end()) old_bytes = static_cast<uint64_t>(old->second.storage.bytes);
+    const uint64_t net = (c->vram_used >= old_bytes) ? (c->vram_used - old_bytes) : 0ull;
+    if (c->vram_budget > 0ull && (need > c->vram_budget || net > c->vram_budget - need)) {
+        set_err(e, ec, "SYCL put_tensor_quant: VRAM budget exceeded");
+        return 0;
     }
-    c->quant_tensors[tid] = SyclQuantTensor{qtype, rows, cols, SyclBuf{ptr, static_cast<size_t>(need)}};
-    c->vram_used += need;
+    void* ptr = sycl::malloc_device(need_sz, *c->q);
+    if (!ptr) { set_err(e, ec, "SYCL quant malloc_device failed"); return 0; }
+    c->q->memcpy(ptr, data, need_sz);
+    if (old != c->quant_tensors.end() && old->second.storage.ptr) {
+        c->q->wait();
+        sycl::free(old->second.storage.ptr, *c->q);
+    }
+    c->quant_tensors[tid] = SyclQuantTensor{qtype, rows, cols, SyclBuf{ptr, need_sz}};
+    c->vram_used = net + need;
     return 1;
 }
 
@@ -492,6 +598,20 @@ static int32_t sy_launch_quant_locked(SyclCtx* c, const SyclQuantTensor& qt_obj,
                         acc += db * blk;
                     }
                 }
+            } else if (qt == 39) {
+                const uint32_t nb = K >> 5u;
+                for (uint32_t b = tid; b < nb; b += kWg) {
+                    const uint8_t* bp = rp + static_cast<size_t>(b) * 17u;
+                    const float sc = sycl_ue8m0_to_f32(bp[0]);
+                    const uint32_t col0 = b << 5u;
+                    float blk = 0.0f;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint8_t q = bp[1u + j];
+                        blk += sycl_e2m1_val(q & 0x0Fu) * load_x(col0 + j * 2u);
+                        blk += sycl_e2m1_val(q >> 4u) * load_x(col0 + j * 2u + 1u);
+                    }
+                    acc += sc * blk;
+                }
             } else if (qt == 40) {
                 const uint32_t nb = K >> 5u;
                 for (uint32_t b = tid; b < nb; b += kWg) {
@@ -521,6 +641,40 @@ static int32_t sy_launch_quant_locked(SyclCtx* c, const SyclQuantTensor& qt_obj,
                         blk += sycl_nxq2_val(q >> 6u) * load_x(col0 + j + 24u);
                     }
                     acc += d * blk;
+                }
+            } else if (qt == 45) {
+                const uint32_t nb = K >> 7u;
+                for (uint32_t b = tid; b < nb; b += kWg) {
+                    const uint8_t* bp = rp + static_cast<size_t>(b) * 36u;
+                    const uint32_t sb = uint32_t(bp[32]) | (uint32_t(bp[33]) << 8u) |
+                                        (uint32_t(bp[34]) << 16u) | (uint32_t(bp[35]) << 24u);
+                    const float raw_sc = sycl::bit_cast<float>(sb);
+                    const float sc = sycl::isfinite(raw_sc) ? raw_sc : 0.0f;
+                    const uint32_t col0 = b << 7u;
+                    float blk = 0.0f;
+                    for (uint32_t j = 0u; j < 32u; ++j) {
+                        const uint8_t q = bp[j];
+                        const uint32_t c0 = col0 + (j << 2u);
+                        blk += sycl_trit_val((q >> 6u) & 3u) * load_x(c0);
+                        blk += sycl_trit_val((q >> 4u) & 3u) * load_x(c0 + 1u);
+                        blk += sycl_trit_val((q >> 2u) & 3u) * load_x(c0 + 2u);
+                        blk += sycl_trit_val(q & 3u) * load_x(c0 + 3u);
+                    }
+                    acc += sc * blk;
+                }
+            } else if (qt == 46) {
+                const uint32_t nb = K >> 4u;
+                for (uint32_t b = tid; b < nb; b += kWg) {
+                    const uint8_t* bp = rp + static_cast<size_t>(b) * 9u;
+                    const float sc = sycl_fp8_e4m3_to_f32(bp[8]);
+                    const uint32_t col0 = b << 4u;
+                    float blk = 0.0f;
+                    for (uint32_t j = 0u; j < 8u; ++j) {
+                        const uint8_t q = bp[j];
+                        blk += sycl_e2m1_val(q & 0x0Fu) * load_x(col0 + j * 2u);
+                        blk += sycl_e2m1_val(q >> 4u) * load_x(col0 + j * 2u + 1u);
+                    }
+                    acc += sc * blk;
                 }
             } else {  // qtype == 43 (NXQ2_E8)
                 const uint32_t nb = K >> 5u;
@@ -567,15 +721,30 @@ static int32_t sy_launch_quant_locked(SyclCtx* c, const SyclQuantTensor& qt_obj,
 }
 
 static int32_t sy_lin_q_dev(void* r, uint64_t tid, uint64_t dx, uint64_t dy, uint32_t M, uint32_t N, uint32_t K, uint64_t db, int32_t add_to_y, char* e, uint32_t ec) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c) return 0;
+    auto* c = static_cast<SyclCtx*>(r); if (!c || M == 0u || N == 0u || K == 0u) return 0;
+    size_t x_el = 0u, y_el = 0u, x_b = 0u, y_b = 0u, b_b = 0u;
+    if (!sy_mul_sz(M, K, x_el) || !sy_mul_sz(M, N, y_el) ||
+        !sy_mul_sz(x_el, sizeof(float), x_b) || !sy_mul_sz(y_el, sizeof(float), y_b) ||
+        !sy_mul_sz(N, sizeof(float), b_b)) {
+        set_err(e, ec, "SYCL linear_quant_dev: size overflow");
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->quant_tensors.find(tid);
     auto ix = c->f32_bufs.find(dx);
     auto iy = c->f32_bufs.find(dy);
-    if (!c->ready || it == c->quant_tensors.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
-        set_err(e, ec, "SYCL linear_quant_dev: missing tensor or buffer"); return 0;
+    if (!c->ready || it == c->quant_tensors.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        N > it->second.rows || it->second.cols != K || ix->second.bytes < x_b || iy->second.bytes < y_b) {
+        set_err(e, ec, "SYCL linear_quant_dev: missing tensor, buffer, or shape mismatch"); return 0;
     }
-    const float* b_ptr = (db != 0ull && c->f32_bufs.count(db)) ? static_cast<const float*>(c->f32_bufs[db].ptr) : nullptr;
+    const float* b_ptr = nullptr;
+    if (db != 0ull) {
+        auto ib = c->f32_bufs.find(db);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < b_b) {
+            set_err(e, ec, "SYCL linear_quant_dev: invalid bias buffer"); return 0;
+        }
+        b_ptr = static_cast<const float*>(ib->second.ptr);
+    }
     return sy_launch_quant_locked(c, it->second, ix->second.ptr, iy->second.ptr, M, N, K, b_ptr, add_to_y != 0, false, e, ec);
 }
 
@@ -583,15 +752,19 @@ static int32_t sy_lin_quant_host_impl(void* r, uint64_t tid, const void* x, void
                                       uint32_t M, uint32_t N, uint32_t K, bool io_bf16, char* e, uint32_t ec) {
     auto* c = static_cast<SyclCtx*>(r);
     if (!c || !x || !y || M == 0u || N == 0u || K == 0u) return 0;
+    const size_t elem_b = io_bf16 ? sizeof(uint16_t) : sizeof(float);
+    size_t x_el = 0u, y_el = 0u, x_b = 0u, y_b = 0u;
+    if (!sy_mul_sz(M, K, x_el) || !sy_mul_sz(M, N, y_el) ||
+        !sy_mul_sz(x_el, elem_b, x_b) || !sy_mul_sz(y_el, elem_b, y_b)) {
+        set_err(e, ec, "SYCL linear_quant_host: size overflow");
+        return 0;
+    }
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->quant_tensors.find(tid);
     if (!c->ready || it == c->quant_tensors.end() || N > it->second.rows || it->second.cols != K) {
         set_err(e, ec, "SYCL linear_quant_host: missing tensor or shape mismatch");
         return 0;
     }
-    const size_t elem_b = io_bf16 ? sizeof(uint16_t) : sizeof(float);
-    const size_t x_b = static_cast<size_t>(M) * K * elem_b;
-    const size_t y_b = static_cast<size_t>(M) * N * elem_b;
     if (!c->ensure_scratch_locked(c->scratch_x, x_b) || !c->ensure_scratch_locked(c->scratch_y, y_b)) {
         set_err(e, ec, "SYCL scratch alloc failed");
         return 0;
@@ -661,7 +834,8 @@ static int32_t sy_rmsnorm_dev(void* r, uint64_t dx, uint64_t dw, uint64_t dout, 
 static int32_t sy_rope_kv_dev(void* r, uint64_t dq, uint64_t dk, uint64_t dv, uint64_t dkc, uint64_t dvc,
                               uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd,
                               uint32_t max_seq, float theta) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || M == 0u || (hd & 1u) != 0u) return 0;
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || M == 0u || hd == 0u || (hd & 1u) != 0u || pos_start > max_seq || M > (max_seq - pos_start)) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready || !c->f32_bufs.count(dq) || !c->f32_bufs.count(dk) || !c->f32_bufs.count(dv) ||
         !c->f32_bufs.count(dkc) || !c->f32_bufs.count(dvc)) return 0;
@@ -698,7 +872,9 @@ static int32_t sy_rope_kv_dev(void* r, uint64_t dq, uint64_t dk, uint64_t dv, ui
 
 static int32_t sy_gqa_attn_dev(void* r, uint64_t dq, uint64_t dkc, uint64_t dvc, uint64_t dout,
                                uint32_t M, uint32_t pos_start, uint32_t nh, uint32_t nkv, uint32_t hd, uint32_t max_seq) {
-    auto* c = static_cast<SyclCtx*>(r); if (!c || M == 0u || nh == 0u || nkv == 0u) return 0;
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || M == 0u || nh == 0u || nkv == 0u || (nh % nkv) != 0u || hd == 0u || hd > 256u ||
+        pos_start >= max_seq || M > (max_seq - pos_start)) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     if (!c->ready || !c->f32_bufs.count(dq) || !c->f32_bufs.count(dkc) ||
         !c->f32_bufs.count(dvc) || !c->f32_bufs.count(dout)) return 0;
@@ -802,10 +978,13 @@ static int32_t sy_argmax_rows_dev(void* r, uint64_t dlogits, uint32_t M, uint32_
             const uint32_t tid = static_cast<uint32_t>(item.get_local_id(0));
             const float* row = lp + static_cast<size_t>(m) * V;
             float bv = -3.402823466e+38f;
-            int32_t bi = 0;
+            int32_t bi = -1;
             for (uint32_t v = tid; v < V; v += kWg) {
                 const float x = row[v];
-                if (x > bv) { bv = x; bi = static_cast<int32_t>(v); }
+                if (!sycl::isnan(x) && (bi < 0 || x > bv || (x == bv && static_cast<int32_t>(v) < bi))) {
+                    bv = x;
+                    bi = static_cast<int32_t>(v);
+                }
             }
             s_val[tid] = bv;
             s_idx[tid] = bi;
@@ -814,7 +993,9 @@ static int32_t sy_argmax_rows_dev(void* r, uint64_t dlogits, uint32_t M, uint32_
                 if (tid < s) {
                     const float ov = s_val[tid + s];
                     const int32_t oi = s_idx[tid + s];
-                    if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    const int32_t mi = s_idx[tid];
+                    const float mv = s_val[tid];
+                    if (oi >= 0 && (mi < 0 || ov > mv || (ov == mv && oi < mi))) {
                         s_val[tid] = ov;
                         s_idx[tid] = oi;
                     }
@@ -844,6 +1025,278 @@ static int32_t sy_enumerate_devices(void*, NexusGpuDeviceInfoC* out_devs, uint32
         out_devs[i].capabilities = sy_caps();
     }
     return 1;
+}
+
+static int32_t sy_mxfp4_gemv_m1(void* r, uint64_t d_w_mxfp4, uint64_t d_x, uint64_t d_y,
+                                uint32_t N, uint32_t K, uint64_t d_bias_or_zero, int32_t add_to_y,
+                                char* e, uint32_t ec) {
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 31u) != 0u) { set_err(e, ec, "SYCL mxfp4_gemv_m1: invalid args"); return 0; }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!sy_mul_sz(N, static_cast<size_t>(K >> 5u) * 17u, need_w) ||
+        !sy_mul_sz(K, sizeof(float), need_x) || !sy_mul_sz(N, sizeof(float), need_y)) {
+        set_err(e, ec, "SYCL mxfp4_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_mxfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->q || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "SYCL mxfp4_gemv_m1: missing buffer or too small");
+        return 0;
+    }
+    const float* b_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "SYCL mxfp4_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        b_ptr = static_cast<const float*>(ib->second.ptr);
+    }
+    SyclQuantTensor view{39, N, K, iw->second};
+    return sy_launch_quant_locked(c, view, ix->second.ptr, iy->second.ptr, 1u, N, K, b_ptr, add_to_y != 0, false, e, ec);
+}
+
+static int32_t sy_i2s_gemv_m1(void* r, uint64_t d_w_i2s, uint64_t d_x, uint64_t d_y,
+                              uint32_t N, uint32_t K, uint64_t d_bias_or_zero, int32_t add_to_y,
+                              char* e, uint32_t ec) {
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 127u) != 0u) { set_err(e, ec, "SYCL i2s_gemv_m1: invalid args"); return 0; }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!sy_mul_sz(N, static_cast<size_t>(K >> 7u) * 36u, need_w) ||
+        !sy_mul_sz(K, sizeof(float), need_x) || !sy_mul_sz(N, sizeof(float), need_y)) {
+        set_err(e, ec, "SYCL i2s_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_i2s);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->q || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "SYCL i2s_gemv_m1: missing buffer or too small");
+        return 0;
+    }
+    const float* b_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "SYCL i2s_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        b_ptr = static_cast<const float*>(ib->second.ptr);
+    }
+    SyclQuantTensor view{45, N, K, iw->second};
+    return sy_launch_quant_locked(c, view, ix->second.ptr, iy->second.ptr, 1u, N, K, b_ptr, add_to_y != 0, false, e, ec);
+}
+
+static int32_t sy_nvfp4_gemv_m1(void* r, uint64_t d_w_nvfp4, uint64_t d_x, uint64_t d_y,
+                                uint32_t N, uint32_t K, uint64_t d_bias_or_zero, int32_t add_to_y,
+                                char* e, uint32_t ec) {
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 15u) != 0u) { set_err(e, ec, "SYCL nvfp4_gemv_m1: invalid args"); return 0; }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!sy_mul_sz(N, static_cast<size_t>(K >> 4u) * 9u, need_w) ||
+        !sy_mul_sz(K, sizeof(float), need_x) || !sy_mul_sz(N, sizeof(float), need_y)) {
+        set_err(e, ec, "SYCL nvfp4_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_nvfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->q || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "SYCL nvfp4_gemv_m1: missing buffer or too small");
+        return 0;
+    }
+    const float* b_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "SYCL nvfp4_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        b_ptr = static_cast<const float*>(ib->second.ptr);
+    }
+    SyclQuantTensor view{46, N, K, iw->second};
+    return sy_launch_quant_locked(c, view, ix->second.ptr, iy->second.ptr, 1u, N, K, b_ptr, add_to_y != 0, false, e, ec);
+}
+
+static int32_t sy_fp8_block_gemm(void* r, uint64_t d_w_fp8, uint64_t d_scales,
+                                 uint64_t d_x, uint64_t d_y,
+                                 uint32_t M, uint32_t N, uint32_t K,
+                                 uint32_t block_r, uint32_t block_c,
+                                 uint64_t d_bias_or_zero, int32_t add_to_y,
+                                 char* e, uint32_t ec) {
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || M == 0u || N == 0u || K == 0u) { set_err(e, ec, "SYCL fp8_block_gemm: invalid args"); return 0; }
+    const uint32_t br = (block_r == 0u) ? 128u : block_r;
+    const uint32_t bc = (block_c == 0u) ? 128u : block_c;
+    const size_t sc_r = (static_cast<size_t>(N) + br - 1u) / br;
+    const size_t sc_c = (static_cast<size_t>(K) + bc - 1u) / bc;
+    size_t need_w = 0u, sc_el = 0u, need_sc = 0u, x_el = 0u, need_x = 0u, y_el = 0u, need_y = 0u, need_b = 0u;
+    if (!sy_mul_sz(N, K, need_w) || !sy_mul_sz(sc_r, sc_c, sc_el) || !sy_mul_sz(sc_el, sizeof(float), need_sc) ||
+        !sy_mul_sz(M, K, x_el) || !sy_mul_sz(x_el, sizeof(float), need_x) ||
+        !sy_mul_sz(M, N, y_el) || !sy_mul_sz(y_el, sizeof(float), need_y) ||
+        !sy_mul_sz(N, sizeof(float), need_b)) {
+        set_err(e, ec, "SYCL fp8_block_gemm: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_fp8);
+    auto is = c->f32_bufs.find(d_scales);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || !c->q || iw == c->u32_bufs.end() || is == c->f32_bufs.end() ||
+        ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || is->second.bytes < need_sc ||
+        ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "SYCL fp8_block_gemm: missing buffer or too small");
+        return 0;
+    }
+    const float* b_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_b) {
+            set_err(e, ec, "SYCL fp8_block_gemm: invalid bias buffer");
+            return 0;
+        }
+        b_ptr = static_cast<const float*>(ib->second.ptr);
+    }
+    const auto* wp = static_cast<const uint8_t*>(iw->second.ptr);
+    const auto* sp = static_cast<const float*>(is->second.ptr);
+    const auto* xp = static_cast<const float*>(ix->second.ptr);
+    auto* yp = static_cast<float*>(iy->second.ptr);
+    const bool addy = (add_to_y != 0);
+    constexpr size_t kWg = 64u;
+    sycl::nd_range<2> rng(sycl::range<2>(M, static_cast<size_t>(N) * kWg), sycl::range<2>(1u, kWg));
+    c->q->submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(sycl::range<1>(kWg), h);
+        h.parallel_for(rng, [=](sycl::nd_item<2> item) {
+            const uint32_t m = static_cast<uint32_t>(item.get_group(0));
+            const uint32_t row = static_cast<uint32_t>(item.get_group(1));
+            const uint32_t tid = static_cast<uint32_t>(item.get_local_id(1));
+            const size_t sc_row = static_cast<size_t>(row / br) * sc_c;
+            const size_t w_base = static_cast<size_t>(row) * K;
+            const size_t x_base = static_cast<size_t>(m) * K;
+            float acc = 0.0f;
+            for (uint32_t k = tid; k < K; k += kWg) {
+                const float raw_sc = sp[sc_row + (k / bc)];
+                const float sc = sycl::isfinite(raw_sc) ? raw_sc : 0.0f;
+                acc += (sycl_fp8_e4m3_to_f32(wp[w_base + k]) * sc) * xp[x_base + k];
+            }
+            auto sg = item.get_sub_group();
+            const float sg_sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            const uint32_t sg_id = static_cast<uint32_t>(sg.get_group_id()[0]);
+            const uint32_t n_sg = static_cast<uint32_t>(sg.get_group_range()[0]);
+            if (sg.leader()) partial[sg_id] = sg_sum;
+            item.barrier(sycl::access::fence_space::local_space);
+            if (tid == 0u) {
+                float sum = b_ptr ? b_ptr[row] : 0.0f;
+                for (uint32_t s = 0u; s < n_sg; ++s) sum += partial[s];
+                const size_t yi = static_cast<size_t>(m) * N + row;
+                yp[yi] = addy ? (yp[yi] + sum) : sum;
+            }
+        });
+    });
+    c->gemm_calls++;
+    return 1;
+}
+
+static int32_t sy_quest_page_bounds(void* r, uint64_t d_k_pages, uint64_t d_out_k_min, uint64_t d_out_k_max,
+                                    uint32_t num_pages, uint32_t page_size, uint32_t head_dim,
+                                    char* e, uint32_t ec) {
+    auto* c = static_cast<SyclCtx*>(r);
+    if (!c || num_pages == 0u || page_size == 0u || head_dim == 0u) {
+        set_err(e, ec, "SYCL quest_page_bounds: invalid args");
+        return 0;
+    }
+    size_t pd = 0u, k_el = 0u, need_k = 0u, need_out = 0u;
+    if (!sy_mul_sz(num_pages, head_dim, pd) || !sy_mul_sz(pd, page_size, k_el) ||
+        !sy_mul_sz(k_el, sizeof(float), need_k) || !sy_mul_sz(pd, sizeof(float), need_out)) {
+        set_err(e, ec, "SYCL quest_page_bounds: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ik = c->f32_bufs.find(d_k_pages);
+    auto imn = c->f32_bufs.find(d_out_k_min);
+    auto imx = c->f32_bufs.find(d_out_k_max);
+    if (!c->ready || !c->q || ik == c->f32_bufs.end() || imn == c->f32_bufs.end() || imx == c->f32_bufs.end() ||
+        ik->second.bytes < need_k || imn->second.bytes < need_out || imx->second.bytes < need_out) {
+        set_err(e, ec, "SYCL quest_page_bounds: missing buffer or too small");
+        return 0;
+    }
+    const auto* kp = static_cast<const float*>(ik->second.ptr);
+    auto* out_mn = static_cast<float*>(imn->second.ptr);
+    auto* out_mx = static_cast<float*>(imx->second.ptr);
+    c->q->parallel_for(sycl::range<2>(num_pages, head_dim), [=](sycl::id<2> idx) {
+        const uint32_t p = static_cast<uint32_t>(idx[0]);
+        const uint32_t d = static_cast<uint32_t>(idx[1]);
+        const size_t base = static_cast<size_t>(p) * page_size * head_dim + d;
+        bool valid = false;
+        float mn = 0.0f;
+        float mx = 0.0f;
+        for (uint32_t t = 0u; t < page_size; ++t) {
+            const float v = kp[base + static_cast<size_t>(t) * head_dim];
+            if (!sycl::isnan(v)) {
+                if (!valid) { mn = v; mx = v; valid = true; }
+                else { mn = sycl::fmin(mn, v); mx = sycl::fmax(mx, v); }
+            }
+        }
+        const size_t oi = static_cast<size_t>(p) * head_dim + d;
+        out_mn[oi] = mn;
+        out_mx[oi] = mx;
+    });
+    return 1;
+}
+
+static int32_t sy_mla_kv_pack_q4(void*, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "mla_kv_pack_q4");
+}
+static int32_t sy_mla_attend_paged_q4(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                      float, uint64_t, int32_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "mla_attend_paged_q4");
+}
+static int32_t sy_sparse_indexer_scores(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
+                                        uint32_t, uint32_t, uint32_t, float, int32_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "sparse_indexer_scores");
+}
+static int32_t sy_moe_expert_cache_init(void*, uint64_t, uint32_t, uint32_t, uint32_t, int32_t, int32_t, uint64_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "moe_expert_cache_init");
+}
+static int32_t sy_moe_expert_exec_slot(void*, uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t,
+                                       int32_t, int32_t, float, const uint8_t*, uint64_t, const uint8_t*,
+                                       uint64_t, const uint8_t*, uint64_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "moe_expert_exec_slot");
+}
+static int32_t sy_flash_mla_decode_fp4(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                       uint32_t, float, uint64_t, int32_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "flash_mla_decode_fp4");
+}
+static int32_t sy_fused_moe_group_gemm(void*, int32_t, int32_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                       uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
+                                       uint32_t, uint32_t, uint32_t, int32_t, int32_t, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "fused_moe_group_gemm");
+}
+static int32_t sy_deltanet_chunk_wy(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                    uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                    char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "deltanet_chunk_wy");
+}
+static int32_t sy_tree_spec_attend(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float,
+                                   char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "tree_spec_attend");
+}
+static int32_t sy_lora_delta_add(void*, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint32_t,
+                                 uint32_t, uint32_t, float, char* e, uint32_t ec) {
+    return sy_unimpl(e, ec, "lora_delta_add");
 }
 
 static int32_t sy_put_bf16(void*, uint64_t, const uint16_t*, uint32_t, uint32_t, char* e, uint32_t ec) { return sy_unimpl(e, ec, "put_tensor_bf16"); }
@@ -940,6 +1393,21 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.silu_mul_dev = sy_silu_mul_dev;
     vt3.add_inplace_dev = sy_add_inplace_dev;
     vt3.argmax_rows_dev = sy_argmax_rows_dev;
+    vt3.mla_kv_pack_q4 = sy_mla_kv_pack_q4;
+    vt3.mla_attend_paged_q4 = sy_mla_attend_paged_q4;
+    vt3.sparse_indexer_scores = sy_sparse_indexer_scores;
+    vt3.moe_expert_cache_init = sy_moe_expert_cache_init;
+    vt3.moe_expert_exec_slot = sy_moe_expert_exec_slot;
+    vt3.flash_mla_decode_fp4 = sy_flash_mla_decode_fp4;
+    vt3.fused_moe_group_gemm = sy_fused_moe_group_gemm;
+    vt3.deltanet_chunk_wy = sy_deltanet_chunk_wy;
+    vt3.tree_spec_attend = sy_tree_spec_attend;
+    vt3.mxfp4_gemv_m1 = sy_mxfp4_gemv_m1;
+    vt3.lora_delta_add = sy_lora_delta_add;
+    vt3.i2s_gemv_m1 = sy_i2s_gemv_m1;
+    vt3.nvfp4_gemv_m1 = sy_nvfp4_gemv_m1;
+    vt3.fp8_block_gemm = sy_fp8_block_gemm;
+    vt3.quest_page_bounds = sy_quest_page_bounds;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

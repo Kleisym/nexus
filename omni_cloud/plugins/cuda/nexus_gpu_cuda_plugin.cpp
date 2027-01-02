@@ -1,5 +1,7 @@
-// NEXUS v60.0 ABSOLUTE Portable CUDA / AMD HIP-ROCm GPU Backend Plugin (ABI v4/v3/v2, default OFF).
+// NEXUS v61.0 OMNIPOTENCE Portable CUDA / AMD HIP-ROCm GPU Backend Plugin (ABI v4.1/v4/v3/v2, default OFF).
 // Uses nexus_cuda_hip_compat.hpp so the same source builds for NVIDIA CUDA or AMD HIP/ROCm (-DNEXUS_CUDA_USE_HIP=ON).
+// Includes RAII CUDA/HIP graph capture/replay cache, guarded dp4a/wmma dispatch, and V4.1 hooks
+// (I2_S 45, NVFP4 46, FP8_E4M3 block-GEMM 38, Quest KV page bounds).
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_bf16_x12_moe_sm89.hpp"
@@ -28,6 +30,12 @@ namespace {
 static void set_err(char* err_buf, uint32_t err_cap, const std::string& msg) noexcept {
     if (!err_buf || err_cap == 0u) return;
     std::snprintf(err_buf, err_cap, "%s", msg.c_str());
+}
+
+static inline bool cu_mul_sz(size_t a, size_t b, size_t& out) noexcept {
+    if (a != 0u && b > (SIZE_MAX / a)) return false;
+    out = a * b;
+    return true;
 }
 
 static inline bool cu_is_nxq(int32_t qtype) noexcept {
@@ -60,6 +68,8 @@ static inline uint64_t cu_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept
         case 23: return static_cast<uint64_t>(cols / 256u) * 136ull;
         case 29: return static_cast<uint64_t>(cols / 256u) * 56ull;
         case 39: return static_cast<uint64_t>(cols / 32u) * 17ull;
+        case 45: return static_cast<uint64_t>(cols / 128u) * 36ull;
+        case 46: return static_cast<uint64_t>(cols / 16u) * 9ull;
         default: return 0ull;
     }
 }
@@ -70,6 +80,8 @@ static inline bool cu_quant_valid(int32_t qtype, uint32_t cols) noexcept {
         case 1:
         case 30:
             return true;
+        case 46:
+            return (cols % 16u) == 0u;
         case 2:
         case 8:
         case 20:
@@ -78,6 +90,8 @@ static inline bool cu_quant_valid(int32_t qtype, uint32_t cols) noexcept {
         case 41:
         case 43:
             return (cols % 32u) == 0u;
+        case 45:
+            return (cols % 128u) == 0u;
         case 10:
         case 11:
         case 12:
@@ -130,6 +144,50 @@ struct CudaMoeExpertCache {
     std::vector<uint8_t> populated;
 };
 
+struct CudaGraphKey {
+    uint64_t hash = 0ull;
+    uint32_t n_layers = 0u;
+    uint32_t M = 0u;
+    uint32_t pos_start = 0u;
+    uint32_t H = 0u;
+    uint32_t F = 0u;
+
+    bool operator==(const CudaGraphKey& o) const noexcept {
+        return hash == o.hash && n_layers == o.n_layers && M == o.M &&
+               pos_start == o.pos_start && H == o.H && F == o.F;
+    }
+};
+
+struct CudaGraphEntry {
+    CudaGraphKey key{};
+    nexus_graph_t graph = nullptr;
+    nexus_graph_exec_t exec = nullptr;
+
+    CudaGraphEntry() = default;
+    CudaGraphEntry(const CudaGraphEntry&) = delete;
+    CudaGraphEntry& operator=(const CudaGraphEntry&) = delete;
+    CudaGraphEntry(CudaGraphEntry&& o) noexcept : key(o.key), graph(o.graph), exec(o.exec) {
+        o.graph = nullptr;
+        o.exec = nullptr;
+    }
+    CudaGraphEntry& operator=(CudaGraphEntry&& o) noexcept {
+        if (this != &o) {
+            reset();
+            key = o.key;
+            graph = o.graph;
+            exec = o.exec;
+            o.graph = nullptr;
+            o.exec = nullptr;
+        }
+        return *this;
+    }
+    void reset() noexcept {
+        if (exec) { (void)nexus_graph_exec_destroy(exec); exec = nullptr; }
+        if (graph) { (void)nexus_graph_destroy(graph); graph = nullptr; }
+    }
+    ~CudaGraphEntry() noexcept { reset(); }
+};
+
 struct CudaCtx {
     std::mutex mu;
     bool ready = false;
@@ -146,6 +204,8 @@ struct CudaCtx {
     std::unordered_map<uint64_t, CudaBuf> bf16_bufs;
     std::unordered_map<uint64_t, CudaBuf> u32_bufs;
     std::unordered_map<uint64_t, CudaMoeExpertCache> moe_caches;
+    std::vector<CudaGraphEntry> graph_cache;
+    static constexpr size_t kMaxCachedGraphs = 16u;
     void* scratch_x = nullptr;
     size_t scratch_x_bytes = 0u;
     void* scratch_x_rot = nullptr;
@@ -207,11 +267,22 @@ struct CudaCtx {
         return true;
     }
 
+    int32_t clear_graph_cache_locked() noexcept {
+        const int32_t n = static_cast<int32_t>(graph_cache.size());
+        if (ready && !graph_cache.empty()) {
+            (void)nexus_set_device(static_cast<int>(device_index));
+            if (stream) (void)nexus_stream_synchronize(stream);
+        }
+        graph_cache.clear();
+        return n;
+    }
+
     void release_locked() noexcept {
         if (ready) {
             (void)nexus_set_device(static_cast<int>(device_index));
             if (stream) (void)nexus_stream_synchronize(stream);
         }
+        graph_cache.clear();
         for (auto& kv : tensors) if (kv.second.d_blob) (void)nexus_free(kv.second.d_blob);
         tensors.clear();
         for (auto& kv : quant_tensors) if (kv.second.d_raw) (void)nexus_free(kv.second.d_raw);
@@ -264,7 +335,7 @@ struct CudaCtx {
     }
 };
 
-static uint64_t cu_caps() noexcept {
+static uint64_t cu_caps_for_prop(const nexus_gpu_device_prop_t* prop) noexcept {
     uint64_t caps = NEXUS_GPU_CAP_P2P_DIRECT | NEXUS_GPU_CAP_U32_BUF | NEXUS_GPU_CAP_ASYNC_SPLIT;
 #if defined(NEXUS_USE_HIP) && NEXUS_USE_HIP
     caps |= NEXUS_GPU_CAP_HIP_ROCM;
@@ -281,10 +352,26 @@ static uint64_t cu_caps() noexcept {
             NEXUS_GPU_CAP_SPARSE_INDEXER | NEXUS_GPU_CAP_MOE_EXPERT_CACHE |
             NEXUS_GPU_CAP_IQ1_M_NATIVE | NEXUS_GPU_CAP_FLASH_MLA_FP4 |
             NEXUS_GPU_CAP_FUSED_MOE_GROUPGEMM | NEXUS_GPU_CAP_DELTANET_WY |
-            NEXUS_GPU_CAP_TREE_SPEC_VERIFY | NEXUS_GPU_CAP_MXFP4_NATIVE;
+            NEXUS_GPU_CAP_TREE_SPEC_VERIFY | NEXUS_GPU_CAP_MXFP4_NATIVE |
+            NEXUS_GPU_CAP_CUDA_GRAPH | NEXUS_GPU_CAP_GRAPHS |
+            NEXUS_GPU_CAP_I2_S | NEXUS_GPU_CAP_NVFP4 |
+            NEXUS_GPU_CAP_FP8_BLOCK | NEXUS_GPU_CAP_QUEST_KV;
+#if !defined(NEXUS_USE_HIP) || !NEXUS_USE_HIP
+    if (prop) {
+        const int sm = prop->major * 10 + prop->minor;
+        if (sm >= 61) caps |= NEXUS_GPU_CAP_DP4A;
+        if (prop->major >= 8) caps |= NEXUS_GPU_CAP_WMMA;
+    }
+#else
+    (void)prop;
+#endif
+#else
+    (void)prop;
 #endif
     return caps;
 }
+
+static uint64_t cu_caps() noexcept { return cu_caps_for_prop(nullptr); }
 
 static int32_t cu_init(void* raw, uint32_t device_index, uint64_t vram_budget_bytes, char* err_buf, uint32_t err_cap) {
     auto* c = static_cast<CudaCtx*>(raw);
@@ -356,11 +443,18 @@ static int32_t cu_summary(void* raw, NexusGpuDeviceSummaryC* out) {
     out->vram_budget_bytes = c->vram_budget;
     out->vram_used_bytes = c->vram_used;
     out->gemm_calls = c->gemm_calls;
-    out->capabilities = cu_caps();
+    out->capabilities = c->ready ? cu_caps_for_prop(&c->prop) : cu_caps();
     return 1;
 }
 
-static uint64_t cu_capabilities(void*) { return cu_caps(); }
+static uint64_t cu_capabilities(void* raw) {
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (c && c->ready) {
+        std::lock_guard<std::mutex> lk(c->mu);
+        return c->ready ? cu_caps_for_prop(&c->prop) : cu_caps();
+    }
+    return cu_caps();
+}
 static void cu_flush(void*) {}
 static void cu_finish(void* raw) {
     auto* c = static_cast<CudaCtx*>(raw);
@@ -395,6 +489,7 @@ static int32_t cu_put_tensor_nx12(void* raw, uint64_t tid, const uint8_t* blob, 
     if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(c->stream);
     if (rc != nexus_gpu_success) { (void)nexus_free(d_ptr); set_err(err_buf, err_cap, nexus_get_error_string(rc)); return 0; }
     if (old != c->tensors.end() && old->second.d_blob) (void)nexus_free(old->second.d_blob);
+    (void)c->clear_graph_cache_locked();
     c->tensors[tid] = CudaTensor{d_ptr, bytes, hdr.rows, hdr.cols};
     c->vram_used = net + bytes;
     return 1;
@@ -427,6 +522,7 @@ static void cu_remove_tensor(void* raw, uint64_t tid) {
     auto it = c->tensors.find(tid);
     if (it == c->tensors.end()) return;
     if (it->second.d_blob) { (void)nexus_set_device(static_cast<int>(c->device_index)); (void)nexus_free(it->second.d_blob); }
+    (void)c->clear_graph_cache_locked();
     if (c->vram_used >= it->second.blob_bytes) c->vram_used -= it->second.blob_bytes; else c->vram_used = 0ull;
     c->tensors.erase(it);
 }
@@ -553,14 +649,18 @@ static uint64_t cu_create_buf(CudaCtx* c, std::unordered_map<uint64_t, CudaBuf>&
 }
 
 static uint64_t cu_create_f32_buf(void* raw, size_t n, const float* d, char* e, uint32_t ec) {
-    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->f32_bufs, n * sizeof(float), d, e, ec);
+    size_t bytes = 0u;
+    if (!cu_mul_sz(n, sizeof(float), bytes)) { set_err(e, ec, "buffer size overflow"); return 0ull; }
+    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->f32_bufs, bytes, d, e, ec);
 }
 static int32_t cu_write_f32_buf(void* raw, uint64_t id, size_t off, const float* src, size_t cnt) {
     auto* c = static_cast<CudaCtx*>(raw);
     if (!c || !src || cnt == 0u) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     return nexus_memcpy_async(static_cast<float*>(it->second.d_ptr) + off, src, cnt * sizeof(float), nexus_gpu_memcpy_h2d, c->stream) == nexus_gpu_success ? 1 : 0;
 }
@@ -569,7 +669,9 @@ static int32_t cu_read_f32_buf(void* raw, uint64_t id, size_t off, float* dst, s
     if (!c || !dst || cnt == 0u) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     nexus_gpu_error_t rc = nexus_memcpy_async(dst, static_cast<const float*>(it->second.d_ptr) + off, cnt * sizeof(float), nexus_gpu_memcpy_d2h, c->stream);
     if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(c->stream);
@@ -587,14 +689,18 @@ static void cu_destroy_f32_buf(void* raw, uint64_t id) {
 }
 
 static uint64_t cu_create_bf16_buf(void* raw, size_t n, const uint16_t* d, char* e, uint32_t ec) {
-    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->bf16_bufs, n * sizeof(uint16_t), d, e, ec);
+    size_t bytes = 0u;
+    if (!cu_mul_sz(n, sizeof(uint16_t), bytes)) { set_err(e, ec, "buffer size overflow"); return 0ull; }
+    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->bf16_bufs, bytes, d, e, ec);
 }
 static int32_t cu_write_bf16_buf(void* raw, uint64_t id, size_t off, const uint16_t* src, size_t cnt) {
     auto* c = static_cast<CudaCtx*>(raw);
     if (!c || !src || cnt == 0u) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     return nexus_memcpy_async(static_cast<uint16_t*>(it->second.d_ptr) + off, src, cnt * sizeof(uint16_t), nexus_gpu_memcpy_h2d, c->stream) == nexus_gpu_success ? 1 : 0;
 }
@@ -603,7 +709,9 @@ static int32_t cu_read_bf16_buf(void* raw, uint64_t id, size_t off, uint16_t* ds
     if (!c || !dst || cnt == 0u) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     nexus_gpu_error_t rc = nexus_memcpy_async(dst, static_cast<const uint16_t*>(it->second.d_ptr) + off, cnt * sizeof(uint16_t), nexus_gpu_memcpy_d2h, c->stream);
     if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(c->stream);
@@ -621,14 +729,18 @@ static void cu_destroy_bf16_buf(void* raw, uint64_t id) {
 }
 
 static uint64_t cu_create_u32_buf(void* raw, size_t n, const uint32_t* d, char* e, uint32_t ec) {
-    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->u32_bufs, n * sizeof(uint32_t), d, e, ec);
+    size_t bytes = 0u;
+    if (!cu_mul_sz(n, sizeof(uint32_t), bytes)) { set_err(e, ec, "buffer size overflow"); return 0ull; }
+    return cu_create_buf(static_cast<CudaCtx*>(raw), static_cast<CudaCtx*>(raw)->u32_bufs, bytes, d, e, ec);
 }
 static int32_t cu_write_u32_buf(void* raw, uint64_t id, size_t off, const uint32_t* src, size_t cnt) {
     auto* c = static_cast<CudaCtx*>(raw);
     if (!c || !src || cnt == 0u) return 0;
     std::lock_guard<std::mutex> lk(c->mu);
     auto it = c->u32_bufs.find(id);
-    if (!c->ready || it == c->u32_bufs.end() || (off + cnt) * sizeof(uint32_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->u32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint32_t);
+    if (off > cap || cnt > cap - off) return 0;
     (void)nexus_set_device(static_cast<int>(c->device_index));
     return nexus_memcpy_async(static_cast<uint32_t*>(it->second.d_ptr) + off, src, cnt * sizeof(uint32_t), nexus_gpu_memcpy_h2d, c->stream) == nexus_gpu_success ? 1 : 0;
 }
@@ -667,6 +779,7 @@ static int32_t cu_put_quant(void* raw, uint64_t tid, int32_t qtype, const uint8_
     if (rc == nexus_gpu_success) rc = nexus_stream_synchronize(c->stream);
     if (rc != nexus_gpu_success) { (void)nexus_free(d_ptr); set_err(err_buf, err_cap, nexus_get_error_string(rc)); return 0; }
     if (old != c->quant_tensors.end() && old->second.d_raw) (void)nexus_free(old->second.d_raw);
+    (void)c->clear_graph_cache_locked();
     c->quant_tensors[tid] = CudaQuantTensor{qtype, d_ptr, static_cast<size_t>(need), rows, cols};
     c->vram_used = net + need;
     return 1;
@@ -838,6 +951,7 @@ static void cu_rm_quant(void* raw, uint64_t tid) {
     auto it = c->quant_tensors.find(tid);
     if (it == c->quant_tensors.end()) return;
     if (it->second.d_raw) { (void)nexus_set_device(static_cast<int>(c->device_index)); (void)nexus_free(it->second.d_raw); }
+    (void)c->clear_graph_cache_locked();
     if (c->vram_used >= it->second.bytes) c->vram_used -= it->second.bytes; else c->vram_used = 0ull;
     c->quant_tensors.erase(it);
 }
@@ -914,7 +1028,7 @@ static int32_t cu_enumerate_devices(void*, NexusGpuDeviceInfoC* out_devs, uint32
         );
         out_devs[i].vram_total_bytes = static_cast<uint64_t>(p.totalGlobalMem);
         out_devs[i].max_alloc_bytes = out_devs[i].vram_total_bytes;
-        out_devs[i].capabilities = cu_caps();
+        out_devs[i].capabilities = cu_caps_for_prop(&p);
     }
     return 1;
 }
@@ -1163,66 +1277,138 @@ static int32_t cu_decode_layers_batch_dev(void* raw, const NexusGpuTransformerLa
     const uint32_t* d_mask = (batch->d_tree_mask_u32 != 0ull && c->u32_bufs.count(batch->d_tree_mask_u32))
         ? static_cast<const uint32_t*>(c->u32_bufs[batch->d_tree_mask_u32].d_ptr) : nullptr;
     (void)nexus_set_device(static_cast<int>(c->device_index));
+
+    auto emit_layers = [&]() -> bool {
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            const auto& ld = layers[l];
+            if (nexus::gpu_plugin_cu::launch_rmsnorm_f32(
+                    static_cast<const float*>(c->f32_bufs[ws->d_x].d_ptr),
+                    ld.ln1_buf ? static_cast<const float*>(c->f32_bufs[ld.ln1_buf].d_ptr) : nullptr,
+                    static_cast<float*>(c->f32_bufs[ws->d_norm].d_ptr), M, ws->H, ws->eps, c->stream) != 0) return false;
+            if (ld.qkv_tid != 0ull) {
+                if (!lin_any(ld.qkv_tid, ws->d_norm, ws->d_q, ws->H, ws->H, 0u, 0ull, 0) ||
+                    !lin_any(ld.qkv_tid, ws->d_norm, ws->d_k, kv_dim, ws->H, ws->H, 0ull, 0) ||
+                    !lin_any(ld.qkv_tid, ws->d_norm, ws->d_v, kv_dim, ws->H, ws->H + kv_dim, 0ull, 0)) return false;
+            } else {
+                if (!lin_any(ld.q_tid, ws->d_norm, ws->d_q, ws->H, ws->H, 0u, ld.qb_buf, 0) ||
+                    !lin_any(ld.k_tid, ws->d_norm, ws->d_k, kv_dim, ws->H, 0u, ld.kb_buf, 0) ||
+                    !lin_any(ld.v_tid, ws->d_norm, ws->d_v, kv_dim, ws->H, 0u, ld.vb_buf, 0)) return false;
+            }
+            if (nexus::gpu_plugin_cu::launch_rope_kv_write_f32(
+                    static_cast<float*>(c->f32_bufs[ws->d_q].d_ptr),
+                    static_cast<const float*>(c->f32_bufs[ws->d_k].d_ptr),
+                    static_cast<const float*>(c->f32_bufs[ws->d_v].d_ptr),
+                    static_cast<float*>(c->f32_bufs[ld.kc_buf].d_ptr),
+                    static_cast<float*>(c->f32_bufs[ld.vc_buf].d_ptr),
+                    M, batch->pos_start, ws->n_heads, ws->n_kv_heads, ws->head_dim, ws->max_seq, ws->rope_theta,
+                    d_pos, c->stream) != 0) return false;
+            if (nexus::gpu_plugin_cu::launch_gqa_attn_f32(
+                    static_cast<const float*>(c->f32_bufs[ws->d_q].d_ptr),
+                    static_cast<const float*>(c->f32_bufs[ld.kc_buf].d_ptr),
+                    static_cast<const float*>(c->f32_bufs[ld.vc_buf].d_ptr),
+                    static_cast<float*>(c->f32_bufs[ws->d_attn].d_ptr),
+                    M, batch->pos_start, ws->n_heads, ws->n_kv_heads, ws->head_dim, ws->max_seq, d_mask, c->stream) != 0) return false;
+            if (!lin_any(ld.o_tid, ws->d_attn, ws->d_x, ws->H, ws->H, 0u, 0ull, 1)) return false;
+            if (nexus::gpu_plugin_cu::launch_rmsnorm_f32(
+                    static_cast<const float*>(c->f32_bufs[ws->d_x].d_ptr),
+                    ld.ln2_buf ? static_cast<const float*>(c->f32_bufs[ld.ln2_buf].d_ptr) : nullptr,
+                    static_cast<float*>(c->f32_bufs[ws->d_norm].d_ptr), M, ws->H, ws->eps, c->stream) != 0) return false;
+            const bool ok_ffn = (ld.gate_up_tid != 0ull)
+                ? (lin_any(ld.gate_up_tid, ws->d_norm, ws->d_gate, ws->F, ws->H, 0u, 0ull, 0) &&
+                   lin_any(ld.gate_up_tid, ws->d_norm, ws->d_up, ws->F, ws->H, ws->F, 0ull, 0))
+                : (lin_any(ld.gate_tid, ws->d_norm, ws->d_gate, ws->F, ws->H, 0u, 0ull, 0) &&
+                   lin_any(ld.up_tid, ws->d_norm, ws->d_up, ws->F, ws->H, 0u, 0ull, 0));
+            if (!ok_ffn) return false;
+            auto idn = c->quant_tensors.find(ld.down_tid);
+            if (idn == c->quant_tensors.end()) return false;
+            float* rot_ptr = nullptr;
+            if (cu_is_nxq(idn->second.qtype)) {
+                rot_ptr = static_cast<float*>(c->scratch_x_rot);
+            }
+            if (nexus::gpu_plugin_cu::launch_ffn_act_down_quant_f32(
+                    idn->second.qtype, idn->second.d_raw,
+                    static_cast<const float*>(c->f32_bufs[ws->d_gate].d_ptr),
+                    static_cast<const float*>(c->f32_bufs[ws->d_up].d_ptr),
+                    static_cast<float*>(c->f32_bufs[ws->d_x].d_ptr),
+                    M, ws->H, ws->F, /*act_kind=*/0, nullptr, /*add_to_y=*/true, rot_ptr, c->stream) != 0) {
+                set_err(e, ec, "decode_layers_batch_dev fused act+down launch failed");
+                return false;
+            }
+            c->gemm_calls++;
+        }
+        return true;
+    };
+
+    // Pre-allocate NXQ rotation scratch before any CUDA/HIP graph stream capture.
+    const size_t rot_need = static_cast<size_t>(M) * std::max<uint32_t>(ws->H, ws->F) * sizeof(float);
     for (uint32_t l = 0u; l < n_layers; ++l) {
         const auto& ld = layers[l];
-        if (nexus::gpu_plugin_cu::launch_rmsnorm_f32(
-                static_cast<const float*>(c->f32_bufs[ws->d_x].d_ptr),
-                ld.ln1_buf ? static_cast<const float*>(c->f32_bufs[ld.ln1_buf].d_ptr) : nullptr,
-                static_cast<float*>(c->f32_bufs[ws->d_norm].d_ptr), M, ws->H, ws->eps, c->stream) != 0) return 0;
-        if (ld.qkv_tid != 0ull) {
-            if (!lin_any(ld.qkv_tid, ws->d_norm, ws->d_q, ws->H, ws->H, 0u, 0ull, 0) ||
-                !lin_any(ld.qkv_tid, ws->d_norm, ws->d_k, kv_dim, ws->H, ws->H, 0ull, 0) ||
-                !lin_any(ld.qkv_tid, ws->d_norm, ws->d_v, kv_dim, ws->H, ws->H + kv_dim, 0ull, 0)) return 0;
-        } else {
-            if (!lin_any(ld.q_tid, ws->d_norm, ws->d_q, ws->H, ws->H, 0u, ld.qb_buf, 0) ||
-                !lin_any(ld.k_tid, ws->d_norm, ws->d_k, kv_dim, ws->H, 0u, ld.kb_buf, 0) ||
-                !lin_any(ld.v_tid, ws->d_norm, ws->d_v, kv_dim, ws->H, 0u, ld.vb_buf, 0)) return 0;
-        }
-        if (nexus::gpu_plugin_cu::launch_rope_kv_write_f32(
-                static_cast<float*>(c->f32_bufs[ws->d_q].d_ptr),
-                static_cast<const float*>(c->f32_bufs[ws->d_k].d_ptr),
-                static_cast<const float*>(c->f32_bufs[ws->d_v].d_ptr),
-                static_cast<float*>(c->f32_bufs[ld.kc_buf].d_ptr),
-                static_cast<float*>(c->f32_bufs[ld.vc_buf].d_ptr),
-                M, batch->pos_start, ws->n_heads, ws->n_kv_heads, ws->head_dim, ws->max_seq, ws->rope_theta,
-                d_pos, c->stream) != 0) return 0;
-        if (nexus::gpu_plugin_cu::launch_gqa_attn_f32(
-                static_cast<const float*>(c->f32_bufs[ws->d_q].d_ptr),
-                static_cast<const float*>(c->f32_bufs[ld.kc_buf].d_ptr),
-                static_cast<const float*>(c->f32_bufs[ld.vc_buf].d_ptr),
-                static_cast<float*>(c->f32_bufs[ws->d_attn].d_ptr),
-                M, batch->pos_start, ws->n_heads, ws->n_kv_heads, ws->head_dim, ws->max_seq, d_mask, c->stream) != 0) return 0;
-        if (!lin_any(ld.o_tid, ws->d_attn, ws->d_x, ws->H, ws->H, 0u, 0ull, 1)) return 0;
-        if (nexus::gpu_plugin_cu::launch_rmsnorm_f32(
-                static_cast<const float*>(c->f32_bufs[ws->d_x].d_ptr),
-                ld.ln2_buf ? static_cast<const float*>(c->f32_bufs[ld.ln2_buf].d_ptr) : nullptr,
-                static_cast<float*>(c->f32_bufs[ws->d_norm].d_ptr), M, ws->H, ws->eps, c->stream) != 0) return 0;
-        const bool ok_ffn = (ld.gate_up_tid != 0ull)
-            ? (lin_any(ld.gate_up_tid, ws->d_norm, ws->d_gate, ws->F, ws->H, 0u, 0ull, 0) &&
-               lin_any(ld.gate_up_tid, ws->d_norm, ws->d_up, ws->F, ws->H, ws->F, 0ull, 0))
-            : (lin_any(ld.gate_tid, ws->d_norm, ws->d_gate, ws->F, ws->H, 0u, 0ull, 0) &&
-               lin_any(ld.up_tid, ws->d_norm, ws->d_up, ws->F, ws->H, 0u, 0ull, 0));
-        if (!ok_ffn) return 0;
         auto idn = c->quant_tensors.find(ld.down_tid);
-        if (idn == c->quant_tensors.end()) return 0;
-        float* rot_ptr = nullptr;
-        if (cu_is_nxq(idn->second.qtype)) {
-            const size_t f_b = static_cast<size_t>(M) * ws->F * sizeof(float);
-            if (!c->ensure_scratch_locked(c->scratch_x_rot, c->scratch_x_rot_bytes, f_b, e, ec)) return 0;
-            rot_ptr = static_cast<float*>(c->scratch_x_rot);
+        if (idn != c->quant_tensors.end() && cu_is_nxq(idn->second.qtype)) {
+            if (!c->ensure_scratch_locked(c->scratch_x_rot, c->scratch_x_rot_bytes, rot_need, e, ec)) return 0;
+            break;
         }
-        if (nexus::gpu_plugin_cu::launch_ffn_act_down_quant_f32(
-                idn->second.qtype, idn->second.d_raw,
-                static_cast<const float*>(c->f32_bufs[ws->d_gate].d_ptr),
-                static_cast<const float*>(c->f32_bufs[ws->d_up].d_ptr),
-                static_cast<float*>(c->f32_bufs[ws->d_x].d_ptr),
-                M, ws->H, ws->F, /*act_kind=*/0, nullptr, /*add_to_y=*/true, rot_ptr, c->stream) != 0) {
-            set_err(e, ec, "decode_layers_batch_dev fused act+down launch failed");
-            return 0;
-        }
-        c->gemm_calls++;
     }
-    return 1;
+
+    if (d_pos == nullptr && d_mask == nullptr) {
+        uint64_t h = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        uint32_t eps_bits = 0u, theta_bits = 0u;
+        std::memcpy(&eps_bits, &ws->eps, sizeof(eps_bits));
+        std::memcpy(&theta_bits, &ws->rope_theta, sizeof(theta_bits));
+        mix(ws->d_x); mix(ws->d_norm); mix(ws->d_q); mix(ws->d_k); mix(ws->d_v);
+        mix(ws->d_attn); mix(ws->d_gate); mix(ws->d_up); mix(ws->max_seq);
+        mix(ws->n_heads); mix(ws->n_kv_heads); mix(ws->head_dim);
+        mix(eps_bits); mix(theta_bits);
+        for (uint32_t l = 0u; l < n_layers; ++l) {
+            const auto& ld = layers[l];
+            mix(ld.ln1_buf); mix(ld.ln2_buf); mix(ld.qkv_tid); mix(ld.q_tid);
+            mix(ld.k_tid); mix(ld.v_tid); mix(ld.qb_buf); mix(ld.kb_buf); mix(ld.vb_buf);
+            mix(ld.o_tid); mix(ld.gate_up_tid);
+            mix(ld.gate_tid); mix(ld.up_tid); mix(ld.down_tid); mix(ld.kc_buf); mix(ld.vc_buf);
+        }
+        CudaGraphKey key{h, n_layers, M, batch->pos_start, ws->H, ws->F};
+        for (const auto& entry : c->graph_cache) {
+            if (entry.key == key && entry.exec) {
+                if (nexus_graph_launch(entry.exec, c->stream) == nexus_gpu_success) {
+                    c->gemm_calls += n_layers;
+                    return 1;
+                }
+                break;
+            }
+        }
+        const uint64_t saved_calls = c->gemm_calls;
+        nexus_graph_t captured = nullptr;
+        if (nexus_stream_begin_capture(c->stream, nexus_stream_capture_mode_thread_local) == nexus_gpu_success) {
+            const bool rec_ok = emit_layers();
+            const nexus_gpu_error_t end_rc = nexus_stream_end_capture(c->stream, &captured);
+            if (rec_ok && end_rc == nexus_gpu_success && captured) {
+                nexus_graph_exec_t exec = nullptr;
+                if (nexus_graph_instantiate(&exec, captured) == nexus_gpu_success && exec) {
+                    if (c->graph_cache.size() >= CudaCtx::kMaxCachedGraphs) {
+                        (void)nexus_stream_synchronize(c->stream);
+                        c->graph_cache.erase(c->graph_cache.begin());
+                    }
+                    CudaGraphEntry entry;
+                    entry.key = key;
+                    entry.graph = captured;
+                    entry.exec = exec;
+                    const nexus_graph_exec_t launch_exec = entry.exec;
+                    c->graph_cache.push_back(std::move(entry));
+                    if (nexus_graph_launch(launch_exec, c->stream) == nexus_gpu_success) return 1;
+                } else {
+                    (void)nexus_graph_destroy(captured);
+                }
+            } else {
+                if (captured) (void)nexus_graph_destroy(captured);
+                (void)nexus_get_last_error();
+            }
+            c->gemm_calls = saved_calls;
+        } else {
+            (void)nexus_get_last_error();
+        }
+    }
+    return emit_layers() ? 1 : 0;
 #else
     (void)raw; (void)layers; (void)n_layers; (void)ws; (void)batch;
     set_err(e, ec, "plugin built without GPU kernel TU");
@@ -1912,6 +2098,226 @@ static int32_t cu_lora_delta_add_hook(void* raw, uint64_t d_x, uint64_t d_a, uin
 #endif
 }
 
+// ===== V4.1 OMNIPOTENCE hook callbacks =====
+
+static int32_t cu_i2s_gemv_m1_hook(void* raw, uint64_t d_w_i2s, uint64_t d_x,
+                                   uint64_t d_y, uint32_t N, uint32_t K,
+                                   uint64_t d_bias_or_zero, int32_t add_to_y,
+                                   char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || N == 0u || K == 0u || (K & 127u) != 0u) {
+        set_err(e, ec, "i2s_gemv_m1: invalid args");
+        return 0;
+    }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!cu_mul_sz(N, static_cast<size_t>(K >> 7u) * 36u, need_w) ||
+        !cu_mul_sz(K, sizeof(float), need_x) || !cu_mul_sz(N, sizeof(float), need_y)) {
+        set_err(e, ec, "i2s_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_i2s);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "i2s_gemv_m1: missing buffer or too small");
+        return 0;
+    }
+    const float* bias_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "i2s_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        bias_ptr = static_cast<const float*>(ib->second.d_ptr);
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_i2s_gemv_m1(
+            iw->second.d_ptr, static_cast<const float*>(ix->second.d_ptr),
+            static_cast<float*>(iy->second.d_ptr), N, K, bias_ptr, add_to_y != 0, c->stream) != 0) {
+        set_err(e, ec, "i2s_gemv_m1 launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)d_w_i2s; (void)d_x; (void)d_y; (void)N; (void)K;
+    (void)d_bias_or_zero; (void)add_to_y;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_nvfp4_gemv_m1_hook(void* raw, uint64_t d_w_nvfp4, uint64_t d_x,
+                                     uint64_t d_y, uint32_t N, uint32_t K,
+                                     uint64_t d_bias_or_zero, int32_t add_to_y,
+                                     char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || N == 0u || K == 0u || (K & 15u) != 0u) {
+        set_err(e, ec, "nvfp4_gemv_m1: invalid args");
+        return 0;
+    }
+    size_t need_w = 0u, need_x = 0u, need_y = 0u;
+    if (!cu_mul_sz(N, static_cast<size_t>(K >> 4u) * 9u, need_w) ||
+        !cu_mul_sz(K, sizeof(float), need_x) || !cu_mul_sz(N, sizeof(float), need_y)) {
+        set_err(e, ec, "nvfp4_gemv_m1: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_nvfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "nvfp4_gemv_m1: missing buffer or too small");
+        return 0;
+    }
+    const float* bias_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_y) {
+            set_err(e, ec, "nvfp4_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        bias_ptr = static_cast<const float*>(ib->second.d_ptr);
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_nvfp4_gemv_m1(
+            iw->second.d_ptr, static_cast<const float*>(ix->second.d_ptr),
+            static_cast<float*>(iy->second.d_ptr), N, K, bias_ptr, add_to_y != 0, c->stream) != 0) {
+        set_err(e, ec, "nvfp4_gemv_m1 launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)d_w_nvfp4; (void)d_x; (void)d_y; (void)N; (void)K;
+    (void)d_bias_or_zero; (void)add_to_y;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_fp8_block_gemm_hook(void* raw, uint64_t d_w_fp8, uint64_t d_scales,
+                                      uint64_t d_x, uint64_t d_y,
+                                      uint32_t M, uint32_t N, uint32_t K,
+                                      uint32_t block_r, uint32_t block_c,
+                                      uint64_t d_bias_or_zero, int32_t add_to_y,
+                                      char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || M == 0u || N == 0u || K == 0u) {
+        set_err(e, ec, "fp8_block_gemm: invalid args");
+        return 0;
+    }
+    const uint32_t br = (block_r == 0u) ? 128u : block_r;
+    const uint32_t bc = (block_c == 0u) ? 128u : block_c;
+    const size_t sc_r = (static_cast<size_t>(N) + br - 1u) / br;
+    const size_t sc_c = (static_cast<size_t>(K) + bc - 1u) / bc;
+    size_t need_w = 0u, sc_el = 0u, need_sc = 0u, x_el = 0u, need_x = 0u, y_el = 0u, need_y = 0u, need_b = 0u;
+    if (!cu_mul_sz(N, K, need_w) || !cu_mul_sz(sc_r, sc_c, sc_el) || !cu_mul_sz(sc_el, sizeof(float), need_sc) ||
+        !cu_mul_sz(M, K, x_el) || !cu_mul_sz(x_el, sizeof(float), need_x) ||
+        !cu_mul_sz(M, N, y_el) || !cu_mul_sz(y_el, sizeof(float), need_y) ||
+        !cu_mul_sz(N, sizeof(float), need_b)) {
+        set_err(e, ec, "fp8_block_gemm: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_fp8);
+    auto is = c->f32_bufs.find(d_scales);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || iw == c->u32_bufs.end() || is == c->f32_bufs.end() ||
+        ix == c->f32_bufs.end() || iy == c->f32_bufs.end() ||
+        iw->second.bytes < need_w || is->second.bytes < need_sc ||
+        ix->second.bytes < need_x || iy->second.bytes < need_y) {
+        set_err(e, ec, "fp8_block_gemm: missing buffer or too small");
+        return 0;
+    }
+    const float* bias_ptr = nullptr;
+    if (d_bias_or_zero != 0ull) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < need_b) {
+            set_err(e, ec, "fp8_block_gemm: invalid bias buffer");
+            return 0;
+        }
+        bias_ptr = static_cast<const float*>(ib->second.d_ptr);
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_fp8_block_gemm(
+            static_cast<const uint8_t*>(iw->second.d_ptr),
+            static_cast<const float*>(is->second.d_ptr),
+            static_cast<const float*>(ix->second.d_ptr),
+            static_cast<float*>(iy->second.d_ptr),
+            M, N, K, br, bc, bias_ptr, add_to_y != 0, c->stream) != 0) {
+        set_err(e, ec, "fp8_block_gemm launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)d_w_fp8; (void)d_scales; (void)d_x; (void)d_y;
+    (void)M; (void)N; (void)K; (void)block_r; (void)block_c;
+    (void)d_bias_or_zero; (void)add_to_y;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_quest_page_bounds_hook(void* raw, uint64_t d_k_pages,
+                                         uint64_t d_out_k_min, uint64_t d_out_k_max,
+                                         uint32_t num_pages, uint32_t page_size, uint32_t head_dim,
+                                         char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c || num_pages == 0u || page_size == 0u || head_dim == 0u) {
+        set_err(e, ec, "quest_page_bounds: invalid args");
+        return 0;
+    }
+    size_t pd = 0u, k_el = 0u, need_k = 0u, need_out = 0u;
+    if (!cu_mul_sz(num_pages, head_dim, pd) || !cu_mul_sz(pd, page_size, k_el) ||
+        !cu_mul_sz(k_el, sizeof(float), need_k) || !cu_mul_sz(pd, sizeof(float), need_out)) {
+        set_err(e, ec, "quest_page_bounds: size overflow");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ik = c->f32_bufs.find(d_k_pages);
+    auto imn = c->f32_bufs.find(d_out_k_min);
+    auto imx = c->f32_bufs.find(d_out_k_max);
+    if (!c->ready || ik == c->f32_bufs.end() || imn == c->f32_bufs.end() || imx == c->f32_bufs.end() ||
+        ik->second.bytes < need_k || imn->second.bytes < need_out || imx->second.bytes < need_out) {
+        set_err(e, ec, "quest_page_bounds: missing buffer or too small");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_quest_page_bounds(
+            static_cast<const float*>(ik->second.d_ptr),
+            static_cast<float*>(imn->second.d_ptr),
+            static_cast<float*>(imx->second.d_ptr),
+            num_pages, page_size, head_dim, c->stream) != 0) {
+        set_err(e, ec, "quest_page_bounds launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_k_pages; (void)d_out_k_min; (void)d_out_k_max;
+    (void)num_pages; (void)page_size; (void)head_dim;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_graph_cache_clear_hook(void* raw) {
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    return c->clear_graph_cache_locked();
+}
+
 }  // namespace
 
 NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx) {
@@ -2006,6 +2412,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.tree_spec_attend = cu_tree_spec_attend_hook;
     vt3.mxfp4_gemv_m1 = cu_mxfp4_gemv_m1_hook;
     vt3.lora_delta_add = cu_lora_delta_add_hook;
+    vt3.i2s_gemv_m1 = cu_i2s_gemv_m1_hook;
+    vt3.nvfp4_gemv_m1 = cu_nvfp4_gemv_m1_hook;
+    vt3.fp8_block_gemm = cu_fp8_block_gemm_hook;
+    vt3.quest_page_bounds = cu_quest_page_bounds_hook;
+    vt3.graph_cache_clear = cu_graph_cache_clear_hook;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

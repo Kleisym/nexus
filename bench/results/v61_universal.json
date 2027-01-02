@@ -1,0 +1,143 @@
+{
+  "version": "61.0.0",
+  "codename": "OMNIPOTENCE",
+  "anonymized": true,
+  "quick": false,
+  "zero_sleep": true,
+  "num_proofs": 24,
+  "all_passed": true,
+  "summary": {
+    "ok": 6,
+    "total": 6
+  },
+  "elapsed_s": 215.379,
+  "benchmarks": {
+    "b77_omnipotence_profile_abi_v8_v10_and_runtime_tests": {
+      "status": "ok",
+      "ok": true,
+      "profile_ok": true,
+      "hooks_v8_sizeof": 48,
+      "stats_v10_sizeof": 744,
+      "exports_ok": true,
+      "runtime_test_present": true,
+      "tests_57_64": {
+        "57": true,
+        "58": true,
+        "59": true,
+        "60": true,
+        "61": true,
+        "62": true,
+        "63": true,
+        "64": true
+      },
+      "runtime_test_ok": true,
+      "elapsed_ms": 3673.98
+    },
+    "b78_opencl_v61_part66_68_and_zero_spill": {
+      "status": "ok",
+      "ok": true,
+      "worker_present": true,
+      "opencl_parts_static": 68,
+      "part2_sha_ok": true,
+      "returncode": 0,
+      "result_pass": true,
+      "fail_count": 0,
+      "all_spill_zero": true,
+      "vram_after_zero": true,
+      "part66_68_markers": {
+        "nx_quest_page_bounds_f32": true,
+        "nx_i2s_ternary_gemv_m1_w64": true,
+        "nx_nvfp4_gemv_m1_w64": true,
+        "nx_fp8_e4m3_block_gemm_f32": true,
+        "nx_eagle_micro_draft_f32": true,
+        "nx_grammar_mask_logits_f32": true
+      },
+      "elapsed_ms": 40349.59
+    },
+    "b79_i2s_nvfp4_fp8_block_and_format_bridge_roundtrip": {
+      "status": "ok",
+      "ok": true,
+      "i2s_ok": true,
+      "i2s_cosine_sim": 1.0,
+      "i2s_roundtrip_err": 0.0,
+      "nvfp4_ok": true,
+      "nvfp4_cosine_sim": 0.995635,
+      "nvfp4_roundtrip_err": 0.0,
+      "fp8_ok": true,
+      "fp8_cosine_sim": 0.999713,
+      "quant_geom_ok": true,
+      "format_detect_ok": true,
+      "elapsed_ms": 31.41
+    },
+    "b80_continuous_batch_quest_shadowkv_eagle_and_grammar_fsm": {
+      "status": "ok",
+      "ok": true,
+      "batch_ok": true,
+      "batch_amortization_x": 8.0,
+      "batch_bit_flips": 0,
+      "quest_ok": true,
+      "shadowkv_ok": true,
+      "shadowkv_cosine_sim": 0.999996,
+      "fsm_ok": true,
+      "pd_tls12_ok": true,
+      "elapsed_ms": 41.27
+    },
+    "b81_api_v61_metrics_cli_and_studio_card24": {
+      "status": "ok",
+      "ok": true,
+      "omnipotence_profile_status": 200,
+      "batch_step_status": 200,
+      "grammar_compile_status": 200,
+      "stats_has_gpu_stats_v10": true,
+      "v61_metrics_found": 10,
+      "v61_metrics_missing": [],
+      "studio_inner_html_present": false,
+      "studio_external_cdn_count": 0,
+      "studio_card24_present": true,
+      "elapsed_ms": 273.11
+    },
+    "b82_refutation_24_proofs_and_zero_sleep": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 24,
+      "total_ms": 167105.966,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true,
+        "titan_multibus_saturation_and_mtp_parity": true,
+        "olympus_wave64_multibus_aggregation_and_gpu_mtp": true,
+        "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp": true,
+        "supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe": true,
+        "frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml": true,
+        "absolute_q8k_mxfp4_wy_treespec_batch_lora_and_metal": true,
+        "omnipotence_batch_quest_shadowkv_eagle_i2s_nvfp4_fp8_grammar": true
+      },
+      "zero_sleep_bench": {
+        "verified": true,
+        "functions_checked": 18,
+        "hits": []
+      },
+      "zero_sleep_refutation": {
+        "verified": true,
+        "functions_checked": 74,
+        "hits": []
+      }
+    }
+  }
+}

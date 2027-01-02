@@ -21,17 +21,22 @@ import ctypes
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import socket
+import ssl
 import struct
 import tempfile
 import threading
 import time
+import zlib
 from dataclasses import asdict, dataclass
+from multiprocessing import shared_memory
 from typing import Any, Callable, Sequence
 
 import numpy as np
@@ -4169,21 +4174,1666 @@ class LocalCloudSuperCluster:
         self.close()
 
 
+# ---------------------------------------------------------------------------
+# NEXUS v61.0 OMNIPOTENCE: Disaggregated Prefill->Decode KV Transfer & TLS/mTLS
+# ---------------------------------------------------------------------------
+
+_NXPD_MAGIC = b"NXPD"
+_NXPD_CREDIT_MAGIC = b"NPDC"
+_NXPD_SHM_MAGIC = b"NPSM"
+_NXPD_VERSION = 1
+
+# 44-byte header: magic(4s), version(u8), op(u8), flags(u16), meta_len(u32),
+# seq(u64), total_bytes(u64), page_count(u32), page_size_bytes(u32),
+# chunk_size_bytes(u32), payload_crc32(u32).
+_NXPD_HDR = struct.Struct("<4sBBHIQQIIII")
+assert _NXPD_HDR.size == 44, f"Expected 44-byte NXPD header, got {_NXPD_HDR.size}"
+
+# 20-byte chunk header: chunk_idx(u32), chunk_offset(u64), chunk_len(u32), chunk_crc32(u32).
+_NXPD_CHUNK_HDR = struct.Struct("<IQII")
+assert _NXPD_CHUNK_HDR.size == 20, f"Expected 20-byte NXPD chunk header, got {_NXPD_CHUNK_HDR.size}"
+
+# 16-byte backpressure credit frame: magic(4s), chunk_idx(u32), accepted_bytes(u32), credits(u32).
+_NXPD_CREDIT_HDR = struct.Struct("<4sIII")
+assert _NXPD_CREDIT_HDR.size == 16, f"Expected 16-byte NPDC credit header, got {_NXPD_CREDIT_HDR.size}"
+
+# 40-byte SHM header: magic(4s), version(u16), flags(u16), page_count(u32),
+# page_size_bytes(u32), chunk_size_bytes(u32), seq(u64), total_bytes(u64), payload_crc32(u32).
+_NXPD_SHM_HDR = struct.Struct("<4sHHIIIQQI")
+assert _NXPD_SHM_HDR.size == 40, f"Expected 40-byte NPSM SHM header, got {_NXPD_SHM_HDR.size}"
+
+_NXPD_OP_PUT_KV = 1
+_NXPD_OP_ACK = 2
+_NXPD_OP_ERR = 3
+_NXPD_OP_CREDIT = 4
+
+DEFAULT_PD_MAX_PAGES = 4096
+DEFAULT_PD_MAX_PAGE_BYTES = 16 * 1024 * 1024
+DEFAULT_PD_MAX_TRANSFER_BYTES = 64 * 1024 * 1024
+DEFAULT_PD_CHUNK_BYTES = 64 * 1024
+DEFAULT_PD_MAX_CHUNK_BYTES = 4 * 1024 * 1024
+DEFAULT_PD_MAX_INFLIGHT_CHUNKS = 4
+DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES = 256 * 1024
+DEFAULT_PD_MAX_QUEUE_BYTES = 64 * 1024 * 1024
+DEFAULT_PD_MAX_META_BYTES = 64 * 1024
+
+_PD_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PD_VALID_ROLES = frozenset(("prefill", "decode"))
+_PD_VALID_TRANSPORTS = frozenset(("shm", "tcp"))
+_PD_MAX_U32 = 0xFFFFFFFF
+_PD_MAX_I32 = 0x7FFFFFFF
+_PD_MAX_U64 = 0xFFFFFFFFFFFFFFFF
+
+
+class PDTransferError(RuntimeError):
+    """Base error for disaggregated prefill->decode KV page transfers."""
+
+
+class PDIntegrityError(PDTransferError):
+    """Raised when CRC32 integrity verification fails on a KV chunk, page, or payload."""
+
+
+class PDBackpressureError(PDTransferError):
+    """Raised when a decode node exceeds its bounded KV queue or rejects credit."""
+
+
+class PDValidationError(ValueError):
+    """Raised on invalid P/D identifiers, paths, hosts, page counts, sizes, or TLS policy."""
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_pd_identifier(value: str, label: str = "identifier") -> str:
+    if not isinstance(value, str):
+        raise PDValidationError(f"{label} must be a string")
+    if "\x00" in value or "/" in value or "\\" in value or ".." in value:
+        raise PDValidationError(f"Invalid {label} (path traversal or separator rejected): {value!r}")
+    if not _PD_SAFE_ID_RE.match(value):
+        raise PDValidationError(
+            f"Invalid {label} {value!r}; expected 1..64 chars matching [A-Za-z0-9][A-Za-z0-9_.-]*"
+        )
+    return value
+
+
+def _validate_pd_file_path(path: str | os.PathLike[str], label: str) -> str:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise PDValidationError(f"Invalid {label} path")
+    if not os.path.isfile(raw):
+        raise PDValidationError(f"{label} file does not exist: {raw!r}")
+    return raw
+
+
+def _validate_pd_dir_path(path: str | os.PathLike[str], label: str) -> str:
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw or "\x00" in raw:
+        raise PDValidationError(f"Invalid {label} path")
+    if not os.path.isdir(raw):
+        raise PDValidationError(f"{label} directory does not exist: {raw!r}")
+    return raw
+
+
+def _validate_loopback_host(host: str) -> str:
+    if not isinstance(host, str) or not host or "\x00" in host:
+        raise PDValidationError(f"Invalid loopback host: {host!r}")
+    h = host.strip()
+    if h.lower() == "localhost":
+        return "127.0.0.1"
+    try:
+        addr = ipaddress.ip_address(h)
+    except ValueError as exc:
+        raise PDValidationError(
+            f"DisaggregatedPDCoordinator only permits loopback addresses, got {host!r}"
+        ) from exc
+    if not addr.is_loopback:
+        raise PDValidationError(
+            f"DisaggregatedPDCoordinator only permits loopback addresses, got {host!r}"
+        )
+    return str(addr)
+
+
+def _crc32_u32(data: bytes | bytearray | memoryview) -> int:
+    return zlib.crc32(data) & _PD_MAX_U32
+
+
+def _tls_version_meets_floor(ver: ssl.TLSVersion | None, floor: ssl.TLSVersion) -> bool:
+    if not isinstance(ver, ssl.TLSVersion):
+        return False
+    if ver == ssl.TLSVersion.MAXIMUM_SUPPORTED:
+        return True
+    if ver == ssl.TLSVersion.MINIMUM_SUPPORTED:
+        return False
+    return int(ver) >= int(floor)
+
+
+def _validate_pd_ssl_context(ctx: ssl.SSLContext, *, server_side: bool) -> ssl.SSLContext:
+    if not isinstance(ctx, ssl.SSLContext):
+        raise PDValidationError(f"Expected ssl.SSLContext, got {type(ctx).__name__}")
+    if not _tls_version_meets_floor(getattr(ctx, "minimum_version", None), ssl.TLSVersion.TLSv1_2):
+        raise PDValidationError(
+            f"TLS context minimum_version must be >= TLSv1.2, got {getattr(ctx, 'minimum_version', None)!r}"
+        )
+    if not server_side and ctx.verify_mode == ssl.CERT_NONE:
+        raise PDValidationError("Client TLS context must verify peer certificates (CERT_NONE is forbidden)")
+    return ctx
+
+
+def build_pd_ssl_context(
+    *,
+    server_side: bool = False,
+    certfile: str | os.PathLike[str] | None = None,
+    keyfile: str | os.PathLike[str] | None = None,
+    cafile: str | os.PathLike[str] | None = None,
+    capath: str | os.PathLike[str] | None = None,
+    require_client_cert: bool = False,
+    password: str | bytes | Callable[[], str | bytes] | None = None,
+    check_hostname: bool | None = None,
+    minimum_version: ssl.TLSVersion = ssl.TLSVersion.TLSv1_2,
+    verify_mode: ssl.VerifyMode | None = None,
+) -> ssl.SSLContext:
+    """Build a hardened stdlib ``ssl.SSLContext`` for P/D KV transfers.
+
+    Enforces TLS >= 1.2 (``ssl.TLSVersion.TLSv1_2`` floor), disables TLS
+    compression when supported, defaults client verification strictly to
+    ``CERT_REQUIRED`` with ``check_hostname=True``, and supports optional mTLS
+    via ``require_client_cert=True`` (server) and client ``certfile``/``keyfile``.
+    Never embeds keys/certificates or defaults to unverified TLS.
+    """
+    if not _tls_version_meets_floor(minimum_version, ssl.TLSVersion.TLSv1_2):
+        raise PDValidationError(
+            f"minimum_version must be >= ssl.TLSVersion.TLSv1_2, got {minimum_version!r}"
+        )
+
+    eff_cert = _validate_pd_file_path(certfile, "certfile") if certfile is not None else None
+    eff_key = _validate_pd_file_path(keyfile, "keyfile") if keyfile is not None else None
+    eff_ca = _validate_pd_file_path(cafile, "cafile") if cafile is not None else None
+    eff_capath = _validate_pd_dir_path(capath, "capath") if capath is not None else None
+
+    if eff_key is not None and eff_cert is None:
+        raise PDValidationError("keyfile requires certfile")
+
+    purpose = ssl.Purpose.CLIENT_AUTH if server_side else ssl.Purpose.SERVER_AUTH
+    if server_side:
+        if eff_cert is None:
+            raise PDValidationError("Server TLS context requires certfile")
+        ctx = ssl.create_default_context(purpose, cafile=eff_ca, capath=eff_capath)
+        ctx.minimum_version = minimum_version
+        ctx.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
+        ctx.check_hostname = False
+        ctx.load_cert_chain(certfile=eff_cert, keyfile=eff_key, password=password)
+        if require_client_cert:
+            if eff_ca is None and eff_capath is None:
+                raise PDValidationError("mTLS (require_client_cert=True) requires cafile or capath")
+            if verify_mode is not None and verify_mode != ssl.CERT_REQUIRED:
+                raise PDValidationError("mTLS requires verify_mode=ssl.CERT_REQUIRED")
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        elif verify_mode is not None:
+            ctx.verify_mode = verify_mode
+        elif eff_ca is not None or eff_capath is not None:
+            ctx.verify_mode = ssl.CERT_OPTIONAL
+        return _validate_pd_ssl_context(ctx, server_side=True)
+
+    # Client TLS / mTLS context.
+    if verify_mode == ssl.CERT_NONE:
+        raise PDValidationError("Client TLS context forbids verify_mode=ssl.CERT_NONE")
+    if require_client_cert and eff_cert is None:
+        raise PDValidationError("Client mTLS (require_client_cert=True) requires client certfile")
+    ctx = ssl.create_default_context(purpose, cafile=eff_ca, capath=eff_capath)
+    ctx.minimum_version = minimum_version
+    ctx.options |= getattr(ssl, "OP_NO_COMPRESSION", 0)
+    ctx.verify_mode = ssl.CERT_REQUIRED if verify_mode is None else verify_mode
+    ctx.check_hostname = True if check_hostname is None else bool(check_hostname)
+    if eff_cert is not None:
+        ctx.load_cert_chain(certfile=eff_cert, keyfile=eff_key, password=password)
+    return _validate_pd_ssl_context(ctx, server_side=False)
+
+
+@dataclass(frozen=True)
+class PDNodeConfig:
+    """Node descriptor for disaggregated prefill->decode KV transfer."""
+
+    node_id: str
+    role: str
+    host: str = "127.0.0.1"
+    port: int = 0
+    max_queue_bytes: int = DEFAULT_PD_MAX_QUEUE_BYTES
+    max_pages: int = DEFAULT_PD_MAX_PAGES
+    net_bw_mbps: float = 1000.0
+    shm_enabled: bool = True
+
+    def __post_init__(self) -> None:
+        _validate_pd_identifier(self.node_id, "node_id")
+        role_norm = str(self.role).strip().lower()
+        if role_norm not in _PD_VALID_ROLES:
+            raise PDValidationError(f"Invalid P/D node role {self.role!r}; expected 'prefill' or 'decode'")
+        object.__setattr__(self, "role", role_norm)
+        object.__setattr__(self, "host", _validate_loopback_host(self.host))
+        if not _is_strict_int(self.port) or not (0 <= self.port <= 65535):
+            raise PDValidationError(f"Invalid TCP port: {self.port!r}")
+        if not _is_strict_int(self.max_queue_bytes) or self.max_queue_bytes <= 0:
+            raise PDValidationError(f"max_queue_bytes must be positive int, got {self.max_queue_bytes!r}")
+        if not _is_strict_int(self.max_pages) or self.max_pages <= 0:
+            raise PDValidationError(f"max_pages must be positive int, got {self.max_pages!r}")
+        bw = float(self.net_bw_mbps)
+        if not math.isfinite(bw) or bw <= 0.0:
+            raise PDValidationError(f"net_bw_mbps must be finite and > 0, got {self.net_bw_mbps!r}")
+
+    @classmethod
+    def from_weak_node(
+        cls,
+        profile: WeakNodeProfile,
+        role: str,
+        *,
+        max_queue_bytes: int | None = None,
+        max_pages: int = DEFAULT_PD_MAX_PAGES,
+        shm_enabled: bool = True,
+    ) -> "PDNodeConfig":
+        q_bytes = profile.usable_bytes if max_queue_bytes is None else int(max_queue_bytes)
+        return cls(
+            node_id=profile.node_id,
+            role=role,
+            host=profile.host,
+            port=profile.port,
+            max_queue_bytes=max(1, q_bytes),
+            max_pages=max_pages,
+            net_bw_mbps=profile.net_bw_mbps,
+            shm_enabled=shm_enabled,
+        )
+
+
+@dataclass(frozen=True)
+class PDTransferReceipt:
+    """Verified receipt emitted upon completion of a P/D KV page transfer."""
+
+    request_id: str
+    src_node: str
+    dst_node: str
+    transport: str
+    layer_id: int
+    page_ids: tuple[int, ...]
+    page_count: int
+    page_size_bytes: int
+    total_bytes: int
+    chunks_transferred: int
+    backpressure_stalls: int
+    payload_crc32: int
+    page_crc32s: tuple[int, ...]
+    tls_version: str | None
+    elapsed_ms: float
+    shm_name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "src_node": self.src_node,
+            "dst_node": self.dst_node,
+            "transport": self.transport,
+            "layer_id": int(self.layer_id),
+            "page_ids": list(self.page_ids),
+            "page_count": int(self.page_count),
+            "page_size_bytes": int(self.page_size_bytes),
+            "total_bytes": int(self.total_bytes),
+            "chunks_transferred": int(self.chunks_transferred),
+            "backpressure_stalls": int(self.backpressure_stalls),
+            "payload_crc32": int(self.payload_crc32),
+            "page_crc32s": list(self.page_crc32s),
+            "tls_version": self.tls_version,
+            "elapsed_ms": float(self.elapsed_ms),
+            "shm_name": self.shm_name,
+        }
+
+
+def _normalize_pd_pages(
+    pages: Sequence[bytes | bytearray | memoryview | np.ndarray],
+    *,
+    page_ids: Sequence[int] | None,
+    max_pages: int,
+    max_page_bytes: int,
+    max_transfer_bytes: int,
+) -> tuple[list[bytes], tuple[int, ...], int, int, tuple[int, ...], int]:
+    if not isinstance(pages, Sequence) or isinstance(pages, (str, bytes, bytearray)):
+        raise PDValidationError("pages must be a sequence of page buffers")
+    page_count = len(pages)
+    if page_count <= 0:
+        raise PDValidationError("page_count must be >= 1")
+    if page_count > max_pages:
+        raise PDValidationError(f"page_count ({page_count}) exceeds max_pages ({max_pages})")
+
+    norm_pages: list[bytes] = []
+    page_size_bytes: int | None = None
+    for idx, p in enumerate(pages):
+        if isinstance(p, np.ndarray):
+            raw = np.ascontiguousarray(p).tobytes()
+        elif isinstance(p, (bytes, bytearray, memoryview)):
+            raw = bytes(p)
+        else:
+            raise PDValidationError(f"Unsupported page buffer type at index {idx}: {type(p).__name__}")
+        sz = len(raw)
+        if sz <= 0:
+            raise PDValidationError(f"Page {idx} must be non-empty")
+        if sz > max_page_bytes:
+            raise PDValidationError(
+                f"Page {idx} size ({sz}) exceeds max_page_bytes ({max_page_bytes})"
+            )
+        if page_size_bytes is None:
+            page_size_bytes = sz
+        elif sz != page_size_bytes:
+            raise PDValidationError(
+                f"Uniform page size required: page {idx} has {sz} bytes, expected {page_size_bytes}"
+            )
+        norm_pages.append(raw)
+
+    assert page_size_bytes is not None
+    total_bytes = page_count * page_size_bytes
+    if total_bytes > max_transfer_bytes or total_bytes > _PD_MAX_U64:
+        raise PDValidationError(
+            f"total_bytes ({total_bytes}) exceeds max_transfer_bytes ({max_transfer_bytes})"
+        )
+
+    if page_ids is None:
+        ids_t = tuple(range(page_count))
+    else:
+        if len(page_ids) != page_count:
+            raise PDValidationError(
+                f"page_ids length ({len(page_ids)}) must match page_count ({page_count})"
+            )
+        seen: set[int] = set()
+        ids_list: list[int] = []
+        for pid in page_ids:
+            if not _is_strict_int(pid) or pid < 0 or pid > _PD_MAX_I32:
+                raise PDValidationError(f"Out-of-bounds page_id: {pid!r}")
+            if pid in seen:
+                raise PDValidationError(f"Duplicate page_id in transfer: {pid}")
+            seen.add(pid)
+            ids_list.append(pid)
+        ids_t = tuple(ids_list)
+
+    page_crcs = tuple(_crc32_u32(p) for p in norm_pages)
+    rolling = 0
+    for p in norm_pages:
+        rolling = zlib.crc32(p, rolling)
+    payload_crc = rolling & _PD_MAX_U32
+    return norm_pages, ids_t, page_size_bytes, total_bytes, page_crcs, payload_crc
+
+
+def _validate_pd_manifest(
+    *,
+    version: int,
+    op: int,
+    meta_len: int,
+    page_count: int,
+    page_size_bytes: int,
+    total_bytes: int,
+    chunk_size_bytes: int,
+    max_meta_bytes: int,
+    max_pages: int,
+    max_page_bytes: int,
+    max_transfer_bytes: int,
+    max_chunk_bytes: int,
+) -> None:
+    if version != _NXPD_VERSION:
+        raise PDValidationError(f"Unsupported NXPD version: {version}")
+    if op != _NXPD_OP_PUT_KV:
+        raise PDValidationError(f"Unexpected NXPD op: {op}")
+    if meta_len <= 0 or meta_len > max_meta_bytes:
+        raise PDValidationError(f"meta_len ({meta_len}) out of bounds [1, {max_meta_bytes}]")
+    if page_count <= 0 or page_count > max_pages:
+        raise PDValidationError(f"page_count ({page_count}) out of bounds [1, {max_pages}]")
+    if page_size_bytes <= 0 or page_size_bytes > max_page_bytes:
+        raise PDValidationError(f"page_size_bytes ({page_size_bytes}) out of bounds [1, {max_page_bytes}]")
+    expected_total = page_count * page_size_bytes
+    if total_bytes != expected_total:
+        raise PDValidationError(
+            f"total_bytes ({total_bytes}) != page_count * page_size_bytes ({expected_total})"
+        )
+    if total_bytes > max_transfer_bytes or total_bytes > _PD_MAX_U64:
+        raise PDValidationError(f"total_bytes ({total_bytes}) exceeds max_transfer_bytes ({max_transfer_bytes})")
+    if chunk_size_bytes <= 0 or chunk_size_bytes > max_chunk_bytes:
+        raise PDValidationError(
+            f"chunk_size_bytes ({chunk_size_bytes}) out of bounds [1, {max_chunk_bytes}]"
+        )
+
+
+def _send_pd_ctrl(
+    sock: socket.socket,
+    *,
+    op: int,
+    seq: int,
+    payload: bytes = b"",
+    page_count: int = 0,
+    page_size_bytes: int = 0,
+    total_bytes: int = 0,
+    chunk_size_bytes: int = 0,
+    payload_crc32: int = 0,
+) -> None:
+    hdr = _NXPD_HDR.pack(
+        _NXPD_MAGIC,
+        _NXPD_VERSION,
+        int(op) & 0xFF,
+        0,
+        len(payload),
+        int(seq) & _PD_MAX_U64,
+        int(total_bytes) & _PD_MAX_U64,
+        int(page_count) & _PD_MAX_U32,
+        int(page_size_bytes) & _PD_MAX_U32,
+        int(chunk_size_bytes) & _PD_MAX_U32,
+        int(payload_crc32) & _PD_MAX_U32,
+    )
+    sock.sendall(hdr + payload if len(payload) <= 65536 else hdr)
+    if len(payload) > 65536:
+        sock.sendall(payload)
+
+
+def _recv_pd_ctrl(sock: socket.socket, *, max_meta_bytes: int) -> tuple[tuple[Any, ...], bytes]:
+    raw_hdr = _recv_exact(sock, _NXPD_HDR.size)
+    hdr = _NXPD_HDR.unpack(raw_hdr)
+    if hdr[0] != _NXPD_MAGIC:
+        raise PDValidationError(f"Invalid NXPD magic: {hdr[0]!r}")
+    meta_len = int(hdr[4])
+    if meta_len > max_meta_bytes:
+        raise PDValidationError(f"NXPD metadata length ({meta_len}) exceeds limit ({max_meta_bytes})")
+    body = _recv_exact(sock, meta_len) if meta_len > 0 else b""
+    return hdr, body
+
+
+class _PDDecodeNodeServer:
+    """Bounded loopback TCP/TLS decode node receiving verified KV pages."""
+
+    def __init__(
+        self,
+        config: PDNodeConfig,
+        *,
+        server_ssl_context: ssl.SSLContext | None,
+        max_page_bytes: int,
+        max_transfer_bytes: int,
+        max_chunk_bytes: int,
+        max_inflight_chunks: int,
+        backpressure_window_bytes: int,
+        max_meta_bytes: int,
+        io_timeout_s: float,
+    ) -> None:
+        self.config = config
+        self.server_ssl_context = server_ssl_context
+        self.max_page_bytes = max_page_bytes
+        self.max_transfer_bytes = max_transfer_bytes
+        self.max_chunk_bytes = max_chunk_bytes
+        self.max_inflight_chunks = max_inflight_chunks
+        self.backpressure_window_bytes = backpressure_window_bytes
+        self.max_meta_bytes = max_meta_bytes
+        self.io_timeout_s = io_timeout_s
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._listen_sock: socket.socket | None = None
+        self._active_socks: set[socket.socket] = set()
+        self._conn_threads: set[threading.Thread] = set()
+        self._thread: threading.Thread | None = None
+        self.alive = False
+        self.port = 0
+
+        self.used_bytes = 0
+        self.reserved_bytes = 0
+        self.stored_pages_count = 0
+        self.active_requests = 0
+        self.rejected_transfers = 0
+        self.integrity_failures = 0
+        self.backpressure_rejections = 0
+        self.completed_transfers = 0
+        self._store: dict[str, tuple[list[bytes], tuple[int, ...], int, int, tuple[int, ...], int]] = {}
+
+    @property
+    def free_bytes(self) -> int:
+        with self._lock:
+            return max(0, self.config.max_queue_bytes - self.used_bytes - self.reserved_bytes)
+
+    def reserve_capacity(self, nbytes: int, npages: int) -> None:
+        with self._lock:
+            if npages > self.config.max_pages or self.stored_pages_count + npages > self.config.max_pages:
+                self.backpressure_rejections += 1
+                raise PDBackpressureError(
+                    f"Decode node {self.config.node_id!r} page limit exceeded "
+                    f"({self.stored_pages_count}+{npages} > {self.config.max_pages})"
+                )
+            if self.used_bytes + self.reserved_bytes + nbytes > self.config.max_queue_bytes:
+                self.backpressure_rejections += 1
+                raise PDBackpressureError(
+                    f"Decode node {self.config.node_id!r} queue full "
+                    f"({self.used_bytes + self.reserved_bytes}+{nbytes} > {self.config.max_queue_bytes})"
+                )
+            self.reserved_bytes += nbytes
+            self.active_requests += 1
+
+    def release_reservation(self, nbytes: int) -> None:
+        with self._lock:
+            self.reserved_bytes = max(0, self.reserved_bytes - nbytes)
+            self.active_requests = max(0, self.active_requests - 1)
+
+    def commit_pages(
+        self,
+        request_id: str,
+        pages: list[bytes],
+        page_ids: tuple[int, ...],
+        layer_id: int,
+        page_size_bytes: int,
+        page_crc32s: tuple[int, ...],
+        payload_crc32: int,
+        *,
+        from_reservation: bool,
+    ) -> None:
+        total_bytes = len(pages) * page_size_bytes
+        with self._lock:
+            if request_id in self._store:
+                old_pages, _old_ids, _ol, old_ps, _oc, _op = self._store.pop(request_id)
+                self.used_bytes = max(0, self.used_bytes - len(old_pages) * old_ps)
+                self.stored_pages_count = max(0, self.stored_pages_count - len(old_pages))
+            if from_reservation:
+                self.reserved_bytes = max(0, self.reserved_bytes - total_bytes)
+                self.active_requests = max(0, self.active_requests - 1)
+            else:
+                if self.stored_pages_count + len(pages) > self.config.max_pages:
+                    self.backpressure_rejections += 1
+                    raise PDBackpressureError(
+                        f"Decode node {self.config.node_id!r} page limit exceeded"
+                    )
+                if self.used_bytes + self.reserved_bytes + total_bytes > self.config.max_queue_bytes:
+                    self.backpressure_rejections += 1
+                    raise PDBackpressureError(
+                        f"Decode node {self.config.node_id!r} queue full"
+                    )
+            self._store[request_id] = (pages, page_ids, layer_id, page_size_bytes, page_crc32s, payload_crc32)
+            self.used_bytes += total_bytes
+            self.stored_pages_count += len(pages)
+            self.completed_transfers += 1
+
+    def get_pages(self, request_id: str) -> list[bytes]:
+        with self._lock:
+            entry = self._store.get(request_id)
+            if entry is None:
+                raise KeyError(f"Unknown request_id {request_id!r} on decode node {self.config.node_id!r}")
+            return list(entry[0])
+
+    def get_page_crc32s(self, request_id: str) -> tuple[int, ...]:
+        with self._lock:
+            entry = self._store.get(request_id)
+            if entry is None:
+                raise KeyError(f"Unknown request_id {request_id!r} on decode node {self.config.node_id!r}")
+            return entry[4]
+
+    def release_request(self, request_id: str | None = None) -> int:
+        freed = 0
+        with self._lock:
+            if request_id is None:
+                freed = self.used_bytes
+                self._store.clear()
+                self.used_bytes = 0
+                self.stored_pages_count = 0
+                return freed
+            entry = self._store.pop(request_id, None)
+            if entry is not None:
+                pages, _ids, _lid, ps, _pc, _pl = entry
+                freed = len(pages) * ps
+                self.used_bytes = max(0, self.used_bytes - freed)
+                self.stored_pages_count = max(0, self.stored_pages_count - len(pages))
+        return freed
+
+    def start(self) -> int:
+        if self.alive:
+            return self.port
+        self._stop_event.clear()
+        fam = socket.AF_INET6 if ":" in self.config.host else socket.AF_INET
+        srv = socket.socket(fam, socket.SOCK_STREAM)
+        srv.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        srv.bind((self.config.host, self.config.port))
+        srv.listen(32)
+        srv.settimeout(0.05)
+        self._listen_sock = srv
+        self.port = int(srv.getsockname()[1])
+        self.alive = True
+        self._thread = threading.Thread(
+            target=self._accept_loop,
+            name=f"nx-pd-{self.config.node_id}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self.port
+
+    def _accept_loop(self) -> None:
+        srv = self._listen_sock
+        if srv is None:
+            return
+        while not self._stop_event.is_set():
+            try:
+                conn, _addr = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self._stop_event.is_set():
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                break
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(self.io_timeout_s)
+            with self._lock:
+                self._active_socks.add(conn)
+            ct = threading.Thread(
+                target=self._serve_conn,
+                args=(conn,),
+                name=f"nx-pd-c-{self.config.node_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._conn_threads.add(ct)
+            ct.start()
+
+    def _track_replace_sock(self, old_sock: socket.socket, new_sock: socket.socket) -> None:
+        with self._lock:
+            self._active_socks.discard(old_sock)
+            self._active_socks.add(new_sock)
+
+    def _serve_conn(self, raw_conn: socket.socket) -> None:
+        conn: socket.socket = raw_conn
+        try:
+            if self.server_ssl_context is not None:
+                tls_conn = self.server_ssl_context.wrap_socket(raw_conn, server_side=True)
+                self._track_replace_sock(raw_conn, tls_conn)
+                conn = tls_conn
+                conn.settimeout(self.io_timeout_s)
+            self._handle_put_kv(conn)
+        except (ssl.SSLError, OSError, EOFError):
+            pass
+        finally:
+            with self._lock:
+                self._active_socks.discard(conn)
+                self._active_socks.discard(raw_conn)
+                self._conn_threads.discard(threading.current_thread())
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if conn is not raw_conn:
+                try:
+                    raw_conn.close()
+                except OSError:
+                    pass
+
+    def _handle_put_kv(self, conn: socket.socket) -> None:
+        reserved = 0
+        try:
+            hdr, meta_bytes = _recv_pd_ctrl(conn, max_meta_bytes=self.max_meta_bytes)
+            _mg, ver, op, _flags, meta_len, seq, total_bytes, page_count, page_size, chunk_size, payload_crc = hdr
+            _validate_pd_manifest(
+                version=int(ver),
+                op=int(op),
+                meta_len=int(meta_len),
+                page_count=int(page_count),
+                page_size_bytes=int(page_size),
+                total_bytes=int(total_bytes),
+                chunk_size_bytes=int(chunk_size),
+                max_meta_bytes=self.max_meta_bytes,
+                max_pages=self.config.max_pages,
+                max_page_bytes=self.max_page_bytes,
+                max_transfer_bytes=self.max_transfer_bytes,
+                max_chunk_bytes=self.max_chunk_bytes,
+            )
+            meta = json.loads(meta_bytes.decode("utf-8"))
+            if not isinstance(meta, dict):
+                raise PDValidationError("NXPD metadata must be a JSON object")
+            request_id = _validate_pd_identifier(str(meta["request_id"]), "request_id")
+            _validate_pd_identifier(str(meta.get("src_node", "")), "src_node")
+            dst_node = _validate_pd_identifier(str(meta.get("dst_node", "")), "dst_node")
+            if dst_node != self.config.node_id:
+                raise PDValidationError(f"Misrouted transfer: dst_node={dst_node!r} != {self.config.node_id!r}")
+            layer_id = meta.get("layer_id", 0)
+            if not _is_strict_int(layer_id) or layer_id < 0:
+                raise PDValidationError(f"Invalid layer_id: {layer_id!r}")
+            page_ids_raw = meta.get("page_ids")
+            if not isinstance(page_ids_raw, list) or len(page_ids_raw) != int(page_count):
+                raise PDValidationError("page_ids length mismatch")
+            seen_ids: set[int] = set()
+            page_ids_list: list[int] = []
+            for pid in page_ids_raw:
+                if not _is_strict_int(pid) or pid < 0 or pid > _PD_MAX_I32 or pid in seen_ids:
+                    raise PDValidationError(f"Invalid or duplicate page_id: {pid!r}")
+                seen_ids.add(pid)
+                page_ids_list.append(pid)
+            page_crcs_raw = meta.get("page_crc32s")
+            if not isinstance(page_crcs_raw, list) or len(page_crcs_raw) != int(page_count):
+                raise PDValidationError("page_crc32s length mismatch")
+            page_crcs_list: list[int] = []
+            for cval in page_crcs_raw:
+                if not _is_strict_int(cval) or not (0 <= cval <= _PD_MAX_U32):
+                    raise PDValidationError(f"Invalid page CRC32 value: {cval!r}")
+                page_crcs_list.append(cval)
+
+            self.reserve_capacity(int(total_bytes), int(page_count))
+            reserved = int(total_bytes)
+
+            eff_window = max(
+                1,
+                min(
+                    self.max_inflight_chunks,
+                    self.backpressure_window_bytes // max(1, int(chunk_size)),
+                ),
+            )
+            total_chunks = (int(total_bytes) + int(chunk_size) - 1) // int(chunk_size)
+            init_credits = min(total_chunks, eff_window)
+            conn.sendall(_NXPD_CREDIT_HDR.pack(_NXPD_CREDIT_MAGIC, 0, 0, init_credits))
+
+            buf = bytearray(int(total_bytes))
+            received = 0
+            for expected_idx in range(total_chunks):
+                ch_raw = _recv_exact(conn, _NXPD_CHUNK_HDR.size)
+                c_idx, c_off, c_len, c_crc = _NXPD_CHUNK_HDR.unpack(ch_raw)
+                if c_idx != expected_idx:
+                    raise PDValidationError(f"Out-of-order chunk_idx {c_idx}, expected {expected_idx}")
+                if c_off != received:
+                    raise PDValidationError(f"Chunk offset mismatch {c_off}, expected {received}")
+                if c_len <= 0 or c_len > int(chunk_size) or c_off + c_len > int(total_bytes):
+                    raise PDValidationError(
+                        f"Chunk bounds overflow: offset={c_off}, len={c_len}, total={total_bytes}"
+                    )
+                chunk_data = _recv_exact(conn, c_len)
+                got_crc = _crc32_u32(chunk_data)
+                if got_crc != c_crc:
+                    raise PDIntegrityError(
+                        f"Chunk {c_idx} CRC32 mismatch: got 0x{got_crc:08x}, expected 0x{c_crc:08x}"
+                    )
+                buf[c_off : c_off + c_len] = chunk_data
+                received += c_len
+                if expected_idx + 1 < total_chunks:
+                    conn.sendall(_NXPD_CREDIT_HDR.pack(_NXPD_CREDIT_MAGIC, c_idx, received, 1))
+
+            if received != int(total_bytes):
+                raise PDValidationError(f"Incomplete payload: {received}/{total_bytes} bytes")
+            full_crc = _crc32_u32(buf)
+            if full_crc != int(payload_crc):
+                raise PDIntegrityError(
+                    f"Payload CRC32 mismatch: got 0x{full_crc:08x}, expected 0x{int(payload_crc):08x}"
+                )
+
+            pages_out: list[bytes] = []
+            computed_page_crcs: list[int] = []
+            ps = int(page_size)
+            for i in range(int(page_count)):
+                pbytes = bytes(buf[i * ps : (i + 1) * ps])
+                pcrc = _crc32_u32(pbytes)
+                if pcrc != page_crcs_list[i]:
+                    raise PDIntegrityError(
+                        f"Page {i} CRC32 mismatch: got 0x{pcrc:08x}, expected 0x{page_crcs_list[i]:08x}"
+                    )
+                pages_out.append(pbytes)
+                computed_page_crcs.append(pcrc)
+
+            self.commit_pages(
+                request_id,
+                pages_out,
+                tuple(page_ids_list),
+                int(layer_id),
+                ps,
+                tuple(computed_page_crcs),
+                full_crc,
+                from_reservation=True,
+            )
+            reserved = 0
+            ack_body = json.dumps(
+                {
+                    "status": "ok",
+                    "request_id": request_id,
+                    "accepted_pages": len(pages_out),
+                    "total_bytes": received,
+                    "payload_crc32": full_crc,
+                    "chunks_received": total_chunks,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            _send_pd_ctrl(
+                conn,
+                op=_NXPD_OP_ACK,
+                seq=int(seq),
+                payload=ack_body,
+                page_count=len(pages_out),
+                page_size_bytes=ps,
+                total_bytes=received,
+                chunk_size_bytes=int(chunk_size),
+                payload_crc32=full_crc,
+            )
+        except Exception as exc:
+            if reserved > 0:
+                self.release_reservation(reserved)
+            with self._lock:
+                self.rejected_transfers += 1
+                if isinstance(exc, PDIntegrityError):
+                    self.integrity_failures += 1
+            if self._stop_event.is_set():
+                return
+            err_kind = type(exc).__name__
+            err_body = json.dumps(
+                {"error_type": err_kind, "message": str(exc)[:240]},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            try:
+                _send_pd_ctrl(conn, op=_NXPD_OP_ERR, seq=0, payload=err_body)
+            except OSError:
+                pass
+
+    def resource_counts(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "open_listeners": 1 if self._listen_sock is not None else 0,
+                "open_sockets": len(self._active_socks),
+                "alive_threads": (
+                    (1 if (self._thread is not None and self._thread.is_alive()) else 0)
+                    + sum(1 for t in self._conn_threads if t.is_alive())
+                ),
+            }
+
+    def close(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            self.alive = False
+            srv = self._listen_sock
+            self._listen_sock = None
+            socks = list(self._active_socks)
+            self._active_socks.clear()
+            threads = list(self._conn_threads)
+            self._store.clear()
+            self.used_bytes = 0
+            self.reserved_bytes = 0
+            self.stored_pages_count = 0
+            self.active_requests = 0
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        for s in socks:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+        thr = self._thread
+        self._thread = None
+        me = threading.current_thread()
+        if thr is not None and thr is not me and thr.is_alive():
+            thr.join(timeout=2.0)
+        for ct in threads:
+            if ct is not me and ct.is_alive():
+                ct.join(timeout=1.0)
+
+
+class DisaggregatedPDCoordinator:
+    """Disaggregated prefill->decode KV page transfer coordinator.
+
+    Supports:
+      - Multi-node prefill-to-decode routing (explicit or least-loaded).
+      - Bounded chunked loopback TCP transport with explicit credit backpressure.
+      - Optional TLS / mTLS via ``build_pd_ssl_context(...)`` (TLS >= 1.2 enforced).
+      - Shared-memory (``multiprocessing.shared_memory``) zero-socket transport.
+      - CRC32 verification per chunk, per page, and over the full payload.
+      - Strict validation against OOB page IDs, integer/size overflows, and path traversal.
+      - Deterministic teardown leaving zero leaked sockets, threads, or SHM segments.
+      - Zero sleeps.
+    """
+
+    def __init__(
+        self,
+        nodes: Sequence[PDNodeConfig] = (),
+        *,
+        server_ssl_context: ssl.SSLContext | None = None,
+        client_ssl_context: ssl.SSLContext | None = None,
+        max_pages: int = DEFAULT_PD_MAX_PAGES,
+        max_page_bytes: int = DEFAULT_PD_MAX_PAGE_BYTES,
+        max_transfer_bytes: int = DEFAULT_PD_MAX_TRANSFER_BYTES,
+        chunk_size_bytes: int = DEFAULT_PD_CHUNK_BYTES,
+        max_chunk_bytes: int = DEFAULT_PD_MAX_CHUNK_BYTES,
+        max_inflight_chunks: int = DEFAULT_PD_MAX_INFLIGHT_CHUNKS,
+        backpressure_window_bytes: int = DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES,
+        max_meta_bytes: int = DEFAULT_PD_MAX_META_BYTES,
+        io_timeout_s: float = 5.0,
+    ) -> None:
+        if not _is_strict_int(max_pages) or max_pages <= 0:
+            raise PDValidationError(f"max_pages must be positive int, got {max_pages!r}")
+        if not _is_strict_int(max_page_bytes) or max_page_bytes <= 0:
+            raise PDValidationError(f"max_page_bytes must be positive int, got {max_page_bytes!r}")
+        if not _is_strict_int(max_transfer_bytes) or max_transfer_bytes <= 0:
+            raise PDValidationError(f"max_transfer_bytes must be positive int, got {max_transfer_bytes!r}")
+        if not _is_strict_int(max_chunk_bytes) or max_chunk_bytes <= 0:
+            raise PDValidationError(f"max_chunk_bytes must be positive int, got {max_chunk_bytes!r}")
+        if not _is_strict_int(chunk_size_bytes) or not (1 <= chunk_size_bytes <= max_chunk_bytes):
+            raise PDValidationError(
+                f"chunk_size_bytes ({chunk_size_bytes}) must be in [1, {max_chunk_bytes}]"
+            )
+        if not _is_strict_int(max_inflight_chunks) or max_inflight_chunks <= 0:
+            raise PDValidationError(
+                f"max_inflight_chunks must be positive int, got {max_inflight_chunks!r}"
+            )
+        if not _is_strict_int(backpressure_window_bytes) or backpressure_window_bytes <= 0:
+            raise PDValidationError(
+                f"backpressure_window_bytes must be positive int, got {backpressure_window_bytes!r}"
+            )
+        if not _is_strict_int(max_meta_bytes) or max_meta_bytes <= 0:
+            raise PDValidationError(f"max_meta_bytes must be positive int, got {max_meta_bytes!r}")
+        tout = float(io_timeout_s)
+        if not math.isfinite(tout) or tout <= 0.0:
+            raise PDValidationError(f"io_timeout_s must be finite and > 0, got {io_timeout_s!r}")
+
+        self.server_ssl_context = (
+            _validate_pd_ssl_context(server_ssl_context, server_side=True)
+            if server_ssl_context is not None
+            else None
+        )
+        self.client_ssl_context = (
+            _validate_pd_ssl_context(client_ssl_context, server_side=False)
+            if client_ssl_context is not None
+            else None
+        )
+        self.max_pages = max_pages
+        self.max_page_bytes = max_page_bytes
+        self.max_transfer_bytes = max_transfer_bytes
+        self.chunk_size_bytes = chunk_size_bytes
+        self.max_chunk_bytes = max_chunk_bytes
+        self.max_inflight_chunks = max_inflight_chunks
+        self.backpressure_window_bytes = backpressure_window_bytes
+        self.max_meta_bytes = max_meta_bytes
+        self.io_timeout_s = tout
+
+        self._lock = threading.Lock()
+        self._closed = False
+        self._seq = 1
+        self._rr_prefill = 0
+        self._nodes: dict[str, PDNodeConfig] = {}
+        self._decode_servers: dict[str, _PDDecodeNodeServer] = {}
+        self._open_shm: dict[str, shared_memory.SharedMemory] = {}
+        self._receipts: list[PDTransferReceipt] = []
+        self._total_bytes_transferred = 0
+        self._total_pages_transferred = 0
+        self._total_backpressure_stalls = 0
+        self._integrity_errors = 0
+
+        for node in nodes:
+            self.register_node(node)
+
+    def register_node(self, node: PDNodeConfig) -> PDNodeConfig:
+        """Register a prefill or decode node (starting a loopback listener for decode nodes)."""
+        if not isinstance(node, PDNodeConfig):
+            raise PDValidationError(f"Expected PDNodeConfig, got {type(node).__name__}")
+        with self._lock:
+            if self._closed:
+                raise PDTransferError("DisaggregatedPDCoordinator is closed")
+            if node.node_id in self._nodes:
+                raise PDValidationError(f"Duplicate P/D node_id: {node.node_id!r}")
+            self._nodes[node.node_id] = node
+            server: _PDDecodeNodeServer | None = None
+            if node.role == "decode":
+                server = _PDDecodeNodeServer(
+                    node,
+                    server_ssl_context=self.server_ssl_context,
+                    max_page_bytes=self.max_page_bytes,
+                    max_transfer_bytes=self.max_transfer_bytes,
+                    max_chunk_bytes=self.max_chunk_bytes,
+                    max_inflight_chunks=self.max_inflight_chunks,
+                    backpressure_window_bytes=self.backpressure_window_bytes,
+                    max_meta_bytes=self.max_meta_bytes,
+                    io_timeout_s=self.io_timeout_s,
+                )
+                self._decode_servers[node.node_id] = server
+        if server is not None:
+            try:
+                server.start()
+            except Exception:
+                with self._lock:
+                    self._nodes.pop(node.node_id, None)
+                    self._decode_servers.pop(node.node_id, None)
+                server.close()
+                raise
+        return node
+
+    def node_endpoint(self, node_id: str) -> tuple[str, int]:
+        """Return ``(host, port)`` for a registered decode node."""
+        _validate_pd_identifier(node_id, "node_id")
+        with self._lock:
+            srv = self._decode_servers.get(node_id)
+        if srv is None or not srv.alive or srv.port <= 0:
+            raise KeyError(f"No active decode listener for node {node_id!r}")
+        return srv.config.host, srv.port
+
+    def select_route(
+        self,
+        *,
+        src_node: str | None = None,
+        dst_node: str | None = None,
+        required_bytes: int = 0,
+        required_pages: int = 0,
+    ) -> tuple[str, str]:
+        """Route a request from a prefill node to a least-loaded decode node."""
+        if not _is_strict_int(required_bytes) or required_bytes < 0:
+            raise PDValidationError(f"required_bytes must be non-negative int, got {required_bytes!r}")
+        if not _is_strict_int(required_pages) or required_pages < 0:
+            raise PDValidationError(f"required_pages must be non-negative int, got {required_pages!r}")
+        with self._lock:
+            if self._closed:
+                raise PDTransferError("DisaggregatedPDCoordinator is closed")
+            prefills = sorted(n.node_id for n in self._nodes.values() if n.role == "prefill")
+            decodes = sorted(nid for nid, srv in self._decode_servers.items() if srv.alive)
+            if src_node is None:
+                if not prefills:
+                    raise PDValidationError("No prefill nodes registered")
+                eff_src = prefills[self._rr_prefill % len(prefills)]
+                self._rr_prefill += 1
+            else:
+                eff_src = _validate_pd_identifier(src_node, "src_node")
+                cfg = self._nodes.get(eff_src)
+                if cfg is None or cfg.role != "prefill":
+                    raise PDValidationError(f"src_node {eff_src!r} is not a registered prefill node")
+
+            if dst_node is not None:
+                eff_dst = _validate_pd_identifier(dst_node, "dst_node")
+                cfg_d = self._nodes.get(eff_dst)
+                if cfg_d is None or cfg_d.role != "decode":
+                    raise PDValidationError(f"dst_node {eff_dst!r} is not a registered decode node")
+                if eff_dst not in self._decode_servers or not self._decode_servers[eff_dst].alive:
+                    raise PDTransferError(f"Decode node {eff_dst!r} is not active")
+                return eff_src, eff_dst
+
+            if not decodes:
+                raise PDValidationError("No active decode nodes registered")
+            candidates: list[tuple[float, int, str]] = []
+            for nid in decodes:
+                srv = self._decode_servers[nid]
+                if srv.free_bytes < required_bytes:
+                    continue
+                with srv._lock:
+                    if srv.stored_pages_count + required_pages > srv.config.max_pages:
+                        continue
+                    util = float(srv.used_bytes + srv.reserved_bytes) / float(max(1, srv.config.max_queue_bytes))
+                    active = int(srv.active_requests)
+                candidates.append((util, active, nid))
+            if not candidates:
+                raise PDBackpressureError(
+                    f"No decode node has capacity for {required_bytes} bytes / {required_pages} pages"
+                )
+            candidates.sort()
+            return eff_src, candidates[0][2]
+
+    def _create_shm(self, name: str, size: int) -> shared_memory.SharedMemory:
+        shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+        with self._lock:
+            self._open_shm[name] = shm
+        return shm
+
+    def release_shm(self, shm_name: str) -> None:
+        """Close and unlink a tracked shared-memory segment cleanly."""
+        _validate_pd_identifier(shm_name, "shm_name")
+        with self._lock:
+            shm = self._open_shm.pop(shm_name, None)
+        if shm is None:
+            return
+        try:
+            shm.close()
+        except OSError:
+            pass
+        try:
+            shm.unlink()
+        except (FileNotFoundError, OSError):
+            pass
+
+    def _write_shm_pages(
+        self,
+        shm_name: str,
+        norm_pages: list[bytes],
+        *,
+        page_size_bytes: int,
+        total_bytes: int,
+        page_crcs: tuple[int, ...],
+        payload_crc: int,
+        chunk_size_bytes: int,
+        seq: int,
+    ) -> tuple[int, int]:
+        page_count = len(norm_pages)
+        crc_table_bytes = page_count * 4
+        shm_size = _NXPD_SHM_HDR.size + crc_table_bytes + total_bytes
+        if shm_size > self.max_transfer_bytes + _NXPD_SHM_HDR.size + self.max_pages * 4:
+            raise PDValidationError(f"SHM allocation size ({shm_size}) exceeds limit")
+        shm = self._create_shm(shm_name, shm_size)
+        try:
+            buf = shm.buf
+            assert buf is not None
+            buf[0 : _NXPD_SHM_HDR.size] = _NXPD_SHM_HDR.pack(
+                _NXPD_SHM_MAGIC,
+                _NXPD_VERSION,
+                0,
+                page_count,
+                page_size_bytes,
+                chunk_size_bytes,
+                seq & _PD_MAX_U64,
+                total_bytes & _PD_MAX_U64,
+                payload_crc & _PD_MAX_U32,
+            )
+            off = _NXPD_SHM_HDR.size
+            crc_tbl = struct.pack(f"<{page_count}I", *page_crcs)
+            buf[off : off + crc_table_bytes] = crc_tbl
+            off += crc_table_bytes
+
+            payload = b"".join(norm_pages)
+            chunks = 0
+            stalls = 0
+            pos = 0
+            while pos < total_bytes:
+                end = min(total_bytes, pos + chunk_size_bytes)
+                buf[off + pos : off + end] = payload[pos:end]
+                chunks += 1
+                pos = end
+            return chunks, stalls
+        except Exception:
+            self.release_shm(shm_name)
+            raise
+
+    def receive_shm_pages(
+        self,
+        shm_name: str,
+        *,
+        request_id: str,
+        dst_node: str,
+        page_ids: Sequence[int] | None = None,
+        layer_id: int = 0,
+        release_after: bool = True,
+    ) -> list[bytes]:
+        """Validate, CRC32-verify, and ingest KV pages from a shared-memory segment."""
+        _validate_pd_identifier(shm_name, "shm_name")
+        _validate_pd_identifier(request_id, "request_id")
+        _validate_pd_identifier(dst_node, "dst_node")
+        if not _is_strict_int(layer_id) or layer_id < 0:
+            raise PDValidationError(f"Invalid layer_id: {layer_id!r}")
+        with self._lock:
+            srv = self._decode_servers.get(dst_node)
+        if srv is None or not srv.alive:
+            raise KeyError(f"No active decode node {dst_node!r}")
+
+        reader = shared_memory.SharedMemory(name=shm_name, create=False)
+        try:
+            buf = reader.buf
+            if buf is None or len(buf) < _NXPD_SHM_HDR.size:
+                raise PDValidationError("SHM segment truncated before header")
+            magic, ver, _flags, page_count, page_size, chunk_size, _seq, total_bytes, payload_crc = (
+                _NXPD_SHM_HDR.unpack(bytes(buf[0 : _NXPD_SHM_HDR.size]))
+            )
+            if magic != _NXPD_SHM_MAGIC:
+                raise PDValidationError(f"Invalid SHM magic: {magic!r}")
+            _validate_pd_manifest(
+                version=int(ver),
+                op=_NXPD_OP_PUT_KV,
+                meta_len=1,
+                page_count=int(page_count),
+                page_size_bytes=int(page_size),
+                total_bytes=int(total_bytes),
+                chunk_size_bytes=int(chunk_size),
+                max_meta_bytes=self.max_meta_bytes,
+                max_pages=srv.config.max_pages,
+                max_page_bytes=self.max_page_bytes,
+                max_transfer_bytes=self.max_transfer_bytes,
+                max_chunk_bytes=self.max_chunk_bytes,
+            )
+            crc_tbl_len = int(page_count) * 4
+            expected_size = _NXPD_SHM_HDR.size + crc_tbl_len + int(total_bytes)
+            if len(buf) < expected_size:
+                raise PDValidationError(f"SHM segment too small: {len(buf)} < {expected_size}")
+            off = _NXPD_SHM_HDR.size
+            page_crcs = struct.unpack(f"<{int(page_count)}I", bytes(buf[off : off + crc_tbl_len]))
+            off += crc_tbl_len
+
+            if page_ids is None:
+                ids_t = tuple(range(int(page_count)))
+            else:
+                if len(page_ids) != int(page_count):
+                    raise PDValidationError("page_ids length mismatch")
+                seen: set[int] = set()
+                ids_list: list[int] = []
+                for pid in page_ids:
+                    if not _is_strict_int(pid) or pid < 0 or pid > _PD_MAX_I32 or pid in seen:
+                        raise PDValidationError(f"Invalid or duplicate page_id: {pid!r}")
+                    seen.add(pid)
+                    ids_list.append(pid)
+                ids_t = tuple(ids_list)
+
+            srv.reserve_capacity(int(total_bytes), int(page_count))
+            reserved = int(total_bytes)
+            try:
+                assembled = bytearray(int(total_bytes))
+                pos = 0
+                while pos < int(total_bytes):
+                    end = min(int(total_bytes), pos + int(chunk_size))
+                    assembled[pos:end] = bytes(buf[off + pos : off + end])
+                    pos = end
+                got_full = _crc32_u32(assembled)
+                if got_full != int(payload_crc):
+                    with self._lock:
+                        self._integrity_errors += 1
+                    raise PDIntegrityError(
+                        f"SHM payload CRC32 mismatch: got 0x{got_full:08x}, expected 0x{int(payload_crc):08x}"
+                    )
+                pages_out: list[bytes] = []
+                ps = int(page_size)
+                for i in range(int(page_count)):
+                    pbytes = bytes(assembled[i * ps : (i + 1) * ps])
+                    pcrc = _crc32_u32(pbytes)
+                    if pcrc != page_crcs[i]:
+                        with self._lock:
+                            self._integrity_errors += 1
+                        raise PDIntegrityError(
+                            f"SHM page {i} CRC32 mismatch: got 0x{pcrc:08x}, expected 0x{page_crcs[i]:08x}"
+                        )
+                    pages_out.append(pbytes)
+                srv.commit_pages(
+                    request_id,
+                    pages_out,
+                    ids_t,
+                    int(layer_id),
+                    ps,
+                    page_crcs,
+                    got_full,
+                    from_reservation=True,
+                )
+                reserved = 0
+                return pages_out
+            finally:
+                if reserved > 0:
+                    srv.release_reservation(reserved)
+        finally:
+            try:
+                reader.close()
+            except OSError:
+                pass
+            if release_after:
+                self.release_shm(shm_name)
+
+    def _send_tcp_pages(
+        self,
+        *,
+        request_id: str,
+        src_node: str,
+        dst_node: str,
+        layer_id: int,
+        norm_pages: list[bytes],
+        ids_t: tuple[int, ...],
+        page_size_bytes: int,
+        total_bytes: int,
+        page_crcs: tuple[int, ...],
+        payload_crc: int,
+        chunk_size_bytes: int,
+        seq: int,
+    ) -> tuple[int, int, str | None]:
+        host, port = self.node_endpoint(dst_node)
+        raw_sock: socket.socket | None = None
+        sock: socket.socket | None = None
+        tls_ver: str | None = None
+        try:
+            raw_sock = socket.create_connection((host, port), timeout=self.io_timeout_s)
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            raw_sock.settimeout(self.io_timeout_s)
+            if self.client_ssl_context is not None:
+                tls_sock = self.client_ssl_context.wrap_socket(raw_sock, server_hostname=host)
+                tls_sock.settimeout(self.io_timeout_s)
+                sock = tls_sock
+                tls_ver = tls_sock.version()
+            else:
+                sock = raw_sock
+
+            meta_bytes = json.dumps(
+                {
+                    "request_id": request_id,
+                    "src_node": src_node,
+                    "dst_node": dst_node,
+                    "layer_id": int(layer_id),
+                    "page_ids": list(ids_t),
+                    "page_crc32s": list(page_crcs),
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+            if len(meta_bytes) > self.max_meta_bytes:
+                raise PDValidationError(
+                    f"NXPD metadata ({len(meta_bytes)}) exceeds max_meta_bytes ({self.max_meta_bytes})"
+                )
+
+            _send_pd_ctrl(
+                sock,
+                op=_NXPD_OP_PUT_KV,
+                seq=seq,
+                payload=meta_bytes,
+                page_count=len(norm_pages),
+                page_size_bytes=page_size_bytes,
+                total_bytes=total_bytes,
+                chunk_size_bytes=chunk_size_bytes,
+                payload_crc32=payload_crc,
+            )
+
+            def _read_server_signal() -> tuple[str, int]:
+                tag4 = _recv_exact(sock, 4)
+                if tag4 == _NXPD_CREDIT_MAGIC:
+                    rest = _recv_exact(sock, _NXPD_CREDIT_HDR.size - 4)
+                    _mg, _c_idx, _acc, credits = _NXPD_CREDIT_HDR.unpack(tag4 + rest)
+                    return "credit", int(credits)
+                if tag4 == _NXPD_MAGIC:
+                    rest = _recv_exact(sock, _NXPD_HDR.size - 4)
+                    hdr = _NXPD_HDR.unpack(tag4 + rest)
+                    mlen = int(hdr[4])
+                    body = _recv_exact(sock, mlen) if mlen > 0 else b""
+                    if hdr[2] == _NXPD_OP_ERR:
+                        info = json.loads(body.decode("utf-8", errors="replace")) if body else {}
+                        etype = info.get("error_type", "")
+                        msg = info.get("message", "decode node rejected transfer")
+                        if etype == "PDIntegrityError":
+                            with self._lock:
+                                self._integrity_errors += 1
+                            raise PDIntegrityError(msg)
+                        if etype == "PDBackpressureError":
+                            raise PDBackpressureError(msg)
+                        if etype == "PDValidationError":
+                            raise PDValidationError(msg)
+                        raise PDTransferError(msg)
+                    if hdr[2] == _NXPD_OP_ACK:
+                        return "ack", 0
+                    raise PDValidationError(f"Unexpected NXPD control op: {hdr[2]}")
+                raise PDValidationError(f"Invalid server response tag: {tag4!r}")
+
+            sig, credits = _read_server_signal()
+            if sig != "credit" or credits <= 0:
+                raise PDBackpressureError("Decode node granted zero initial chunk credits")
+
+            payload = b"".join(norm_pages)
+            total_chunks = (total_bytes + chunk_size_bytes - 1) // chunk_size_bytes
+            next_idx = 0
+            stalls = 0
+            while next_idx < total_chunks:
+                if credits <= 0:
+                    stalls += 1
+                    sig, delta = _read_server_signal()
+                    if sig == "credit":
+                        credits += delta
+                        continue
+                    raise PDTransferError("Unexpected early response before all chunks were sent")
+                off = next_idx * chunk_size_bytes
+                end = min(total_bytes, off + chunk_size_bytes)
+                chunk = payload[off:end]
+                c_crc = _crc32_u32(chunk)
+                ch_hdr = _NXPD_CHUNK_HDR.pack(next_idx, off, len(chunk), c_crc)
+                sock.sendall(ch_hdr + chunk if len(chunk) <= 65536 else ch_hdr)
+                if len(chunk) > 65536:
+                    sock.sendall(chunk)
+                credits -= 1
+                next_idx += 1
+
+            while True:
+                sig, _val = _read_server_signal()
+                if sig == "ack":
+                    break
+            return total_chunks, stalls, tls_ver
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if raw_sock is not None and raw_sock is not sock:
+                try:
+                    raw_sock.close()
+                except OSError:
+                    pass
+
+    def transfer_kv_pages(
+        self,
+        pages: Sequence[bytes | bytearray | memoryview | np.ndarray],
+        *,
+        request_id: str,
+        src_node: str | None = None,
+        dst_node: str | None = None,
+        page_ids: Sequence[int] | None = None,
+        layer_id: int = 0,
+        transport: str = "tcp",
+        chunk_size_bytes: int | None = None,
+        shm_name: str | None = None,
+        keep_shm: bool = False,
+    ) -> PDTransferReceipt:
+        """Transfer KV pages from a prefill node to a decode node with CRC32 verification."""
+        if self._closed:
+            raise PDTransferError("DisaggregatedPDCoordinator is closed")
+        req_id = _validate_pd_identifier(request_id, "request_id")
+        if not _is_strict_int(layer_id) or layer_id < 0:
+            raise PDValidationError(f"layer_id must be non-negative int, got {layer_id!r}")
+        tr = str(transport).strip().lower()
+        if tr not in _PD_VALID_TRANSPORTS:
+            raise PDValidationError(f"Unsupported transport {transport!r}; expected 'shm' or 'tcp'")
+        eff_chunk = self.chunk_size_bytes if chunk_size_bytes is None else chunk_size_bytes
+        if not _is_strict_int(eff_chunk) or not (1 <= eff_chunk <= self.max_chunk_bytes):
+            raise PDValidationError(
+                f"chunk_size_bytes ({eff_chunk}) must be in [1, {self.max_chunk_bytes}]"
+            )
+
+        norm_pages, ids_t, page_size, total_bytes, page_crcs, payload_crc = _normalize_pd_pages(
+            pages,
+            page_ids=page_ids,
+            max_pages=self.max_pages,
+            max_page_bytes=self.max_page_bytes,
+            max_transfer_bytes=self.max_transfer_bytes,
+        )
+        eff_src, eff_dst = self.select_route(
+            src_node=src_node,
+            dst_node=dst_node,
+            required_bytes=total_bytes,
+            required_pages=len(norm_pages),
+        )
+        if eff_src == eff_dst:
+            raise PDValidationError("Prefill and decode nodes must be distinct")
+        with self._lock:
+            seq = self._seq
+            self._seq += 1
+
+        t0 = time.perf_counter()
+        eff_shm_name: str | None = None
+        tls_ver: str | None = None
+        if tr == "shm":
+            eff_shm_name = (
+                _validate_pd_identifier(shm_name, "shm_name")
+                if shm_name is not None
+                else f"nxpd_{secrets.token_hex(8)}"
+            )
+            chunks, stalls = self._write_shm_pages(
+                eff_shm_name,
+                norm_pages,
+                page_size_bytes=page_size,
+                total_bytes=total_bytes,
+                page_crcs=page_crcs,
+                payload_crc=payload_crc,
+                chunk_size_bytes=eff_chunk,
+                seq=seq,
+            )
+            if not keep_shm:
+                self.receive_shm_pages(
+                    eff_shm_name,
+                    request_id=req_id,
+                    dst_node=eff_dst,
+                    page_ids=ids_t,
+                    layer_id=layer_id,
+                    release_after=True,
+                )
+            else:
+                # Commit into decode node only when caller invokes receive_shm_pages(..., release_after=...).
+                pass
+            eff_tr_label = "shm"
+        else:
+            chunks, stalls, tls_ver = self._send_tcp_pages(
+                request_id=req_id,
+                src_node=eff_src,
+                dst_node=eff_dst,
+                layer_id=layer_id,
+                norm_pages=norm_pages,
+                ids_t=ids_t,
+                page_size_bytes=page_size,
+                total_bytes=total_bytes,
+                page_crcs=page_crcs,
+                payload_crc=payload_crc,
+                chunk_size_bytes=eff_chunk,
+                seq=seq,
+            )
+            eff_tr_label = "tcp_tls" if tls_ver is not None else "tcp"
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        receipt = PDTransferReceipt(
+            request_id=req_id,
+            src_node=eff_src,
+            dst_node=eff_dst,
+            transport=eff_tr_label,
+            layer_id=int(layer_id),
+            page_ids=ids_t,
+            page_count=len(norm_pages),
+            page_size_bytes=page_size,
+            total_bytes=total_bytes,
+            chunks_transferred=chunks,
+            backpressure_stalls=stalls,
+            payload_crc32=payload_crc,
+            page_crc32s=page_crcs,
+            tls_version=tls_ver,
+            elapsed_ms=round(elapsed_ms, 4),
+            shm_name=eff_shm_name if keep_shm else None,
+        )
+        with self._lock:
+            self._receipts.append(receipt)
+            self._total_bytes_transferred += total_bytes
+            self._total_pages_transferred += len(norm_pages)
+            self._total_backpressure_stalls += stalls
+        return receipt
+
+    def get_received_pages(self, dst_node: str, request_id: str) -> list[bytes]:
+        _validate_pd_identifier(dst_node, "dst_node")
+        _validate_pd_identifier(request_id, "request_id")
+        with self._lock:
+            srv = self._decode_servers.get(dst_node)
+        if srv is None:
+            raise KeyError(f"Unknown decode node {dst_node!r}")
+        return srv.get_pages(request_id)
+
+    def release_request(self, dst_node: str, request_id: str | None = None) -> int:
+        _validate_pd_identifier(dst_node, "dst_node")
+        if request_id is not None:
+            _validate_pd_identifier(request_id, "request_id")
+        with self._lock:
+            srv = self._decode_servers.get(dst_node)
+        if srv is None:
+            raise KeyError(f"Unknown decode node {dst_node!r}")
+        return srv.release_request(request_id)
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            open_shm = len(self._open_shm)
+            servers = list(self._decode_servers.values())
+            nodes_summary = {
+                nid: {
+                    "role": cfg.role,
+                    "host": cfg.host,
+                    "port": self._decode_servers[nid].port if nid in self._decode_servers else cfg.port,
+                    "max_queue_bytes": cfg.max_queue_bytes,
+                    "used_bytes": self._decode_servers[nid].used_bytes if nid in self._decode_servers else 0,
+                    "reserved_bytes": (
+                        self._decode_servers[nid].reserved_bytes if nid in self._decode_servers else 0
+                    ),
+                }
+                for nid, cfg in self._nodes.items()
+            }
+            closed = self._closed
+            tot_bytes = self._total_bytes_transferred
+            tot_pages = self._total_pages_transferred
+            tot_stalls = self._total_backpressure_stalls
+            int_errs = self._integrity_errors
+            rcpt_count = len(self._receipts)
+        open_listeners = 0
+        open_sockets = 0
+        alive_threads = 0
+        for srv in servers:
+            rc = srv.resource_counts()
+            open_listeners += rc["open_listeners"]
+            open_sockets += rc["open_sockets"]
+            alive_threads += rc["alive_threads"]
+        return {
+            "status": "stopped" if closed else "active",
+            "node_count": len(nodes_summary),
+            "nodes": nodes_summary,
+            "tls_enabled": self.server_ssl_context is not None or self.client_ssl_context is not None,
+            "transfers_completed": rcpt_count,
+            "total_bytes_transferred": tot_bytes,
+            "total_pages_transferred": tot_pages,
+            "total_backpressure_stalls": tot_stalls,
+            "integrity_errors": int_errs,
+            "open_listeners": open_listeners,
+            "open_sockets": open_sockets,
+            "open_shm_segments": open_shm,
+            "alive_threads": alive_threads,
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            servers = list(self._decode_servers.values())
+            shm_names = list(self._open_shm.keys())
+        for name in shm_names:
+            self.release_shm(name)
+        for srv in servers:
+            srv.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __enter__(self) -> "DisaggregatedPDCoordinator":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+
 __all__ = [
     "ADAPTIVE_NXAC_MODES",
     "ActivationWireCodec",
     "AdaptiveCodecDecision",
     "ClusterBandwidthAudit",
     "DEFAULT_CODEC_CPU_NS_PER_ELEM",
+    "DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES",
+    "DEFAULT_PD_CHUNK_BYTES",
+    "DEFAULT_PD_MAX_CHUNK_BYTES",
+    "DEFAULT_PD_MAX_INFLIGHT_CHUNKS",
+    "DEFAULT_PD_MAX_META_BYTES",
+    "DEFAULT_PD_MAX_PAGE_BYTES",
+    "DEFAULT_PD_MAX_PAGES",
+    "DEFAULT_PD_MAX_QUEUE_BYTES",
+    "DEFAULT_PD_MAX_TRANSFER_BYTES",
     "DEFAULT_TCP_IW10_BYTES",
+    "DisaggregatedPDCoordinator",
     "HeteroClusterPlanner",
     "HeteroSplitPlan",
     "HeteroSplitStage",
     "LocalCloudSuperCluster",
+    "PDBackpressureError",
+    "PDIntegrityError",
+    "PDNodeConfig",
+    "PDTransferError",
+    "PDTransferReceipt",
+    "PDValidationError",
     "StagePlacementPlan",
     "TensorShardAssignment",
     "WeakNodeProfile",
     "build_cluster_bandwidth_audit",
+    "build_pd_ssl_context",
     "plan_heterogeneous_split",
     "select_adaptive_nxac_codec",
 ]

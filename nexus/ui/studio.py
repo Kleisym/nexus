@@ -602,7 +602,7 @@ details.think-box pre {{
           <span>NEXUS STUDIO</span>
           <span class="pill accent" id="version-badge">v{ver_esc} {code_esc}</span>
         </div>
-        <div class="brand-sub">NEXUS v60.0 ABSOLUTE &bull; Offline Control Plane, CPU Q8_K Prefill, OCP MXFP4, DeltaNet WY, Adaptive MTP Tree-Spec (KL=0), Continuous Batching, Resumable 4096-Tok Prefill, LoRA Hot-Swap, 65-Part OpenCL Zero-Spill, CUDA V4 / Vulkan 36 / Metal 6 &amp; Absolute Profile</div>
+        <div class="brand-sub">NEXUS v61.0 OMNIPOTENCE &bull; Offline Control Plane, Continuous Multi-Seq Batching, Quest/ShadowKV, EAGLE Micro-Drafter (KL=0), I2_S / NVFP4 / FP8_E4M3, Grammar FSM, Disaggregated P/D + TLSv1.2, 68-Part OpenCL Zero-Spill, CUDA/SYCL V4.1 / Vulkan 40 / Metal 10 &amp; Omnipotence Profile</div>
       </div>
     </div>
     <div class="pill-row">
@@ -969,7 +969,7 @@ details.think-box pre {{
   <section id="tab-ceiling" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="card-head">
-        <span class="card-title">NEXUS v60.0 ABSOLUTE &mdash; Live 23-Proof Ceiling-Breaker Lab</span>
+        <span class="card-title">NEXUS v61.0 OMNIPOTENCE &mdash; Live 24-Proof Ceiling-Breaker Lab</span>
         <span class="pill" id="cb-verdict-pill">ready</span>
       </div>
       <div class="row-end">
@@ -981,10 +981,10 @@ details.think-box pre {{
           <span>Quick mode (&lt;1s target)</span>
         </label>
         <button type="button" class="btn" id="btn-run-selected">Run Selected</button>
-        <button type="button" class="btn primary" id="btn-run-refutation">Run All 23</button>
+        <button type="button" class="btn primary" id="btn-run-refutation">Run All 24</button>
       </div>
       <div class="row mt-14" id="cb-proof-checks"></div>
-      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 23 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2, SUPERNOVA Full-Block MTP Bus Multiplier (KL=0), K8V4_ROT Hadamard-32 / Host-RAM KV Streaming, Concurrent Dual-Bus MoE Disjoint Ownership, OpenCL Part58-Part60 (60 parts, 0 B spill) &amp; Auto-Profile, FRONTIER 1M-Ctx Lazy-Paged FP4 MLA KV, Zero-RAM Engram NVMe, Hybrid MoE+STRP, Companion Draft/dflash, CPU mmproj Vision, Parallel DSML, Loop Recovery &amp; 62-Part OpenCL, and ABSOLUTE Q8_K Prefill, OCP MXFP4, DeltaNet WY, Adaptive MTP Tree-Spec (KL=0), Continuous Batching, Resumable Prefill Checkpoints, LoRA Hot-Swap, 65-Part OpenCL, CUDA V4 / Vulkan 36 / Metal 6 &amp; Absolute Profile proofs.</div>
+      <div class="status-bar mt-14" id="cb-status">Ready. Select proofs or click Run All 24 to execute live E8 lattice, Parseval KV &amp; disk_context, Fused NXQ4_H + NXQ2_E8, KL=0 tree-spec &amp; Ring-SSM, SuperCluster wire C++20, NXAR-Q lossless, Hybrid Sub-1ms, Multimodal SIMD, Sovereign Native Runtime, GPU-Resident Zero-PCIe, Universal Q5_K/IQ2_S/3D-MoE/PLE, Disk-KV 1M &amp; Zero-OOM GPU Stream, Direct GGUF Stream Wave KL=0, Demand-Paged 3D MoE &amp; OpenCL Part41, Safetensors BF16/Q2_K/Q3_K &amp; GPU Hooks, HYPERION Coalesced Fused GPU (45 OpenCL parts, 64x64 prefill, zero-copy UMA, F16/BF16 MR=4, NXSS0001 &amp; NativeStreamingBackend), AETHER GPU-Resident Full-Graph V3, Superblock-Coalesced 32-Lane Kernels, SpeculativePairRunner (KL=0) &amp; extract_embedding_f32, TITAN Multi-Bus Parallel Router V4, Hardware Bus Probe, Vector K-Quants (50 OpenCL / 19 Vulkan) &amp; Native NextN/MTP (KL=0), OLYMPUS Wave64 K-Quants, Concurrent Dual-Bus Row-Split, Aggregate Bus Probe, GPU-Resident MTP &amp; Batched GPU Argmax (KL=0), HYPERBUS 8-Row SoA K-Quants, Strict 4-Lane Bus Domain Isolation, Zero-Logits Dual-Bus Partial Argmax, Fused GPU-Resident PLE, 100% GPU-Resident NextN/MTP &amp; CPU Q6_K 4-Row AVX2, SUPERNOVA Full-Block MTP Bus Multiplier (KL=0), K8V4_ROT Hadamard-32 / Host-RAM KV Streaming, Concurrent Dual-Bus MoE Disjoint Ownership, OpenCL Part58-Part60 (60 parts, 0 B spill) &amp; Auto-Profile, FRONTIER 1M-Ctx Lazy-Paged FP4 MLA KV, Zero-RAM Engram NVMe, Hybrid MoE+STRP, Companion Draft/dflash, CPU mmproj Vision, Parallel DSML, Loop Recovery &amp; 62-Part OpenCL, ABSOLUTE Q8_K Prefill, OCP MXFP4, DeltaNet WY, Adaptive MTP Tree-Spec (KL=0), Continuous Batching, Resumable Prefill Checkpoints, LoRA Hot-Swap, 65-Part OpenCL, CUDA V4 / Vulkan 36 / Metal 6 &amp; Absolute Profile, and OMNIPOTENCE Continuous Batching Amortization, Quest/ShadowKV, EAGLE Micro-Drafter (KL=0), I2_S/NVFP4/FP8_E4M3, Grammar FSM, Disaggregated P/D + TLSv1.2, 68-Part OpenCL, CUDA/SYCL V4.1 / Vulkan 40 / Metal 10 &amp; Honest Physical-Ceiling Disclosure proofs.</div>
     </div>
 
     <div class="card mt-14">
@@ -1266,6 +1266,17 @@ details.think-box pre {{
         <div class="kpi-sub" id="cb-sub-absolute23">CPU Q8_K prefill, OCP MXFP4 (E2M1+UE8M0), DeltaNet WY chunk-parallel, adaptive MTP tree-spec, continuous batching, resumable 4096-tok prefill, LoRA hot-swap &amp; 65-part OpenCL / CUDA V4 / Vulkan 36 / Metal 6 &bull; <a href="/v1/nexus/absolute-profile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/absolute-profile</a> &bull; <a href="/v1/nexus/scheduler/stats" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/scheduler/stats</a></div>
         <div class="mt-14" id="cb-chart-absolute23"></div>
         <div class="kv-list mt-14" id="cb-kv-absolute23"></div>
+      </div>
+
+      <div class="card chart-box span-2">
+        <div class="card-head">
+          <span class="card-title">24. OMNIPOTENCE Batch, Quest/ShadowKV, EAGLE, I2_S/NVFP4/FP8 &amp; FSM</span>
+          <span class="pill" id="cb-pill-omnipotence24">pending</span>
+        </div>
+        <div class="kpi-val" id="cb-kpi-omnipotence24">-- <span class="hint">&times; batch</span></div>
+        <div class="kpi-sub" id="cb-sub-omnipotence24">Continuous multi-seq batching amortization (B=1..16), Quest/ShadowKV sparsity, EAGLE micro-drafter (KL=0), I2_S (2.25 bpw) / NVFP4 (4.50 bpw) / FP8_E4M3, Grammar FSM masking, 68-part OpenCL / Vulkan 40 / Metal 10 / SYCL V4.1 &amp; honest Shannon/DDR/GDDR5/PCIe/SATA ceilings &bull; <a href="/v1/nexus/omnipotence-profile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">GET /v1/nexus/omnipotence-profile</a> &bull; <a href="/v1/nexus/batch/step" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">POST /v1/nexus/batch/step</a> &bull; <a href="/v1/nexus/grammar/compile" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">POST /v1/nexus/grammar/compile</a></div>
+        <div class="mt-14" id="cb-chart-omnipotence24"></div>
+        <div class="kv-list mt-14" id="cb-kv-omnipotence24"></div>
       </div>
     </div>
 
@@ -2237,7 +2248,7 @@ details.think-box pre {{
 
   $("btn-refresh-vault").addEventListener("click", loadOverviewOnce);
 
-  // ---------------- Ceiling-Breaker Refutation Lab (23 Proofs) ----------------
+  // ---------------- Ceiling-Breaker Refutation Lab (24 Proofs) ----------------
   const REFUTATION_PROOFS = [
     ["e8_vs_panter_dite", "1. E8 vs Panter-Dite"],
     ["parseval_nxq_kv", "2. Parseval KV & Disk-Ctx"],
@@ -2262,6 +2273,7 @@ details.think-box pre {{
     ["supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe", "21. SUPERNOVA Full-Block MTP, K8V4_ROT & Dual-Bus MoE"],
     ["frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml", "22. FRONTIER 1M MLA, Engram, MoE, Draft & DSML"],
     ["absolute_q8k_mxfp4_wy_treespec_batch_lora_and_metal", "23. ABSOLUTE Q8_K, MXFP4, WY, Tree-Spec, Batch, LoRA & Metal"],
+    ["omnipotence_batch_quest_shadowkv_eagle_i2s_nvfp4_fp8_grammar", "24. OMNIPOTENCE Batch, Quest/ShadowKV, EAGLE, I2_S/NVFP4/FP8 & FSM"],
   ];
   $("cb-proof-checks").replaceChildren(...REFUTATION_PROOFS.map(([id, label]) =>
     el("label", {{ class: "chk" }},
@@ -2956,6 +2968,35 @@ details.think-box pre {{
           ["ABI V7 / V9", `V7=${{absolute23.hooks_v7_sizeof ?? 0}}B | V9=${{absolute23.stats_v9_sizeof ?? 0}}B | mode=${{absolute23.mode || "--"}}`],
           ["Endpoints", el("span", null, el("a", {{ href: "/v1/nexus/absolute-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "absolute-profile"), document.createTextNode(" / "), el("a", {{ href: "/v1/nexus/scheduler/stats", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "scheduler/stats"))],
           ["Elapsed", `${{Number(absolute23.elapsed_ms || 0).toFixed(1)}} ms`],
+        ]);
+      }}
+
+      const omni24 = proofs.omnipotence_batch_quest_shadowkv_eagle_i2s_nvfp4_fp8_grammar;
+      if (omni24) {{
+        setProofPill("cb-pill-omnipotence24", Boolean(omni24.passed));
+        $("cb-kpi-omnipotence24").replaceChildren(
+          document.createTextNode(Number(omni24.batch_amortization_x || 0).toFixed(1) + " "),
+          el("span", {{ class: "hint" }}, "× batch amort")
+        );
+        const sub24 = $("cb-sub-omnipotence24");
+        sub24.replaceChildren(
+          document.createTextNode(`Quest=${{Boolean(omni24.quest_ok)}} | ShadowKV=${{Boolean(omni24.shadowkv_ok)}} | EAGLE KL=${{Number(omni24.eagle_kl_div ?? omni24.kl_divergence ?? 0).toFixed(1)}} | I2_S=${{Boolean(omni24.i2s_ok)}} | NVFP4=${{Boolean(omni24.nvfp4_ok)}} | FP8=${{Boolean(omni24.fp8_ok)}} | FSM=${{Boolean(omni24.fsm_ok)}} | Part66-68 (68 parts, 0 B spill) | `),
+          el("a", {{ href: omni24.omnipotence_profile_endpoint || "/v1/nexus/omnipotence-profile", target: "_blank", rel: "noopener noreferrer", style: "color:var(--accent);" }}, "omnipotence-profile")
+        );
+        renderCeilingChart("cb-chart-omnipotence24", [
+          {{ label: "Batch B8 Amort", value: omni24.batch_amortization_x || 8, color: "#22d3ee" }},
+          {{ label: "OpenCL Parts", value: omni24.opencl_parts_target || 68, color: "#34d399" }},
+          {{ label: "Vulkan Shaders", value: omni24.vulkan_shaders_target || 40, color: "#818cf8" }},
+          {{ label: "Metal Shaders", value: omni24.metal_shaders_target || 10, color: "#fbbf24" }},
+          {{ label: "ShadowKV Cos x100", value: Math.round(Number(omni24.shadowkv_cosine_sim || 0) * 100), color: "#c084fc" }},
+        ], (v) => String(Math.round(v)));
+        fillKv("cb-kv-omnipotence24", [
+          ["Batch & Quest/ShadowKV", `amort=${{Number(omni24.batch_amortization_x || 0).toFixed(1)}}x | flips=${{omni24.batch_bit_flips ?? 0}} | quest_recall=${{Number(omni24.quest_mass_recall || 0).toFixed(3)}} | skv_cos=${{Number(omni24.shadowkv_cosine_sim || 0).toFixed(4)}}`],
+          ["EAGLE & Grammar FSM", `KL=${{Number(omni24.eagle_kl_div ?? omni24.kl_divergence ?? 0).toFixed(1)}} | mult=${{Number(omni24.eagle_multiplier_x || 0).toFixed(2)}}x | fsm_ok=${{Boolean(omni24.fsm_ok)}} (pick=${{omni24.fsm_pick ?? "--"}})`],
+          ["I2_S / NVFP4 / FP8", `I2_S=${{Number(omni24.i2s_bpw || 2.25).toFixed(2)}}bpw (${{Number(omni24.i2s_ratio_x || 0).toFixed(1)}}x) | NVFP4=${{Number(omni24.nvfp4_ratio_x || 0).toFixed(1)}}x | FP8 cos=${{Number(omni24.fp8_cosine_sim || 0).toFixed(4)}}`],
+          ["ABI V8 / V10", `V8=${{omni24.hooks_v8_sizeof ?? 0}}B | V10=${{omni24.stats_v10_sizeof ?? 0}}B | mode=${{omni24.mode || "--"}}`],
+          ["Physical Ceilings", `disclosed=${{Boolean(omni24.physical_ceiling_disclosed)}} | DDR4=${{(omni24.physical_ceilings && omni24.physical_ceilings.ddr4_2666_dual_gbps) ?? 42.7}} | GDDR5=${{(omni24.physical_ceilings && omni24.physical_ceilings.gddr5_256b_gbps) ?? 256}} | PCIe3=${{(omni24.physical_ceilings && omni24.physical_ceilings.pcie3_x16_gbps) ?? 15.75}} | SATA3=${{(omni24.physical_ceilings && omni24.physical_ceilings.sata3_gbps) ?? 0.6}} GB/s`],
+          ["Elapsed", `${{Number(omni24.elapsed_ms || 0).toFixed(1)}} ms`],
         ]);
       }}
 

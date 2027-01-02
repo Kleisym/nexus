@@ -1,7 +1,7 @@
 #pragma once
 
-// NEXUS v42.0 OMEGA Portable CUDA / AMD HIP-ROCm compatibility layer.
-// Defining NEXUS_USE_HIP=1 maps CUDA runtime API calls and warp intrinsics cleanly onto HIP.
+// NEXUS v61.0 OMNIPOTENCE Portable CUDA / AMD HIP-ROCm compatibility layer.
+// Defining NEXUS_USE_HIP=1 maps CUDA runtime API calls, graphs, and warp intrinsics cleanly onto HIP.
 
 #if defined(NEXUS_USE_HIP) && NEXUS_USE_HIP
 #include <hip/hip_runtime.h>
@@ -38,7 +38,18 @@
 
 #define NEXUS_SHFL_DOWN_W32(mask, val, delta) __shfl_down((val), (delta), 32)
 #define NEXUS_SHFL_XOR_W32(mask, val, delta)  __shfl_xor((val), (delta), 32)
+#define nexus_graph_t hipGraph_t
+#define nexus_graph_exec_t hipGraphExec_t
+#define nexus_stream_capture_mode_thread_local hipStreamCaptureModeThreadLocal
+#define nexus_stream_begin_capture hipStreamBeginCapture
+#define nexus_stream_end_capture hipStreamEndCapture
+#define nexus_graph_instantiate(out_exec, graph) hipGraphInstantiate((out_exec), (graph), nullptr, nullptr, 0)
+#define nexus_graph_launch hipGraphLaunch
+#define nexus_graph_destroy hipGraphDestroy
+#define nexus_graph_exec_destroy hipGraphExecDestroy
 #define NEXUS_CUDA_SM120_AVAILABLE 0
+#define NEXUS_CUDA_WMMA_AVAILABLE 0
+#define NEXUS_CUDA_DP4A_AVAILABLE 0
 #else
 #include <cuda_runtime.h>
 
@@ -74,10 +85,26 @@
 
 #define NEXUS_SHFL_DOWN_W32(mask, val, delta) __shfl_down_sync((mask), (val), (delta), 32)
 #define NEXUS_SHFL_XOR_W32(mask, val, delta)  __shfl_xor_sync((mask), (val), (delta), 32)
+#define nexus_graph_t cudaGraph_t
+#define nexus_graph_exec_t cudaGraphExec_t
+#define nexus_stream_capture_mode_thread_local cudaStreamCaptureModeThreadLocal
+#define nexus_stream_begin_capture cudaStreamBeginCapture
+#define nexus_stream_end_capture cudaStreamEndCapture
+#define nexus_graph_instantiate(out_exec, graph) cudaGraphInstantiate((out_exec), (graph), nullptr, nullptr, 0)
+#define nexus_graph_launch cudaGraphLaunch
+#define nexus_graph_destroy cudaGraphDestroy
+#define nexus_graph_exec_destroy cudaGraphExecDestroy
 #if defined(__CUDACC_VER_MAJOR__) && \
     ((__CUDACC_VER_MAJOR__ > 12) || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8))
 #define NEXUS_CUDA_SM120_AVAILABLE 1
 #else
 #define NEXUS_CUDA_SM120_AVAILABLE 0
+#endif
+#if defined(__CUDACC__)
+#define NEXUS_CUDA_WMMA_AVAILABLE 1
+#define NEXUS_CUDA_DP4A_AVAILABLE 1
+#else
+#define NEXUS_CUDA_WMMA_AVAILABLE 0
+#define NEXUS_CUDA_DP4A_AVAILABLE 0
 #endif
 #endif

@@ -11028,6 +11028,567 @@ static int test_v60_absolute_kernels() {
     return 0;
 }
 
+static int test_v61_omnipotence_kernels() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+    uint64_t rng = 0x5636314F4D4E4950ull;
+    using clk = std::chrono::steady_clock;
+
+    // 1. NEXUS_QTYPE_I2_S = 45 (128 elems / 36 B: 32 B MSB-first 2b codes + 4 B FP32 scale @32)
+    {
+        if (NEXUS_QTYPE_MXFP4 != 39 || NEXUS_QTYPE_I2_S != 45 ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_I2_S, 128u) != 36ull ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_I2_S, 1024u) != 288ull ||
+            nexus_quant_mat_bytes(NEXUS_QTYPE_I2_S, 16u, 1024u) != 16u * 288u ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_I2_S, 64u) != 0ull) {
+            std::printf("FAIL v61 I2_S geometry\n");
+            return 1;
+        }
+        // Exact pure-ternary roundtrip + MSB-first byte layout + FP32 scale @32
+        std::vector<float> tw(128u, 0.0f), tdq(128u, 0.0f);
+        const float sc_exact = 0.375f;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            const int r = static_cast<int>(i % 3u);
+            tw[i] = (r == 1) ? sc_exact : ((r == 2) ? -sc_exact : 0.0f);
+        }
+        std::vector<uint8_t> tq(36u, 0u);
+        if (nexus_i2_s_pack(tw.data(), 1u, 128u, tq.data()) != 0 ||
+            nexus_i2_s_dequant_f32(tq.data(), 1u, 128u, tdq.data()) != 0) {
+            std::printf("FAIL v61 I2_S exact ternary pack/dequant\n");
+            return 1;
+        }
+        // elems [0,1,2,3] = [0, +1, -1, 0] -> codes [0, 1, 2, 0] -> (0<<6)|(1<<4)|(2<<2)|0 = 0x18
+        if (tq[0] != 0x18u) {
+            std::printf("FAIL v61 I2_S MSB-first byte0=0x%02x expect 0x18\n", tq[0]);
+            return 1;
+        }
+        float d_stored = 0.0f;
+        std::memcpy(&d_stored, tq.data() + 32u, 4u);
+        if (std::fabs(d_stored - sc_exact) > 1e-6f || max_diff(tw, tdq) > 1e-6f) {
+            std::printf("FAIL v61 I2_S exact scale/roundtrip d=%g err=%g\n", d_stored, max_diff(tw, tdq));
+            return 1;
+        }
+        // Zero, NaN/Inf pack input, and corrupt NaN/Inf scale guards
+        std::vector<float> bad_w(128u, 0.0f), bad_dq(128u, 1.0f);
+        bad_w[0] = std::numeric_limits<float>::quiet_NaN();
+        bad_w[5] = std::numeric_limits<float>::infinity();
+        std::vector<uint8_t> bad_q(36u, 0x55u);
+        if (nexus_i2_s_pack(bad_w.data(), 1u, 128u, bad_q.data()) != 0 ||
+            nexus_i2_s_dequant_f32(bad_q.data(), 1u, 128u, bad_dq.data()) != 0 ||
+            !all_finite(bad_dq)) {
+            std::printf("FAIL v61 I2_S NaN/Inf pack guard\n");
+            return 1;
+        }
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(bad_q.data() + 32u, &qnan, 4u);
+        std::vector<float> x128(128u, 1.0f), y1(1u, 9.0f);
+        if (nexus_i2_s_dequant_f32(bad_q.data(), 1u, 128u, bad_dq.data()) != 0 || !all_finite(bad_dq) ||
+            nexus_i2_s_gemm_f32(bad_q.data(), 1u, 128u, x128.data(), y1.data(), 1u) != 0 || y1[0] != 0.0f) {
+            std::printf("FAIL v61 I2_S corrupt scale guard\n");
+            return 1;
+        }
+        // Parity across M=1,3,8,32,64 + generic dispatch + throughput report
+        const uint32_t R = 256u, C = 512u;
+        std::vector<float> w_f32(static_cast<size_t>(R) * C), x64(static_cast<size_t>(64u) * C);
+        for (auto& v : w_f32) v = sm_gauss(rng, 0.25f);
+        for (auto& v : x64) v = sm_gauss(rng, 0.5f);
+        const size_t qb = nexus_quant_mat_bytes(NEXUS_QTYPE_I2_S, R, C);
+        std::vector<uint8_t> q0(qb), q1(qb);
+        std::vector<float> dq0(w_f32.size()), dq1(w_f32.size());
+        if (nexus_i2_s_pack(w_f32.data(), R, C, q0.data()) != 0 ||
+            nexus_quant_pack_f32(NEXUS_QTYPE_I2_S, w_f32.data(), R, C, q1.data()) != 0 ||
+            q0 != q1 ||
+            nexus_i2_s_dequant_f32(q0.data(), R, C, dq0.data()) != 0 ||
+            nexus_quant_dequant_f32(NEXUS_QTYPE_I2_S, q1.data(), R, C, dq1.data()) != 0 ||
+            max_diff(dq0, dq1) != 0.0f) {
+            std::printf("FAIL v61 I2_S generic dispatch mismatch\n");
+            return 1;
+        }
+        for (uint32_t M : {1u, 3u, 8u, 32u, 64u}) {
+            std::vector<float> y_ref(static_cast<size_t>(M) * R), y_got(y_ref.size()), y_gen(y_ref.size());
+            ref_gemm_f32(dq0.data(), R, C, x64.data(), y_ref.data(), M);
+            if (nexus_i2_s_gemm_f32(q0.data(), R, C, x64.data(), y_got.data(), M) != 0 ||
+                nexus_quant_gemm_f32(NEXUS_QTYPE_I2_S, q0.data(), R, C, x64.data(), y_gen.data(), M) != 0) {
+                std::printf("FAIL v61 I2_S gemm rc M=%u\n", M);
+                return 1;
+            }
+            const float err = max_diff(y_ref, y_got);
+            if (!all_finite(y_got) || err > 1e-3f || max_diff(y_got, y_gen) != 0.0f || cosine_sim(y_ref, y_got) < 0.99999) {
+                std::printf("FAIL v61 I2_S gemm parity M=%u err=%g\n", M, err);
+                return 1;
+            }
+        }
+        std::vector<float> yb(static_cast<size_t>(32u) * R);
+        nexus_i2_s_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 1u);
+        auto t0 = clk::now();
+        for (int it = 0; it < 20; ++it) nexus_i2_s_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 1u);
+        const double ms_m1 = std::chrono::duration<double, std::milli>(clk::now() - t0).count() / 20.0;
+        auto t1 = clk::now();
+        for (int it = 0; it < 10; ++it) nexus_i2_s_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 32u);
+        const double ms_m32 = std::chrono::duration<double, std::milli>(clk::now() - t1).count() / 10.0;
+        std::printf("  [BENCH] v61 I2_S [%ux%u]: M=1 %.3f ms (%.1f GB/s) | M=32 %.3f ms\n",
+                    R, C, ms_m1, (static_cast<double>(qb) / 1e9) / (std::max)(1e-6, ms_m1 / 1e3), ms_m32);
+    }
+
+    // 2. NEXUS_QTYPE_NVFP4 = 46 (16 elems / 9 B: 8 B E2M1 lo/hi + 1 B FP8 E4M3FN scale @8)
+    {
+        if (NEXUS_QTYPE_NVFP4 != 46 ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_NVFP4, 16u) != 9ull ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_NVFP4, 1024u) != 576ull ||
+            nexus_quant_mat_bytes(NEXUS_QTYPE_NVFP4, 16u, 1024u) != 16u * 576u ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_NVFP4, 8u) != 0ull) {
+            std::printf("FAIL v61 NVFP4 geometry\n");
+            return 1;
+        }
+        const float e2m1_vals[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        std::vector<float> ew(32u), edq(32u);
+        for (int i = 0; i < 16; ++i) {
+            ew[i] = e2m1_vals[i];          // scale 1.0 -> FP8 E4M3FN 0x38
+            ew[16 + i] = e2m1_vals[i] * 4.0f; // scale 4.0 -> FP8 E4M3FN 0x48
+        }
+        std::vector<uint8_t> eq(18u, 0u);
+        if (nexus_nvfp4_pack(ew.data(), 1u, 32u, eq.data()) != 0 ||
+            nexus_nvfp4_dequant_f32(eq.data(), 1u, 32u, edq.data()) != 0) {
+            std::printf("FAIL v61 NVFP4 exact grid pack/dequant\n");
+            return 1;
+        }
+        if (eq[8] != 0x38u || eq[17] != 0x48u || max_diff(ew, edq) != 0.0f) {
+            std::printf("FAIL v61 NVFP4 exact layout/grid s0=0x%02x s1=0x%02x err=%g\n", eq[8], eq[17], max_diff(ew, edq));
+            return 1;
+        }
+        // FP8 E4M3FN NaN sentinel (0x7F and 0xFF) @8 must safely decode & GEMM to 0.0f
+        for (uint8_t sent : {uint8_t(0x7Fu), uint8_t(0xFFu)}) {
+            std::vector<uint8_t> nb_blk(9u, 0x33u);
+            nb_blk[8] = sent;
+            std::vector<float> ndq(16u, 1.0f), nx(16u, 1.0f), ny(1u, 5.0f);
+            if (nexus_nvfp4_dequant_f32(nb_blk.data(), 1u, 16u, ndq.data()) != 0 ||
+                nexus_nvfp4_gemm_f32(nb_blk.data(), 1u, 16u, nx.data(), ny.data(), 1u) != 0 ||
+                ny[0] != 0.0f) {
+                std::printf("FAIL v61 NVFP4 NaN sentinel 0x%02x\n", sent);
+                return 1;
+            }
+            for (float v : ndq) if (v != 0.0f) { std::printf("FAIL v61 NVFP4 sentinel non-zero\n"); return 1; }
+        }
+        // Parity across M=1,3,8,32,64 + generic dispatch + throughput report
+        const uint32_t R = 256u, C = 512u;
+        std::vector<float> w_f32(static_cast<size_t>(R) * C), x64(static_cast<size_t>(64u) * C);
+        for (auto& v : w_f32) v = sm_gauss(rng, 0.5f);
+        for (auto& v : x64) v = sm_gauss(rng, 0.5f);
+        const size_t qb = nexus_quant_mat_bytes(NEXUS_QTYPE_NVFP4, R, C);
+        std::vector<uint8_t> q0(qb), q1(qb);
+        std::vector<float> dq0(w_f32.size()), dq1(w_f32.size());
+        if (nexus_nvfp4_pack(w_f32.data(), R, C, q0.data()) != 0 ||
+            nexus_quant_pack_f32(NEXUS_QTYPE_NVFP4, w_f32.data(), R, C, q1.data()) != 0 ||
+            q0 != q1 ||
+            nexus_nvfp4_dequant_f32(q0.data(), R, C, dq0.data()) != 0 ||
+            nexus_quant_dequant_f32(NEXUS_QTYPE_NVFP4, q1.data(), R, C, dq1.data()) != 0 ||
+            max_diff(dq0, dq1) != 0.0f) {
+            std::printf("FAIL v61 NVFP4 generic dispatch mismatch\n");
+            return 1;
+        }
+        if (cosine_sim(w_f32, dq0) < 0.95) {
+            std::printf("FAIL v61 NVFP4 low cosine=%.5f\n", cosine_sim(w_f32, dq0));
+            return 1;
+        }
+        for (uint32_t M : {1u, 3u, 8u, 32u, 64u}) {
+            std::vector<float> y_ref(static_cast<size_t>(M) * R), y_got(y_ref.size()), y_gen(y_ref.size());
+            ref_gemm_f32(dq0.data(), R, C, x64.data(), y_ref.data(), M);
+            if (nexus_nvfp4_gemm_f32(q0.data(), R, C, x64.data(), y_got.data(), M) != 0 ||
+                nexus_quant_gemm_f32(NEXUS_QTYPE_NVFP4, q0.data(), R, C, x64.data(), y_gen.data(), M) != 0) {
+                std::printf("FAIL v61 NVFP4 gemm rc M=%u\n", M);
+                return 1;
+            }
+            const float err = max_diff(y_ref, y_got);
+            if (!all_finite(y_got) || err > 1e-3f || max_diff(y_got, y_gen) != 0.0f || cosine_sim(y_ref, y_got) < 0.99999) {
+                std::printf("FAIL v61 NVFP4 gemm parity M=%u err=%g\n", M, err);
+                return 1;
+            }
+        }
+        std::vector<float> yb(static_cast<size_t>(32u) * R);
+        nexus_nvfp4_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 1u);
+        auto t0 = clk::now();
+        for (int it = 0; it < 20; ++it) nexus_nvfp4_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 1u);
+        const double ms_m1 = std::chrono::duration<double, std::milli>(clk::now() - t0).count() / 20.0;
+        auto t1 = clk::now();
+        for (int it = 0; it < 10; ++it) nexus_nvfp4_gemm_f32(q0.data(), R, C, x64.data(), yb.data(), 32u);
+        const double ms_m32 = std::chrono::duration<double, std::milli>(clk::now() - t1).count() / 10.0;
+        std::printf("  [BENCH] v61 NVFP4 [%ux%u]: M=1 %.3f ms (%.1f GB/s) | M=32 %.3f ms\n",
+                    R, C, ms_m1, (static_cast<double>(qb) / 1e9) / (std::max)(1e-6, ms_m1 / 1e3), ms_m32);
+    }
+
+    // 3. nexus_fp8_e4m3_block_gemm_f32 (default 128x128 + custom block_n/block_k + NaN guards)
+    {
+        auto fp8_dec = [](uint8_t b) -> float {
+            const uint32_t s = (b >> 7u) & 1u, e = (b >> 3u) & 0x0Fu, m = b & 0x07u;
+            if (e == 0u) {
+                if (m == 0u) return 0.0f;
+                const float mg = static_cast<float>(m) * (1.0f / 512.0f);
+                return s ? -mg : mg;
+            }
+            if (e == 15u && m == 7u) return 0.0f;
+            const uint32_t bits = (s << 31u) | ((e + 120u) << 23u) | (m << 20u);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4u);
+            return f;
+        };
+        const uint32_t R = 135u, C = 260u;
+        std::vector<uint8_t> w8(static_cast<size_t>(R) * C);
+        for (size_t i = 0u; i < w8.size(); ++i) w8[i] = static_cast<uint8_t>(sm_next(rng) & 0xFFu);
+        w8[0] = 0x7Fu;
+        w8[17] = 0xFFu;
+        std::vector<float> x64(static_cast<size_t>(64u) * C);
+        for (auto& v : x64) v = sm_gauss(rng, 0.2f);
+        // Invalid args
+        std::vector<float> sc_dummy(16u, 1.0f), y_dummy(R, 0.0f);
+        if (nexus_fp8_e4m3_block_gemm_f32(nullptr, sc_dummy.data(), R, C, 0u, 0u, x64.data(), y_dummy.data(), 1u) == 0 ||
+            nexus_fp8_e4m3_block_gemm_f32(w8.data(), sc_dummy.data(), 0u, C, 0u, 0u, x64.data(), y_dummy.data(), 1u) == 0) {
+            std::printf("FAIL v61 FP8 block GEMM invalid args\n");
+            return 1;
+        }
+        struct Fp8Cfg { uint32_t bn; uint32_t bk; uint32_t M; };
+        const Fp8Cfg cfgs[] = {{0u, 0u, 1u}, {0u, 0u, 32u}, {32u, 64u, 9u}, {32u, 64u, 64u}};
+        for (const auto& cf : cfgs) {
+            const uint32_t bn = cf.bn ? cf.bn : 128u;
+            const uint32_t bk = cf.bk ? cf.bk : 128u;
+            const uint32_t nb_n = (R + bn - 1u) / bn;
+            const uint32_t nb_k = (C + bk - 1u) / bk;
+            std::vector<float> sc(static_cast<size_t>(nb_n) * nb_k);
+            for (auto& v : sc) v = 0.01f + 0.005f * static_cast<float>(sm_next(rng) & 7u);
+            sc[0] = std::numeric_limits<float>::quiet_NaN(); // guard check
+            std::vector<float> y_got(static_cast<size_t>(cf.M) * R, 0.0f);
+            if (nexus_fp8_e4m3_block_gemm_f32(w8.data(), sc.data(), R, C, cf.bn, cf.bk, x64.data(), y_got.data(), cf.M) != 0 ||
+                !all_finite(y_got)) {
+                std::printf("FAIL v61 FP8 block GEMM rc/finite bn=%u bk=%u M=%u\n", cf.bn, cf.bk, cf.M);
+                return 1;
+            }
+            float max_e = 0.0f;
+            for (uint32_t m = 0u; m < cf.M; ++m) {
+                for (uint32_t r = 0u; r < R; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t kb = 0u; kb < nb_k; ++kb) {
+                        const float s = sc[(r / bn) * nb_k + kb];
+                        if (!std::isfinite(s) || s == 0.0f) continue;
+                        const uint32_t c0 = kb * bk, c1 = (std::min)(C, c0 + bk);
+                        double bs = 0.0;
+                        for (uint32_t c = c0; c < c1; ++c) bs += static_cast<double>(fp8_dec(w8[r * C + c])) * x64[m * C + c];
+                        acc += static_cast<double>(s) * bs;
+                    }
+                    max_e = (std::max)(max_e, std::fabs(y_got[m * R + r] - static_cast<float>(acc)));
+                }
+            }
+            if (max_e > 1e-3f) {
+                std::printf("FAIL v61 FP8 block GEMM parity bn=%u bk=%u M=%u err=%g\n", cf.bn, cf.bk, cf.M, max_e);
+                return 1;
+            }
+        }
+    }
+
+    // 4. nexus_kv_quest_select_pages_f32
+    {
+        const uint32_t HQ = 2u, P = 32u, D = 16u, budget = 6u;
+        std::vector<float> q(HQ * D, 0.0f), kmin(P * D, -1.0f), kmax(P * D, 0.0f);
+        q[0] = 1.0f;
+        q[D + 1] = 1.0f;
+        for (uint32_t p = 0u; p < P; ++p) {
+            if (p == 10u) { kmin[p * D] = 5.0f; kmax[p * D] = 10.0f; }
+            if (p == 22u) { kmin[p * D + 1] = 4.0f; kmax[p * D + 1] = 9.0f; }
+            if (p == 30u) { kmin[p * D] = 50.0f; kmax[p * D] = 60.0f; } // excluded when max_q_page=25
+        }
+        std::vector<uint32_t> sel(budget, 0u);
+        std::vector<float> ub(P, 0.0f);
+        uint32_t nsel = 0u;
+        if (nexus_kv_quest_select_pages_f32(q.data(), kmin.data(), kmax.data(), HQ, P, D, budget, 1u, 1u, 0.0f, 25, sel.data(), ub.data(), &nsel) != 0 ||
+            nsel != budget) {
+            std::printf("FAIL v61 quest select rc/nsel=%u\n", nsel);
+            return 1;
+        }
+        for (uint32_t i = 1u; i < nsel; ++i) {
+            if (sel[i] <= sel[i - 1u] || sel[i] > 25u) {
+                std::printf("FAIL v61 quest order/causal sel[%u]=%u\n", i, sel[i]);
+                return 1;
+            }
+        }
+        bool has0 = false, has10 = false, has22 = false, has25 = false;
+        for (uint32_t p : sel) {
+            if (p == 0u) has0 = true;
+            if (p == 10u) has10 = true;
+            if (p == 22u) has22 = true;
+            if (p == 25u) has25 = true;
+        }
+        if (!has0 || !has10 || !has22 || !has25 || !std::isinf(ub[30]) || ub[30] > 0.0f) {
+            std::printf("FAIL v61 quest selection content\n");
+            return 1;
+        }
+        // Zero budget + NaN q reject
+        if (nexus_kv_quest_select_pages_f32(q.data(), kmin.data(), kmax.data(), HQ, P, D, 0u, 0u, 0u, 0.0f, -1, nullptr, nullptr, &nsel) != 0 || nsel != 0u) {
+            std::printf("FAIL v61 quest budget=0\n");
+            return 1;
+        }
+        q[0] = std::numeric_limits<float>::quiet_NaN();
+        if (nexus_kv_quest_select_pages_f32(q.data(), kmin.data(), kmax.data(), HQ, P, D, 2u, 0u, 0u, 0.0f, -1, sel.data(), nullptr, &nsel) == 0) {
+            std::printf("FAIL v61 quest accepted NaN query\n");
+            return 1;
+        }
+        // NaN bound conservative guard (+INFINITY)
+        q[0] = 1.0f;
+        kmin[5 * D] = std::numeric_limits<float>::quiet_NaN();
+        if (nexus_kv_quest_select_pages_f32(q.data(), kmin.data(), kmax.data(), HQ, P, D, 4u, 0u, 0u, 0.0f, -1, sel.data(), ub.data(), &nsel) != 0 ||
+            !(std::isinf(ub[5]) && ub[5] > 0.0f)) {
+            std::printf("FAIL v61 quest NaN bound guard\n");
+            return 1;
+        }
+    }
+
+    // 5. nexus_kv_shadow_sketch_attend_f32
+    {
+        const uint32_t N = 24u, D = 16u, Rk = 4u;
+        std::vector<float> q(D), ku(N * Rk), kv(Rk * D), vp(N * D);
+        for (auto& v : q) v = sm_gauss(rng, 0.5f);
+        for (auto& v : ku) v = sm_gauss(rng, 0.5f);
+        for (auto& v : kv) v = sm_gauss(rng, 0.5f);
+        for (auto& v : vp) v = sm_gauss(rng, 0.5f);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> out_all(D, 0.0f), out_sp(D, 0.0f);
+        uint32_t nsel = 0u;
+        std::vector<uint32_t> sel_ids(6u, 0u);
+        if (nexus_kv_shadow_sketch_attend_f32(q.data(), ku.data(), kv.data(), vp.data(), N, D, Rk, 0u, 0u, 0u, scale, out_all.data(), nullptr, &nsel) != 0 ||
+            nsel != N || !all_finite(out_all)) {
+            std::printf("FAIL v61 shadow sketch full rc\n");
+            return 1;
+        }
+        // Double reference against full U_r @ V_r
+        std::vector<double> sc(N, 0.0);
+        double mx = -1e30;
+        for (uint32_t t = 0u; t < N; ++t) {
+            double s = 0.0;
+            for (uint32_t d = 0u; d < D; ++d) {
+                double kd = 0.0;
+                for (uint32_t r = 0u; r < Rk; ++r) kd += static_cast<double>(ku[t * Rk + r]) * kv[r * D + d];
+                s += static_cast<double>(q[d]) * kd;
+            }
+            sc[t] = s * scale;
+            if (sc[t] > mx) mx = sc[t];
+        }
+        double denom = 0.0;
+        for (uint32_t t = 0u; t < N; ++t) { sc[t] = std::exp(sc[t] - mx); denom += sc[t]; }
+        float max_e = 0.0f;
+        for (uint32_t d = 0u; d < D; ++d) {
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < N; ++t) acc += (sc[t] / denom) * vp[t * D + d];
+            max_e = (std::max)(max_e, std::fabs(out_all[d] - static_cast<float>(acc)));
+        }
+        if (max_e > 1e-4f) {
+            std::printf("FAIL v61 shadow sketch parity err=%g\n", max_e);
+            return 1;
+        }
+        if (nexus_kv_shadow_sketch_attend_f32(q.data(), ku.data(), kv.data(), vp.data(), N, D, Rk, 6u, 1u, 1u, 0.0f, out_sp.data(), sel_ids.data(), &nsel) != 0 ||
+            nsel != 6u || !all_finite(out_sp) || sel_ids[0] != 0u || sel_ids[5] != N - 1u) {
+            std::printf("FAIL v61 shadow sketch sparse gather\n");
+            return 1;
+        }
+        q[0] = std::numeric_limits<float>::quiet_NaN();
+        if (nexus_kv_shadow_sketch_attend_f32(q.data(), ku.data(), kv.data(), vp.data(), N, D, Rk, 6u, 0u, 0u, 0.0f, out_sp.data(), nullptr, nullptr) == 0) {
+            std::printf("FAIL v61 shadow sketch accepted NaN q\n");
+            return 1;
+        }
+    }
+
+    // 6. nexus_sparse_ffn_predictor_f32
+    {
+        const uint32_t in_d = 16u, p_d = 8u, inter = 16u;
+        std::vector<float> x(in_d, 0.0f), proj(p_d * in_d, 0.0f), w_pred(inter * p_d, 0.0f);
+        std::vector<float> hot_ema(inter, 0.0f), mag_ema(inter, 0.0f), h_obs(inter, 0.0f);
+        x[0] = 1.0f;
+        for (uint32_t i = 0u; i < p_d; ++i) proj[i * in_d + i] = 1.0f;
+        h_obs[3] = 5.0f;
+        h_obs[11] = 8.0f;
+        std::vector<int32_t> act_idx(inter, -1);
+        std::vector<float> scores(inter, 0.0f);
+        uint32_t n_act = 0u;
+        for (int step = 0; step < 12; ++step) {
+            if (nexus_sparse_ffn_predictor_f32(
+                    x.data(), proj.data(), w_pred.data(), hot_ema.data(), mag_ema.data(), h_obs.data(),
+                    in_d, p_d, inter, 2u, 0.1f, 0.5f, 0.35f, act_idx.data(), scores.data(), &n_act) != 0) {
+                std::printf("FAIL v61 sparse_ffn_predictor step=%d\n", step);
+                return 1;
+            }
+        }
+        if (n_act != 2u || act_idx[0] != 11 || act_idx[1] != 3 || scores[11] <= scores[0]) {
+            std::printf("FAIL v61 sparse_ffn_predictor convergence idx=[%d,%d] s11=%g s0=%g\n",
+                        act_idx[0], act_idx[1], scores[11], scores[0]);
+            return 1;
+        }
+        if (nexus_sparse_ffn_predictor_f32(x.data(), proj.data(), w_pred.data(), nullptr, nullptr, h_obs.data(),
+                                           in_d, p_d, inter, 0u, -0.1f, 0.5f, 0.1f, nullptr, nullptr, nullptr) == 0 ||
+            nexus_sparse_ffn_predictor_f32(x.data(), proj.data(), w_pred.data(), nullptr, nullptr, h_obs.data(),
+                                           in_d, p_d, inter, 0u, 0.0f, 1.0f, 0.1f, nullptr, nullptr, nullptr) == 0) {
+            std::printf("FAIL v61 sparse_ffn_predictor invalid args\n");
+            return 1;
+        }
+    }
+
+    // 7. nexus_eagle_draft_step_f32 (deterministic FP32 + exact parity + NaN guard)
+    {
+        const uint32_t H = 16u, V = 32u;
+        std::vector<float> h(H), emb(H), wf(H * 2u * H), rw(H, 1.0f), wh(V * H);
+        for (auto& v : h) v = sm_gauss(rng, 0.5f);
+        for (auto& v : emb) v = sm_gauss(rng, 0.5f);
+        for (auto& v : wf) v = sm_gauss(rng, 0.2f);
+        for (auto& v : wh) v = sm_gauss(rng, 0.2f);
+        std::vector<float> oh0(H), oh1(H), lg0(V), lg1(V);
+        int32_t tok0 = -1, tok1 = -2;
+        float p0 = 0.0f, p1 = 0.0f;
+        if (nexus_eagle_draft_step_f32(h.data(), emb.data(), wf.data(), rw.data(), 1e-6f, wh.data(), H, V, oh0.data(), lg0.data(), &tok0, &p0) != 0 ||
+            nexus_eagle_draft_step_f32(h.data(), emb.data(), wf.data(), rw.data(), 1e-6f, wh.data(), H, V, oh1.data(), lg1.data(), &tok1, &p1) != 0) {
+            std::printf("FAIL v61 eagle draft step rc\n");
+            return 1;
+        }
+        if (tok0 != tok1 || p0 != p1 || max_diff(oh0, oh1) != 0.0f || max_diff(lg0, lg1) != 0.0f || !(p0 > 0.0f && p0 <= 1.0f)) {
+            std::printf("FAIL v61 eagle determinism\n");
+            return 1;
+        }
+        // Double ref check
+        std::vector<double> u(H, 0.0);
+        double sq = 0.0;
+        for (uint32_t r = 0u; r < H; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < H; ++c) acc += static_cast<double>(wf[r * 2u * H + c]) * h[c] + static_cast<double>(wf[r * 2u * H + H + c]) * emb[c];
+            u[r] = acc;
+            sq += acc * acc;
+        }
+        const double inv = 1.0 / std::sqrt(sq / H + 1e-6);
+        int32_t ref_tok = 0;
+        double ref_max = -1e30;
+        float max_e = 0.0f;
+        for (uint32_t r = 0u; r < H; ++r) {
+            u[r] *= inv;
+            max_e = (std::max)(max_e, std::fabs(oh0[r] - static_cast<float>(u[r])));
+        }
+        for (uint32_t v = 0u; v < V; ++v) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < H; ++c) acc += static_cast<double>(wh[v * H + c]) * u[c];
+            max_e = (std::max)(max_e, std::fabs(lg0[v] - static_cast<float>(acc)));
+            if (v == 0u || acc > ref_max) { ref_max = acc; ref_tok = static_cast<int32_t>(v); }
+        }
+        if (tok0 != ref_tok || max_e > 1e-4f) {
+            std::printf("FAIL v61 eagle parity tok=%d ref=%d err=%g\n", tok0, ref_tok, max_e);
+            return 1;
+        }
+        h[0] = std::numeric_limits<float>::quiet_NaN();
+        if (nexus_eagle_draft_step_f32(h.data(), emb.data(), wf.data(), nullptr, 1e-6f, wh.data(), H, V, oh0.data(), nullptr, &tok0, nullptr) == 0) {
+            std::printf("FAIL v61 eagle accepted NaN hidden\n");
+            return 1;
+        }
+    }
+
+    // 8. nexus_grammar_fsm_mask_logits_f32 (multi-word + all-0/all-1 fast paths + transitions)
+    {
+        const uint32_t V = 130u, S = 2u, W = 3u;
+        std::vector<float> logits(V);
+        for (uint32_t i = 0u; i < V; ++i) logits[i] = static_cast<float>(i) * 0.25f;
+        std::vector<uint64_t> masks(S * W, 0ull);
+        masks[0] = ~0ull;                    // state 0 word 0: all 64 allowed
+        masks[1] = 0ull;                     // state 0 word 1: all 64 disallowed
+        masks[2] = (1ull << 0) | (1ull << 1); // state 0 word 2: tokens 128, 129 allowed
+        std::vector<int32_t> trans(S * V, 0);
+        trans[128] = 1;
+        uint32_t allowed = 0u;
+        int32_t next_st = -1;
+        if (nexus_grammar_fsm_mask_logits_f32(logits.data(), V, S, 0u, masks.data(), W, trans.data(), 128, &next_st, &allowed) != 0 ||
+            allowed != 66u || next_st != 1) {
+            std::printf("FAIL v61 grammar fsm mask/transition allowed=%u next=%d\n", allowed, next_st);
+            return 1;
+        }
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            if (logits[i] != static_cast<float>(i) * 0.25f) { std::printf("FAIL v61 grammar altered allowed tok=%u\n", i); return 1; }
+        }
+        for (uint32_t i = 64u; i < 128u; ++i) {
+            if (!(std::isinf(logits[i]) && logits[i] < 0.0f)) { std::printf("FAIL v61 grammar unmasked tok=%u\n", i); return 1; }
+        }
+        if (logits[128] != 32.0f || logits[129] != 32.25f) {
+            std::printf("FAIL v61 grammar tail tokens\n");
+            return 1;
+        }
+        // Disallowed chosen token + undersized words_per_state rejected
+        if (nexus_grammar_fsm_mask_logits_f32(logits.data(), V, S, 0u, masks.data(), W, trans.data(), 70, &next_st, nullptr) == 0 ||
+            nexus_grammar_fsm_mask_logits_f32(logits.data(), V, S, 0u, masks.data(), 2u, nullptr, -1, nullptr, nullptr) == 0) {
+            std::printf("FAIL v61 grammar invalid arg check\n");
+            return 1;
+        }
+    }
+
+    // 9. Tiled nexus_deltanet_forward_f32 (T=130 > 64 tile) parity vs token-by-token T=1 and WY
+    {
+        const uint32_t T = 130u, H = 32u, NH = 4u, DK = 16u, DV = 16u, CW = 3u;
+        const uint32_t qk_dim = NH * DK, v_dim = NH * DV, cdim = 2u * qk_dim + v_dim;
+        const uint32_t fused_rows = cdim + 2u * NH + v_dim;
+        std::vector<float> x(static_cast<size_t>(T) * H), wf(static_cast<size_t>(fused_rows) * H), wo(static_cast<size_t>(H) * v_dim);
+        std::vector<float> cw(static_cast<size_t>(cdim) * CW), cs0(static_cast<size_t>(cdim) * CW), s0(static_cast<size_t>(NH) * DK * DV);
+        std::vector<float> alog(NH, -1.0f), dtb(NH, 0.05f), nw(DV, 1.0f);
+        for (auto& v : x) v = sm_gauss(rng, 0.35f);
+        for (auto& v : wf) v = sm_gauss(rng, 0.1f);
+        for (auto& v : wo) v = sm_gauss(rng, 0.1f);
+        for (auto& v : cw) v = sm_gauss(rng, 0.15f);
+        for (auto& v : cs0) v = sm_gauss(rng, 0.1f);
+        for (auto& v : s0) v = sm_gauss(rng, 0.1f);
+
+        std::vector<float> cs_tile = cs0, s_tile = s0, o_tile(static_cast<size_t>(T) * H, 0.0f);
+        std::vector<float> cs_step = cs0, s_step = s0, o_step(static_cast<size_t>(T) * H, 0.0f);
+        std::vector<float> cs_wy = cs0, s_wy = s0, o_wy(static_cast<size_t>(T) * H, 0.0f);
+
+        if (nexus_deltanet_forward_f32(x.data(), T, H, NH, DK, DV, wf.data(), CW, cw.data(), cs_tile.data(), s_tile.data(), alog.data(), dtb.data(), nw.data(), 1e-5f, wo.data(), o_tile.data()) != 0 ||
+            nexus_deltanet_chunk_wy_f32(x.data(), T, H, NH, DK, DV, wf.data(), CW, cw.data(), cs_wy.data(), s_wy.data(), alog.data(), dtb.data(), nw.data(), 1e-5f, wo.data(), o_wy.data(), 32u) != 0) {
+            std::printf("FAIL v61 tiled deltanet rc\n");
+            return 1;
+        }
+        for (uint32_t t = 0u; t < T; ++t) {
+            if (nexus_deltanet_forward_f32(x.data() + static_cast<size_t>(t) * H, 1u, H, NH, DK, DV, wf.data(), CW, cw.data(), cs_step.data(), s_step.data(), alog.data(), dtb.data(), nw.data(), 1e-5f, wo.data(), o_step.data() + static_cast<size_t>(t) * H) != 0) {
+                std::printf("FAIL v61 deltanet T=1 ref rc\n");
+                return 1;
+            }
+        }
+        const float eo_step = max_diff(o_tile, o_step);
+        const float es_step = max_diff(s_tile, s_step);
+        const float ec_step = max_diff(cs_tile, cs_step);
+        const float eo_wy = max_diff(o_tile, o_wy);
+        if (!all_finite(o_tile) || eo_step > 1e-5f || es_step > 1e-5f || ec_step > 1e-6f || eo_wy > 1e-4f) {
+            std::printf("FAIL v61 tiled deltanet parity eo_step=%g es_step=%g ec_step=%g eo_wy=%g\n",
+                        eo_step, es_step, ec_step, eo_wy);
+            return 1;
+        }
+        std::printf("  [PASS] v61 tiled DeltaNet T=%u: vs T=1 err=%.2e | vs WY err=%.2e\n", T, eo_step, eo_wy);
+    }
+
+    std::printf("[PASS] v61 OMNIPOTENCE kernels (I2_S=45, NVFP4=46, FP8 block GEMM, Quest/ShadowKV/Predictor/EAGLE/GrammarFSM, tiled DeltaNet)\n");
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -11079,6 +11640,7 @@ int main() {
     if (test_v53_hyperion() != 0) return 1;
     if (test_v54_aether() != 0) return 1;
     if (test_v60_absolute_kernels() != 0) return 1;
+    if (test_v61_omnipotence_kernels() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

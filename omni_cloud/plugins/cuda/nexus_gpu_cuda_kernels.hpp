@@ -1,6 +1,6 @@
 #pragma once
 
-// NEXUS v60.0 ABSOLUTE CUDA/HIP kernel launch declarations & CPU reference helpers for ABI v4 plugin.
+// NEXUS v61.0 OMNIPOTENCE CUDA/HIP kernel launch declarations & CPU reference helpers for ABI v4.1 plugin.
 
 #include <algorithm>
 #include <cmath>
@@ -235,6 +235,46 @@ int launch_lora_delta_add(const float* d_x,
                           uint32_t rank,
                           float scale,
                           void* stream) noexcept;
+
+// V4.1 OMNIPOTENCE kernel launchers (dp4a/wmma guarded; sm_80/86/89/90, optional sm_120, & HIP wave32/64).
+int launch_i2s_gemv_m1(const void* d_w_i2s,
+                       const float* d_x,
+                       float* d_y,
+                       uint32_t N,
+                       uint32_t K,
+                       const float* d_bias_or_null,
+                       bool add_to_y,
+                       void* stream) noexcept;
+
+int launch_nvfp4_gemv_m1(const void* d_w_nvfp4,
+                         const float* d_x,
+                         float* d_y,
+                         uint32_t N,
+                         uint32_t K,
+                         const float* d_bias_or_null,
+                         bool add_to_y,
+                         void* stream) noexcept;
+
+int launch_fp8_block_gemm(const uint8_t* d_w_fp8,
+                          const float* d_block_scales,
+                          const float* d_x,
+                          float* d_y,
+                          uint32_t M,
+                          uint32_t N,
+                          uint32_t K,
+                          uint32_t block_r,
+                          uint32_t block_c,
+                          const float* d_bias_or_null,
+                          bool add_to_y,
+                          void* stream) noexcept;
+
+int launch_quest_page_bounds(const float* d_k_pages,
+                             float* d_out_k_min,
+                             float* d_out_k_max,
+                             uint32_t num_pages,
+                             uint32_t page_size,
+                             uint32_t head_dim,
+                             void* stream) noexcept;
 
 }  // namespace nexus::gpu_plugin_cu
 
@@ -1115,6 +1155,173 @@ static inline int lora_delta_add(const float* x,
             float sum = 0.0f;
             for (uint32_t r = 0u; r < rank; ++r) sum += h[r] * br[r];
             yr[n] += scale * sum;
+        }
+    }
+    return 0;
+}
+
+// ===== V4.1 OMNIPOTENCE CPU parity reference helpers =====
+
+inline constexpr uint32_t kI2sBlockBytes = 36u;
+inline constexpr uint32_t kI2sBlockElems = 128u;
+inline constexpr uint32_t kNvfp4BlockBytes = 9u;
+inline constexpr uint32_t kNvfp4BlockElems = 16u;
+
+static inline float fp8_e4m3_to_f32(uint8_t b) noexcept {
+    const uint32_t s = (static_cast<uint32_t>(b) & 0x80u) << 24u;
+    const uint32_t e = (static_cast<uint32_t>(b) >> 3u) & 0x0Fu;
+    const uint32_t m = static_cast<uint32_t>(b) & 0x07u;
+    if (e == 0x0Fu && m == 0x07u) return 0.0f;
+    if (e == 0u) {
+        if (m == 0u) return 0.0f;
+        const float mag = static_cast<float>(m) * (1.0f / 512.0f);
+        return (s != 0u) ? -mag : mag;
+    }
+    const uint32_t bits = s | ((e + 120u) << 23u) | (m << 20u);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline float trit_to_f32(uint32_t c) noexcept {
+    if (c == 1u) return 1.0f;
+    if (c == 2u) return -1.0f;
+    return 0.0f;
+}
+
+static inline float i2s_dot_row_ref(const uint8_t* row_ptr, const float* x, uint32_t K) noexcept {
+    const uint32_t nb = K >> 7u;
+    float acc = 0.0f;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint8_t* bp = row_ptr + static_cast<size_t>(b) * kI2sBlockBytes;
+        const uint32_t sb = rd_u32(bp + 32u);
+        float sc = 0.0f;
+        std::memcpy(&sc, &sb, sizeof(sc));
+        if (!std::isfinite(sc)) sc = 0.0f;
+        const float* x128 = x + (static_cast<size_t>(b) << 7u);
+        float blk = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const uint8_t q = bp[j];
+            const uint32_t c0 = j << 2u;
+            blk += trit_to_f32((static_cast<uint32_t>(q) >> 6u) & 3u) * x128[c0];
+            blk += trit_to_f32((static_cast<uint32_t>(q) >> 4u) & 3u) * x128[c0 + 1u];
+            blk += trit_to_f32((static_cast<uint32_t>(q) >> 2u) & 3u) * x128[c0 + 2u];
+            blk += trit_to_f32(static_cast<uint32_t>(q) & 3u) * x128[c0 + 3u];
+        }
+        acc += sc * blk;
+    }
+    return acc;
+}
+
+static inline int i2s_gemv_m1(const uint8_t* w_i2s,
+                              const float* x,
+                              float* y,
+                              uint32_t N,
+                              uint32_t K,
+                              const float* bias_or_null,
+                              bool add_to_y) noexcept {
+    if (!w_i2s || !x || !y || N == 0u || K == 0u || (K & 127u) != 0u) return -1;
+    const size_t row_b = static_cast<size_t>(K >> 7u) * kI2sBlockBytes;
+    for (uint32_t r = 0u; r < N; ++r) {
+        float acc = i2s_dot_row_ref(w_i2s + static_cast<size_t>(r) * row_b, x, K);
+        if (bias_or_null) acc += bias_or_null[r];
+        if (add_to_y) y[r] += acc; else y[r] = acc;
+    }
+    return 0;
+}
+
+static inline float nvfp4_dot_row_ref(const uint8_t* row_ptr, const float* x, uint32_t K) noexcept {
+    const uint32_t nb = K >> 4u;
+    float acc = 0.0f;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint8_t* bp = row_ptr + static_cast<size_t>(b) * kNvfp4BlockBytes;
+        const float sc = fp8_e4m3_to_f32(bp[8]);
+        const float* x16 = x + (static_cast<size_t>(b) << 4u);
+        float blk = 0.0f;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint8_t q = bp[j];
+            blk += kMxfp4E2m1Lut[q & 0x0Fu] * x16[j * 2u];
+            blk += kMxfp4E2m1Lut[q >> 4u] * x16[j * 2u + 1u];
+        }
+        acc += sc * blk;
+    }
+    return acc;
+}
+
+static inline int nvfp4_gemv_m1(const uint8_t* w_nvfp4,
+                                const float* x,
+                                float* y,
+                                uint32_t N,
+                                uint32_t K,
+                                const float* bias_or_null,
+                                bool add_to_y) noexcept {
+    if (!w_nvfp4 || !x || !y || N == 0u || K == 0u || (K & 15u) != 0u) return -1;
+    const size_t row_b = static_cast<size_t>(K >> 4u) * kNvfp4BlockBytes;
+    for (uint32_t r = 0u; r < N; ++r) {
+        float acc = nvfp4_dot_row_ref(w_nvfp4 + static_cast<size_t>(r) * row_b, x, K);
+        if (bias_or_null) acc += bias_or_null[r];
+        if (add_to_y) y[r] += acc; else y[r] = acc;
+    }
+    return 0;
+}
+
+static inline int fp8_block_gemm(const uint8_t* w_fp8,
+                                 const float* block_scales,
+                                 const float* x,
+                                 float* y,
+                                 uint32_t M,
+                                 uint32_t N,
+                                 uint32_t K,
+                                 uint32_t block_r,
+                                 uint32_t block_c,
+                                 const float* bias_or_null,
+                                 bool add_to_y) noexcept {
+    if (!w_fp8 || !block_scales || !x || !y || M == 0u || N == 0u || K == 0u) return -1;
+    const uint32_t br = (block_r == 0u) ? 128u : block_r;
+    const uint32_t bc = (block_c == 0u) ? 128u : block_c;
+    const size_t n_sc_cols = (static_cast<size_t>(K) + bc - 1u) / bc;
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * K;
+        float* yr = y + static_cast<size_t>(m) * N;
+        for (uint32_t r = 0u; r < N; ++r) {
+            const uint8_t* wr = w_fp8 + static_cast<size_t>(r) * K;
+            const float* sr = block_scales + static_cast<size_t>(r / br) * n_sc_cols;
+            float acc = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) {
+                const float raw_sc = sr[k / bc];
+                const float sc = std::isfinite(raw_sc) ? raw_sc : 0.0f;
+                acc += (fp8_e4m3_to_f32(wr[k]) * sc) * xr[k];
+            }
+            if (bias_or_null) acc += bias_or_null[r];
+            if (add_to_y) yr[r] += acc; else yr[r] = acc;
+        }
+    }
+    return 0;
+}
+
+static inline int quest_page_bounds(const float* k_pages,
+                                    float* out_k_min,
+                                    float* out_k_max,
+                                    uint32_t num_pages,
+                                    uint32_t page_size,
+                                    uint32_t head_dim) noexcept {
+    if (!k_pages || !out_k_min || !out_k_max || num_pages == 0u || page_size == 0u || head_dim == 0u) return -1;
+    for (uint32_t p = 0u; p < num_pages; ++p) {
+        for (uint32_t d = 0u; d < head_dim; ++d) {
+            const size_t base = (static_cast<size_t>(p) * page_size) * head_dim + d;
+            bool valid = false;
+            float mn = 0.0f;
+            float mx = 0.0f;
+            for (uint32_t t = 0u; t < page_size; ++t) {
+                const float v = k_pages[base + static_cast<size_t>(t) * head_dim];
+                if (!std::isnan(v)) {
+                    if (!valid) { mn = v; mx = v; valid = true; }
+                    else { mn = std::fmin(mn, v); mx = std::fmax(mx, v); }
+                }
+            }
+            const size_t oi = static_cast<size_t>(p) * head_dim + d;
+            out_k_min[oi] = mn;
+            out_k_max[oi] = mx;
         }
     }
     return 0;

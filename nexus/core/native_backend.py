@@ -1,15 +1,16 @@
-"""NEXUS v60.0 ABSOLUTE — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v61.0 OMNIPOTENCE — Direct C++20 Native Streaming Chat Backend.
 
 Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional `NativeVisionMmproj`
-+ optional GPU V7/V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV7C` .. `C`) behind
++ optional GPU V8/V7/V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV8C` .. `C`) behind
 an async, thread-safe interface matching `nexus.api.server` (`generate_chat`,
 `generate_stream`, `embed`, `rerank`, `stats`, `close`).
 
 Key features:
   - Opens `.gguf`, `.safetensors`, `.safetensors.index.json`, or HF directories.
-  - Auto-attaches GPU hooks via the `V3 -> V2 -> V1 -> CPU` ladder when available.
+  - Auto-attaches GPU hooks via the `V8 -> V7 -> ... -> V1 -> CPU` ladder when available.
   - Direct hidden-state embeddings (`embed` skipping `lm_head`) and cosine `rerank`.
-  - Optional structural JSON logit masking for `response_format={"type": "json_object"}`.
+  - Structural JSON / `json_schema` FSM logit masking via native
+    `nexus_grammar_fsm_mask_logits_f32` or fallback Python mask.
   - Optional companion `draft_model_path` wired through `SpeculativePairRunner`.
   - Live multi-turn KV/SSM prefix reuse with two-tier `PrefixRadixStateVault`
     (L1 RAM `NXSS0001` via `save_state_mem`/`load_state_mem`, Tier-0 O(1) KV
@@ -56,6 +57,7 @@ from ..native_ffi import (
     _stream_gpu_stats_v7_to_dict,
     _stream_gpu_stats_v8_to_dict,
     _stream_gpu_stats_v9_to_dict,
+    _stream_gpu_stats_v10_to_dict,
     cloud_available,
     load_cloud_lib,
     load_core_lib,
@@ -63,8 +65,11 @@ from ..native_ffi import (
     make_stream_gpu_hooks_v5,
     make_stream_gpu_hooks_v6,
     make_stream_gpu_hooks_v7,
+    make_stream_gpu_hooks_v8,
+    nexus_grammar_fsm_mask_logits_f32,
     streaming_runtime_extract_embedding_f32,
 )
+from .bus_probe import OmnipotenceAutoProfile, compute_omnipotence_launch_profile
 from .tool_parser import (
     StreamingToolCallState,
     parse_tool_calls_universal,
@@ -355,7 +360,64 @@ class _IncrementalTokenDecoder:
 def _wants_json_object_mask(response_format: Any) -> bool:
     if not isinstance(response_format, Mapping):
         return False
-    return str(response_format.get("type", "")).strip().lower() == "json_object"
+    rf_type = str(response_format.get("type", "")).strip().lower()
+    return rf_type in ("json_object", "json_schema")
+
+
+def compile_json_grammar_fsm(
+    response_format: Any,
+    *,
+    tokenizer: Any = None,
+    vocab_size: int = 0,
+) -> dict[str, Any]:
+    """Compile `json_object` or `json_schema` `response_format` into an FSM descriptor & bitmask."""
+    rf_type = ""
+    schema: dict[str, Any] = {}
+    if isinstance(response_format, Mapping):
+        rf_type = str(response_format.get("type", "")).strip().lower()
+        raw_js = response_format.get("json_schema")
+        if isinstance(raw_js, Mapping):
+            inner = raw_js.get("schema")
+            schema = dict(inner) if isinstance(inner, Mapping) else dict(raw_js)
+        elif isinstance(response_format.get("schema"), Mapping):
+            schema = dict(response_format["schema"])
+    if rf_type not in ("json_object", "json_schema"):
+        return {"ok": False, "enabled": False, "mode": rf_type or "none", "error": "unsupported response_format type"}
+
+    req_keys = [str(k) for k in schema.get("required", ())] if isinstance(schema.get("required"), (list, tuple)) else []
+    props = sorted(str(k) for k in schema.get("properties", {}).keys()) if isinstance(schema.get("properties"), Mapping) else []
+    schema_type = str(schema.get("type", "object")) if schema else "object"
+    states = ["START", "IN_OBJECT", "KEY", "VALUE", "COMPLETE"]
+
+    cache = _build_json_mask_vocab_cache(tokenizer) if tokenizer is not None else None
+    eff_vsz = int(cache["vocab_size"]) if cache is not None else max(0, int(vocab_size))
+    words_per_state = (eff_vsz + 63) // 64 if eff_vsz > 0 else 0
+    leading_mask_words: list[int] = []
+    if cache is not None and words_per_state > 0:
+        bm = np.zeros(words_per_state, dtype=np.uint64)
+        for tid in cache["leading_ids"]:
+            idx = int(tid)
+            if 0 <= idx < eff_vsz:
+                bm[idx >> 6] |= np.uint64(1) << np.uint64(idx & 63)
+        leading_mask_words = [int(w) for w in bm]
+
+    native_core = load_core_lib()
+    native_ready = bool(native_core is not None and getattr(native_core, "nexus_grammar_fsm_mask_logits_f32", None) is not None)
+    return {
+        "ok": True,
+        "enabled": True,
+        "mode": rf_type,
+        "schema_type": schema_type,
+        "required_keys": req_keys,
+        "properties": props,
+        "states": states,
+        "num_states": len(states),
+        "vocab_size": eff_vsz,
+        "words_per_state": words_per_state,
+        "leading_bitmask_words_count": len(leading_mask_words),
+        "native_fsm_kernel": native_ready,
+        "fallback_mode": "python_json_fsm" if not native_ready else "native_grammar_fsm_mask_logits_f32",
+    }
 
 
 def _build_json_mask_vocab_cache(tokenizer: Any) -> Optional[dict[str, Any]]:
@@ -509,6 +571,24 @@ class _JsonObjectLogitMask:
             valid = allowed[(allowed >= 0) & (allowed < flat_size)]
         if valid.size == 0:
             return arr
+        native_core = load_core_lib()
+        if (
+            native_core is not None
+            and getattr(native_core, "nexus_grammar_fsm_mask_logits_f32", None) is not None
+            and flat_size <= 262144
+        ):
+            try:
+                words = (flat_size + 63) // 64
+                bm = np.zeros((1, words), dtype=np.uint64)
+                for tid in valid:
+                    ti = int(tid)
+                    bm[0, ti >> 6] |= np.uint64(1) << np.uint64(ti & 63)
+                work = np.ascontiguousarray(arr.ravel(), dtype=np.float32).copy()
+                rc = nexus_grammar_fsm_mask_logits_f32(work, flat_size, 1, 0, bm, words)
+                if rc == 0:
+                    return work.reshape(arr.shape)
+            except Exception:
+                pass
         masked = np.full(flat_size, _JSON_MASK_NEG_INF, dtype=np.float32)
         src_flat = arr.ravel()
         masked[valid] = src_flat[valid]
@@ -638,6 +718,7 @@ class NativeStreamingBackend:
         self._last_ttft_ms: float = 0.0
         self._last_tok_per_s: float = 0.0
 
+        self._gpu_v8_attached: bool = False
         self._gpu_v7_attached: bool = False
         self._gpu_v6_attached: bool = False
         self._gpu_v5_attached: bool = False
@@ -647,6 +728,12 @@ class NativeStreamingBackend:
         self._gpu_v1_attached: bool = False
         self._gpu_hook_tier: str = "cpu"
         self._lora_adapters: list[dict[str, Any]] = []
+        self._quest_kv_config: dict[str, Any] = {
+            "enabled": False,
+            "page_size": 64,
+            "budget_pages": 16,
+        }
+        self._eagle_head_attached: bool = False
         self._tree_spec_config: dict[str, Any] = {
             "enabled": False,
             "max_k": 6,
@@ -869,6 +956,48 @@ class NativeStreamingBackend:
         cloud: Optional[NexusCloudHandle] = None
         try:
             cloud = NexusCloudHandle(endpoints=endpoint)
+            if (
+                hasattr(cloud, "fill_stream_gpu_hooks_v3")
+                and getattr(self._rt, "_fn_attach_gpu_v8", None) is not None
+                and getattr(cloud, "has_gpu_v8", False)
+            ):
+                try:
+                    hooks_v3 = cloud.fill_stream_gpu_hooks_v3(vram_budget_bytes, stream_vram_cap_bytes)
+                    hooks_v4 = make_stream_gpu_hooks_v4(cloud)
+                    hooks_v5 = make_stream_gpu_hooks_v5(cloud)
+                    hooks_v6 = make_stream_gpu_hooks_v6(cloud)
+                    hooks_v7 = make_stream_gpu_hooks_v7(cloud)
+                    hooks_v8 = make_stream_gpu_hooks_v8(cloud)
+                    if hooks_v3 is not None and hooks_v8 is not None:
+                        self._rt.attach_gpu_v8(
+                            hooks_v3.v2.base,
+                            hooks_v3.v2,
+                            hooks_v3,
+                            hooks_v4,
+                            hooks_v5,
+                            hooks_v6,
+                            hooks_v7,
+                            hooks_v8,
+                            cloud_owner=cloud,
+                        )
+                        self._cloud = cloud
+                        self._gpu_v8_attached = True
+                        self._gpu_v7_attached = False
+                        self._gpu_v6_attached = False
+                        self._gpu_v5_attached = False
+                        self._gpu_v4_attached = False
+                        self._gpu_v3_attached = False
+                        self._gpu_v2_attached = False
+                        self._gpu_v1_attached = False
+                        self._gpu_hook_tier = "v8"
+                        self._gpu_flags = int(hooks_v3.v2.flags)
+                        self._uma_zero_copy = bool(
+                            self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                        )
+                        self._min_gpu_m = max(1, int(hooks_v3.v2.min_gpu_m))
+                        return
+                except Exception:
+                    pass
             if (
                 hasattr(cloud, "fill_stream_gpu_hooks_v3")
                 and getattr(self._rt, "_fn_attach_gpu_v7", None) is not None
@@ -2575,6 +2704,75 @@ class NativeStreamingBackend:
                     v8_base = _stream_gpu_stats_v8_to_dict(None)
             return _stream_gpu_stats_v9_to_dict(None, v8_base=v8_base)
 
+    def gpu_stats_v10(self) -> dict[str, Any]:
+        """Read v61.0 OMNIPOTENCE GPU V10 telemetry with graceful fallback to V9 counters."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return _stream_gpu_stats_v10_to_dict(None)
+            if callable(getattr(self._rt, "gpu_stats_v10", None)):
+                try:
+                    return self._rt.gpu_stats_v10()
+                except Exception:
+                    pass
+            return _stream_gpu_stats_v10_to_dict(None, v9_base=self.gpu_stats_v9())
+
+    def step_batch(
+        self,
+        slot_ids: Sequence[int] | np.ndarray,
+        token_ids: Sequence[int] | np.ndarray,
+        out_logits_bv: np.ndarray,
+    ) -> Optional[int]:
+        """Dispatch native multi-sequence `step_batch` (`B=1..16`) if supported."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "step_batch", None)):
+                return None
+            return self._rt.step_batch(slot_ids, token_ids, out_logits_bv)
+
+    def reset_slot(self, slot_id: int) -> bool:
+        """Reset KV/SSM state for continuous-batch slot `0..15`."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "reset_slot", None)):
+                return False
+            return bool(self._rt.reset_slot(slot_id))
+
+    def set_quest_kv_config(self, enabled: bool, page_size: int = 64, budget_pages: int = 16) -> bool:
+        """Configure Quest min/max page-bound sparse KV selection."""
+        with self._thread_lock:
+            self._quest_kv_config = {
+                "enabled": bool(enabled),
+                "page_size": max(1, int(page_size)),
+                "budget_pages": max(0, int(budget_pages)),
+            }
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "set_quest_kv_config", None)):
+                return False
+            return bool(self._rt.set_quest_kv_config(enabled, page_size, budget_pages))
+
+    def set_grammar_mask(
+        self,
+        enabled: bool,
+        allow_bitmask: Optional[Sequence[int] | np.ndarray] = None,
+    ) -> bool:
+        """Configure native grammar FSM logit mask bitvector."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "set_grammar_mask", None)):
+                return False
+            return bool(self._rt.set_grammar_mask(enabled, allow_bitmask))
+
+    def attach_eagle_head(
+        self,
+        w_fuse_f32: Optional[Any],
+        w_head_f32: Optional[Any],
+        hidden_dim: int,
+        vocab_size: int,
+    ) -> bool:
+        """Attach or detach native EAGLE feature-conditioned micro-drafter head."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "attach_eagle_head", None)):
+                return False
+            ok = bool(self._rt.attach_eagle_head(w_fuse_f32, w_head_f32, hidden_dim, vocab_size))
+            self._eagle_head_attached = bool(ok and w_fuse_f32 is not None and w_head_f32 is not None)
+            return ok
+
     def attach_lora(
         self,
         layer_idx: int,
@@ -2677,6 +2875,7 @@ class NativeStreamingBackend:
             gpu_v7: dict[str, Any] = _stream_gpu_stats_v7_to_dict(None, v6_base=gpu_v6)
             gpu_v8: dict[str, Any] = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
             gpu_v9: dict[str, Any] = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
+            gpu_v10: dict[str, Any] = _stream_gpu_stats_v10_to_dict(None, v9_base=gpu_v9)
             if not self._closed and self._rt is not None:
                 try:
                     rt_stats = self._rt.get_stats()
@@ -2735,12 +2934,20 @@ class NativeStreamingBackend:
                         gpu_v9 = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
                 else:
                     gpu_v9 = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
+                if callable(getattr(self._rt, "gpu_stats_v10", None)):
+                    try:
+                        gpu_v10 = self._rt.gpu_stats_v10()
+                    except Exception:
+                        gpu_v10 = _stream_gpu_stats_v10_to_dict(None, v9_base=gpu_v9)
+                else:
+                    gpu_v10 = _stream_gpu_stats_v10_to_dict(None, v9_base=gpu_v9)
                 if (
                     self._gpu_v3_attached
                     or self._gpu_v4_attached
                     or self._gpu_v5_attached
                     or self._gpu_v6_attached
                     or self._gpu_v7_attached
+                    or self._gpu_v8_attached
                 ):
                     gpu_v2 = {k: int(gpu_v3.get(k, 0)) for k in gpu_v2}
 
@@ -2757,7 +2964,7 @@ class NativeStreamingBackend:
             )
 
             resident_graph = {
-                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5", "v6", "v7"),
+                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5", "v6", "v7", "v8"),
                 "layers": int(gpu_v3.get("resident_graph_layers", 0)),
                 "calls": int(gpu_v3.get("resident_graph_calls", 0)),
                 "syncs_saved": int(gpu_v3.get("resident_syncs_saved", 0)),
@@ -2817,6 +3024,7 @@ class NativeStreamingBackend:
                     "native_format": self._native_format,
                     "format_from_cache": bool(self._format_from_cache),
                     "gpu_hook_tier": self._gpu_hook_tier,
+                    "gpu_v8_attached": bool(self._gpu_v8_attached),
                     "gpu_v7_attached": bool(self._gpu_v7_attached),
                     "gpu_v6_attached": bool(self._gpu_v6_attached),
                     "gpu_v5_attached": bool(self._gpu_v5_attached),
@@ -2851,6 +3059,21 @@ class NativeStreamingBackend:
                     "gpu_stats_v7": dict(gpu_v7),
                     "gpu_stats_v8": dict(gpu_v8),
                     "gpu_stats_v9": dict(gpu_v9),
+                    "gpu_stats_v10": dict(gpu_v10),
+                    "batch_step_calls": int(gpu_v10.get("batch_step_calls", 0)),
+                    "batch_step_tokens": int(gpu_v10.get("batch_step_tokens", 0)),
+                    "batch_weight_reads_saved": int(gpu_v10.get("batch_weight_reads_saved", 0)),
+                    "quest_pages_total": int(gpu_v10.get("quest_pages_total", 0)),
+                    "quest_pages_selected": int(gpu_v10.get("quest_pages_selected", 0)),
+                    "grammar_masked_steps": int(gpu_v10.get("grammar_masked_steps", 0)),
+                    "grammar_masked_tokens_total": int(gpu_v10.get("grammar_masked_tokens_total", 0)),
+                    "eagle_draft_proposed": int(gpu_v10.get("eagle_draft_proposed", 0)),
+                    "eagle_draft_accepted": int(gpu_v10.get("eagle_draft_accepted", 0)),
+                    "i2s_nvfp4_gemm_calls": int(gpu_v10.get("i2s_nvfp4_gemm_calls", 0)),
+                    "fp8_block_gemm_calls": int(gpu_v10.get("fp8_block_gemm_calls", 0)),
+                    "opencl_prefill_v3_calls": int(gpu_v10.get("opencl_prefill_v3_calls", 0)),
+                    "quest_kv_config": dict(self._quest_kv_config),
+                    "eagle_head_attached": bool(self._eagle_head_attached),
                     "q8k_prefill_calls": int(gpu_v9.get("q8k_prefill_calls", 0)),
                     "mxfp4_gemm_calls": int(gpu_v9.get("mxfp4_gemm_calls", 0)),
                     "deltanet_wy_calls": int(gpu_v9.get("deltanet_wy_calls", 0)),
@@ -2959,6 +3182,7 @@ class NativeStreamingBackend:
             self.degeneration_guard = None
             self._live_token_ids.clear()
             self._last_logits = None
+            self._gpu_v8_attached = False
             self._gpu_v7_attached = False
             self._gpu_v6_attached = False
             self._gpu_v5_attached = False
@@ -2967,6 +3191,7 @@ class NativeStreamingBackend:
             self._gpu_v2_attached = False
             self._gpu_v1_attached = False
             self._gpu_hook_tier = "cpu"
+            self._eagle_head_attached = False
             self.has_vision = False
 
         if rt is not None and exp_prof:
@@ -3010,4 +3235,9 @@ class NativeStreamingBackend:
             pass
 
 
-__all__ = ["NativeStreamingBackend"]
+__all__ = [
+    "NativeStreamingBackend",
+    "OmnipotenceAutoProfile",
+    "compile_json_grammar_fsm",
+    "compute_omnipotence_launch_profile",
+]

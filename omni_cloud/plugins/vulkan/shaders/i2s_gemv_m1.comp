@@ -1,0 +1,82 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+    uint flags;
+} pc;
+
+// I2_S ternary GEMV (qtype == 45): 36 B / 128 weights.
+//   bytes [0..31]: 4 trits/byte MSB-first {00:0, 01:+1, 10:-1, 11:0}
+//   bytes [32..35]: little-endian FP32 block scale
+//   flags & 1u: add bias[row]
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+layout(std430, binding = 3) readonly buffer Bias    { float bias_vals[]; };
+
+shared float s_red[64];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float read_f32_le(uint byte_off) {
+    uint b0 = read_byte(byte_off);
+    uint b1 = read_byte(byte_off + 1u);
+    uint b2 = read_byte(byte_off + 2u);
+    uint b3 = read_byte(byte_off + 3u);
+    float v = uintBitsToFloat(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    return (isnan(v) || isinf(v)) ? 0.0 : v;
+}
+
+float trit_val(uint c) {
+    if (c == 1u) return 1.0;
+    if (c == 2u) return -1.0;
+    return 0.0;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N || m >= pc.M || pc.K == 0u || (pc.K & 127u) != 0u) return;
+
+    uint nb = pc.K >> 7u;
+    uint row_base = row * nb * 36u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 36u;
+        float sc = read_f32_le(bp + 32u);
+        uint col0 = x_base + (b << 7u);
+        float blk = 0.0;
+        for (uint j = 0u; j < 32u; ++j) {
+            uint q = read_byte(bp + j);
+            uint c = col0 + (j << 2u);
+            blk += trit_val((q >> 6u) & 3u) * x_vals[c];
+            blk += trit_val((q >> 4u) & 3u) * x_vals[c + 1u];
+            blk += trit_val((q >> 2u) & 3u) * x_vals[c + 2u];
+            blk += trit_val(q & 3u) * x_vals[c + 3u];
+        }
+        acc += sc * blk;
+    }
+
+    s_red[lane] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    if (lane == 0u) {
+        float sum = s_red[0];
+        if ((pc.flags & 1u) != 0u) sum += bias_vals[row];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

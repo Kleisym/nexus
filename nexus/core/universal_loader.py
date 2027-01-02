@@ -142,6 +142,8 @@ _NEXUS_QTYPE_F32 = int(GGMLType.F32)  # 0
 _NEXUS_QTYPE_F16 = int(_ffi.NEXUS_GGML_TYPE_F16)  # 1
 _NEXUS_QTYPE_BF16 = int(_ffi.NEXUS_GGML_BF16)  # 30
 _NEXUS_QTYPE_MXFP4 = 39  # OCP MXFP4 (E2M1 + UE8M0 block-32 scale, 17 B/block)
+_NEXUS_QTYPE_I2_S = 45  # Ternary I2_S (128 elems / 36 B: 32 B packed 2-bit + 4 B FP32 scale)
+_NEXUS_QTYPE_NVFP4 = 46  # NVFP4 (16 elems / 9 B: 8 B packed E2M1 + 1 B FP8 E4M3 scale)
 
 _DIRECT_NATIVE_DTYPE_ALIASES: dict[str, tuple[str, int]] = {
     "F32": ("F32", _NEXUS_QTYPE_F32),
@@ -163,6 +165,11 @@ _DIRECT_NATIVE_DTYPE_ALIASES: dict[str, tuple[str, int]] = {
     "MXFP4": ("MXFP4", _NEXUS_QTYPE_MXFP4),
     "OCP_MXFP4": ("MXFP4", _NEXUS_QTYPE_MXFP4),
     "E2M1": ("MXFP4", _NEXUS_QTYPE_MXFP4),
+    "I2_S": ("I2_S", _NEXUS_QTYPE_I2_S),
+    "TERNARY_I2_S": ("I2_S", _NEXUS_QTYPE_I2_S),
+    "NVFP4": ("NVFP4", _NEXUS_QTYPE_NVFP4),
+    "FP4_NV": ("NVFP4", _NEXUS_QTYPE_NVFP4),
+    "E2M1_E4M3": ("NVFP4", _NEXUS_QTYPE_NVFP4),
 }
 
 _EXTENDED_QUANT_DTYPE_ALIASES: dict[str, str] = {
@@ -173,8 +180,6 @@ _EXTENDED_QUANT_DTYPE_ALIASES: dict[str, str] = {
     "F8_E5M2": "F8_E5M2",
     "FLOAT8_E5M2": "F8_E5M2",
     "TORCH.FLOAT8_E5M2": "F8_E5M2",
-    "I2_S": "I2_S",
-    "TERNARY_I2_S": "I2_S",
     "TQ2_0": "I2_S",
     "TQ1_0": "I2_S",
 }
@@ -275,6 +280,10 @@ def normalize_native_dtype(dtype_or_qtype: Any) -> tuple[str, Optional[int]]:
             return "F32", _NEXUS_QTYPE_F32
         if dtype_or_qtype == _NEXUS_QTYPE_MXFP4:
             return "MXFP4", _NEXUS_QTYPE_MXFP4
+        if dtype_or_qtype == _NEXUS_QTYPE_I2_S:
+            return "I2_S", _NEXUS_QTYPE_I2_S
+        if dtype_or_qtype == _NEXUS_QTYPE_NVFP4:
+            return "NVFP4", _NEXUS_QTYPE_NVFP4
         nm = _GGML_ID_TO_NAME.get(dtype_or_qtype)
         if nm is not None:
             return nm.upper(), int(dtype_or_qtype)
@@ -3196,6 +3205,8 @@ def detect_quant_format_from_tensors(
     has_fp8_dtype = ("F8_E4M3" in dtype_set or "F8_E5M2" in dtype_set)
     has_mxfp4_name = _has_suffix(("weight_scale_e8m0", "ue8m0", "mxfp4", "e2m1", "blocks_e2m1", "weight_packed_fp4"))
     has_mxfp4_dtype = "MXFP4" in dtype_set
+    has_nvfp4_name = _has_suffix(("nvfp4", "fp4_nv", "e2m1_e4m3"))
+    has_nvfp4_dtype = "NVFP4" in dtype_set
     has_i2s_dtype = "I2_S" in dtype_set
     has_ternary_name = _has_suffix(("i2_s", "ternary_weight", "bit_weight", "weight_ternary"))
 
@@ -3206,8 +3217,21 @@ def detect_quant_format_from_tensors(
     zero_point = bool(qcfg.get("zero_point", has_qzeros or has_zero_point))
     native_qtype: Optional[int] = None
 
-    # 1. OCP MXFP4 (E2M1 + UE8M0 block-32)
-    if qmethod == "mxfp4" or has_mxfp4_dtype or has_mxfp4_name:
+    # 0. NVFP4 (E2M1 + FP8 E4M3 block-16, qtype=46)
+    if qmethod == "nvfp4" or has_nvfp4_dtype or has_nvfp4_name:
+        detected = "nvfp4"
+        bits = 4
+        group_size = group_size or 16
+        zero_point = False
+        native_qtype = _NEXUS_QTYPE_NVFP4
+        if qmethod == "nvfp4":
+            evidence.append("quant_method=nvfp4")
+        if has_nvfp4_dtype:
+            evidence.append("dtype=NVFP4")
+        if has_nvfp4_name:
+            evidence.append("tensor=nvfp4/e2m1_e4m3")
+    # 1. OCP MXFP4 (E2M1 + UE8M0 block-32, qtype=39)
+    elif qmethod == "mxfp4" or has_mxfp4_dtype or has_mxfp4_name:
         detected = "mxfp4"
         bits = 4
         group_size = group_size or 32
@@ -3219,11 +3243,13 @@ def detect_quant_format_from_tensors(
             evidence.append("dtype=MXFP4")
         if has_mxfp4_name:
             evidence.append("tensor=e2m1/ue8m0/mxfp4")
-    # 2. BitNet-1.58b (ternary I2_S / {-1, 0, 1})
+    # 2. BitNet-1.58b (ternary I2_S / {-1, 0, 1}, qtype=45)
     elif qmethod in ("bitnet", "bitlinear", "i2_s", "ternary") or has_i2s_dtype or has_ternary_name or bool(meta.get("is_ternary")):
         detected = "bitnet_158b"
         bits = 2
+        group_size = group_size or 128
         zero_point = False
+        native_qtype = _NEXUS_QTYPE_I2_S
         if qmethod in ("bitnet", "bitlinear", "i2_s", "ternary"):
             evidence.append(f"quant_method={qmethod}")
         if has_i2s_dtype:

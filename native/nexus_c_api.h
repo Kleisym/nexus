@@ -5349,6 +5349,289 @@ NEXUS_API int32_t nexus_streaming_runtime_set_tree_spec_config(
 
 #endif /* NEXUS_V60_ABSOLUTE_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v61.0 OMNIPOTENCE ABI — I2_S (45), NVFP4 (46), Block-Scaled FP8 GEMM,
+ * Quest/ShadowKV Sparse KV, Sparse FFN Predictor, EAGLE Micro-Drafter,
+ * Grammar FSM Masking, Continuous Multi-Seq Batching, GPU Hooks V8 / Stats V10
+ * ============================================================================ */
+#ifndef NEXUS_V61_OMNIPOTENCE_ABI_DEFINED
+#define NEXUS_V61_OMNIPOTENCE_ABI_DEFINED 1
+
+#ifndef NEXUS_QTYPE_I2_S
+#define NEXUS_QTYPE_I2_S 45
+#endif
+#ifndef NEXUS_QTYPE_NVFP4
+#define NEXUS_QTYPE_NVFP4 46
+#endif
+
+typedef struct NexusStreamGpuHooksV8 {
+    int32_t (*soa_gemm_prefill_v3_gpu)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x_f32,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        float* y_f32);
+    int32_t (*batch_seq_gqa_attend_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* q_f32,
+        const float* const* k_cache_ptrs,
+        const float* const* v_cache_ptrs,
+        const uint32_t* seq_lens,
+        uint32_t batch_size,
+        uint32_t max_seq_len,
+        uint32_t n_q_heads,
+        uint32_t n_kv_heads,
+        uint32_t head_dim,
+        float inv_sqrt_d,
+        float* out_f32);
+    int32_t (*quest_page_bounds_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* k_pages_f32,
+        uint32_t num_pages,
+        uint32_t page_size,
+        uint32_t head_dim,
+        float* out_k_min_f32,
+        float* out_k_max_f32);
+    int32_t (*i2s_gemv_m1_gpu)(
+        void* ctx,
+        uint64_t tid,
+        const float* x_f32,
+        uint32_t rows,
+        uint32_t cols,
+        float* y_f32);
+    int32_t (*nvfp4_gemv_m1_gpu)(
+        void* ctx,
+        uint64_t tid,
+        const float* x_f32,
+        uint32_t rows,
+        uint32_t cols,
+        float* y_f32);
+    int32_t (*fp8_block_gemm_gpu)(
+        void* ctx,
+        const uint8_t* w_fp8,
+        const float* block_scales_f32,
+        uint32_t rows,
+        uint32_t cols,
+        uint32_t block_r,
+        uint32_t block_c,
+        const float* x_f32,
+        uint32_t M,
+        float* y_f32);
+} NexusStreamGpuHooksV8;
+
+typedef struct NexusStreamGpuStatsV10 {
+    NexusStreamGpuStatsV9 v9; /* 648 B exact prefix */
+    uint64_t batch_step_calls;
+    uint64_t batch_step_tokens;
+    uint64_t batch_weight_reads_saved;
+    uint64_t quest_pages_total;
+    uint64_t quest_pages_selected;
+    uint64_t grammar_masked_steps;
+    uint64_t grammar_masked_tokens_total;
+    uint64_t eagle_draft_proposed;
+    uint64_t eagle_draft_accepted;
+    uint64_t i2s_nvfp4_gemm_calls;
+    uint64_t fp8_block_gemm_calls;
+    uint64_t opencl_prefill_v3_calls;
+} NexusStreamGpuStatsV10;
+
+#if defined(__cplusplus)
+static_assert(sizeof(NexusStreamGpuHooksV8) == 6 * sizeof(void*), "NexusStreamGpuHooksV8 ABI size mismatch");
+static_assert(sizeof(NexusStreamGpuStatsV10) == 744, "NexusStreamGpuStatsV10 ABI size mismatch");
+#endif
+
+/* v61.0 native kernel exports (nexus_quant_kernels.cpp / nexus_hybrid_kernels.cpp) */
+
+/* I2_S (qtype=45: 128 elems / 36 B = 32 B packed 2-bit ternary MSB-first {00:0,01:+1,10:-1,11:0} + 4 B FP32 scale) */
+NEXUS_API int32_t nexus_i2_s_pack(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_i2s);
+
+NEXUS_API int32_t nexus_i2_s_dequant_f32(
+    const uint8_t* w_i2s,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32);
+
+NEXUS_API int32_t nexus_i2_s_gemm_f32(
+    const uint8_t* w_i2s,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+/* NVFP4 (qtype=46: 16 elems / 9 B = 8 B packed E2M1 nibbles lo/hi + 1 B FP8 E4M3FN scale) */
+NEXUS_API int32_t nexus_nvfp4_pack(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_nvfp4);
+
+NEXUS_API int32_t nexus_nvfp4_dequant_f32(
+    const uint8_t* w_nvfp4,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32);
+
+NEXUS_API int32_t nexus_nvfp4_gemm_f32(
+    const uint8_t* w_nvfp4,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+/* Block-scaled FP8 E4M3FN GEMM with FP32 accumulation (block_n==0 or block_k==0 defaults to 128) */
+NEXUS_API int32_t nexus_fp8_e4m3_block_gemm_f32(
+    const uint8_t* w_fp8,
+    const float* w_scales_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t block_n,
+    uint32_t block_k,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+/* Quest fixed-budget Top-K KV page selector using per-page min/max bounds */
+NEXUS_API int32_t nexus_kv_quest_select_pages_f32(
+    const float* q_f32,
+    const float* k_mins_f32,
+    const float* k_maxs_f32,
+    uint32_t num_q_heads,
+    uint32_t num_pages,
+    uint32_t head_dim,
+    uint32_t budget_pages,
+    uint32_t sink_pages,
+    uint32_t local_pages,
+    float inv_sqrt_d,
+    int32_t max_q_page_or_neg1,
+    uint32_t* out_page_indices,
+    float* out_scores_ub_or_null,
+    uint32_t* out_num_selected);
+
+/* ShadowKV low-rank K sketch + sparse V gather attention */
+NEXUS_API int32_t nexus_kv_shadow_sketch_attend_f32(
+    const float* q_f32,
+    const float* k_u_f32,
+    const float* k_v_f32,
+    const float* v_pool_f32,
+    uint32_t num_tokens,
+    uint32_t head_dim,
+    uint32_t rank,
+    uint32_t top_k_tokens,
+    uint32_t sink_tokens,
+    uint32_t local_tokens,
+    float inv_sqrt_d,
+    float* out_f32,
+    uint32_t* out_selected_or_null,
+    uint32_t* out_num_selected_or_null);
+
+/* Online gating sparsity predictor (predict-only when h_obs_or_null==NULL; LMS+EMA update otherwise) */
+NEXUS_API int32_t nexus_sparse_ffn_predictor_f32(
+    const float* x_f32,
+    const float* proj_f32,
+    float* w_pred_f32,
+    float* hot_ema_f32,
+    float* mag_ema_f32,
+    const float* h_obs_or_null,
+    uint32_t input_dim,
+    uint32_t proj_dim,
+    uint32_t inter_dim,
+    uint32_t keep_k,
+    float tau,
+    float ema_decay,
+    float learning_rate,
+    int32_t* out_active_indices_or_null,
+    float* out_scores_or_null,
+    uint32_t* out_num_active_or_null);
+
+/* EAGLE-style feature-conditioned deterministic FP32 micro-drafter */
+NEXUS_API int32_t nexus_eagle_draft_step_f32(
+    const float* hidden_f32,
+    const float* token_emb_f32,
+    const float* w_fuse_f32,
+    const float* rms_w_or_null,
+    float rms_eps,
+    const float* w_head_f32,
+    uint32_t hidden_dim,
+    uint32_t vocab_size,
+    float* out_hidden_f32,
+    float* out_logits_or_null,
+    int32_t* out_top1_token,
+    float* out_top1_prob_or_null);
+
+/* Grammar FSM bitmask logit masking (-INFINITY for disallowed tokens) */
+NEXUS_API int32_t nexus_grammar_fsm_mask_logits_f32(
+    float* logits_f32,
+    uint32_t vocab_size,
+    uint32_t num_states,
+    uint32_t current_state,
+    const uint64_t* state_bitmasks,
+    uint32_t words_per_state,
+    const int32_t* next_state_table_or_null,
+    int32_t chosen_token_or_neg1,
+    int32_t* out_next_state_or_null,
+    uint32_t* out_allowed_count_or_null);
+
+/* v61.0 streaming runtime exports */
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v8(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* base_hooks,
+    const NexusStreamGpuHooksV2* v2_hooks,
+    const NexusStreamGpuHooksV3* v3_hooks,
+    const NexusStreamGpuHooksV4* v4_hooks,
+    const NexusStreamGpuHooksV5* v5_hooks,
+    const NexusStreamGpuHooksV6* v6_hooks,
+    const NexusStreamGpuHooksV7* v7_hooks,
+    const NexusStreamGpuHooksV8* v8_hooks);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v10(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV10* out_stats);
+
+NEXUS_API int32_t nexus_streaming_runtime_step_batch(
+    NexusStreamingRuntime* rt,
+    const uint32_t* slot_ids,
+    const int32_t* token_ids,
+    uint32_t batch_size,
+    float* out_logits_bv);
+
+NEXUS_API int32_t nexus_streaming_runtime_reset_slot(
+    NexusStreamingRuntime* rt,
+    uint32_t slot_id);
+
+NEXUS_API int32_t nexus_streaming_runtime_set_quest_kv_config(
+    NexusStreamingRuntime* rt,
+    int32_t enabled,
+    uint32_t page_size,
+    uint32_t budget_pages);
+
+NEXUS_API int32_t nexus_streaming_runtime_set_grammar_mask(
+    NexusStreamingRuntime* rt,
+    int32_t enabled,
+    const uint64_t* allow_bitmask_or_null,
+    uint32_t num_words);
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_eagle_head(
+    NexusStreamingRuntime* rt,
+    const float* w_fuse_f32_or_null,
+    const float* w_head_f32_or_null,
+    uint32_t hidden_dim,
+    uint32_t vocab_size);
+
+#endif /* NEXUS_V61_OMNIPOTENCE_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

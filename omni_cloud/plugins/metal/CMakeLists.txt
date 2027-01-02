@@ -13,6 +13,10 @@ set(NEXUS_METAL_SHADERS
     flash_mla_decode_fp4
     deltanet_chunk_wy
     mxfp4_gemv
+    i2s_gemv_m1
+    nvfp4_gemv_m1
+    fp8_block_gemm
+    quest_page_bounds
 )
 
 set(NEXUS_METAL_ENABLED 0)

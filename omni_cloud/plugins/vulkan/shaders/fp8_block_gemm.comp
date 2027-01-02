@@ -1,0 +1,77 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint block_r;
+    uint block_c;
+    uint add_to_y;
+    uint flags;
+} pc;
+
+// FP8 E4M3FN block-scaled GEMM (qtype == 38):
+//   w_fp8: [N, K] raw E4M3FN bytes (0x7F/0xFF NaN -> 0.0)
+//   block_scales: [ceil(N / block_r), ceil(K / block_c)] FP32 scales
+//   flags & 1u: add bias[row]
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer Scales  { float block_scales[]; };
+layout(std430, binding = 2) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 3) buffer OutputY          { float y_vals[]; };
+layout(std430, binding = 4) readonly buffer Bias    { float bias_vals[]; };
+
+shared float s_red[64];
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float fp8_e4m3_to_f32(uint b) {
+    uint s = (b & 0x80u) << 24u;
+    uint e = (b >> 3u) & 0x0Fu;
+    uint m = b & 0x07u;
+    if (e == 0x0Fu && m == 0x07u) return 0.0;
+    if (e == 0u) {
+        if (m == 0u) return 0.0;
+        float mag = float(m) * (1.0 / 512.0);
+        return (s != 0u) ? -mag : mag;
+    }
+    return uintBitsToFloat(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= pc.N || m >= pc.M || pc.K == 0u) return;
+
+    uint br = (pc.block_r == 0u) ? 128u : pc.block_r;
+    uint bc = (pc.block_c == 0u) ? 128u : pc.block_c;
+    uint n_sc_cols = (pc.K + bc - 1u) / bc;
+    uint sc_row = (row / br) * n_sc_cols;
+    uint w_base = row * pc.K;
+    uint x_base = m * pc.K;
+
+    float acc = 0.0;
+    for (uint k = lane; k < pc.K; k += 64u) {
+        float w = fp8_e4m3_to_f32(read_byte(w_base + k));
+        float sc = block_scales[sc_row + (k / bc)];
+        if (isnan(sc) || isinf(sc)) sc = 0.0;
+        acc += (w * sc) * x_vals[x_base + k];
+    }
+
+    s_red[lane] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    if (lane == 0u) {
+        float sum = s_red[0];
+        if ((pc.flags & 1u) != 0u) sum += bias_vals[row];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

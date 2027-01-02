@@ -1319,11 +1319,27 @@ _BRIDGE_QUANT_ROUTING: dict[str, dict[str, Any]] = {
     },
     "bitnet_158b": {
         "scheme": "ternary_158b",
-        "layout": "I2_S {-1,0,1} + scale",
-        "target_native_format": "i2_s_ternary_tmac",
+        "layout": "block128: qs[32](2b MSB-first {00:0,01:+1,10:-1,11:0}) + d(f32)",
+        "target_native_format": "NEXUS_QTYPE_I2_S(45)",
+        "block_elems": 128,
+        "block_bytes": 36,
+        "native_qtype": 45,
         "zero_point": False,
         "direct_native": True,
+        "executable_converter": "pack_i2s_weights",
         "dequant_formula": "ternary_code_to_s8(w) * scale",
+    },
+    "nvfp4": {
+        "scheme": "nvfp4_e2m1_fp8_e4m3",
+        "layout": "block16: qs[8](E2M1 lo->2j/hi->2j+1) + e4m3_scale(u8)",
+        "target_native_format": "NEXUS_QTYPE_NVFP4(46)",
+        "block_elems": 16,
+        "block_bytes": 9,
+        "native_qtype": 46,
+        "zero_point": False,
+        "direct_native": True,
+        "executable_converter": "pack_nvfp4_weights",
+        "dequant_formula": "e2m1_lut(nibble) * fp8_e4m3fn_to_f32(scale)",
     },
     "mxfp4": {
         "scheme": "ocp_mxfp4_e2m1_ue8m0",
@@ -1337,6 +1353,435 @@ _BRIDGE_QUANT_ROUTING: dict[str, dict[str, Any]] = {
         "dequant_formula": "0.0 if e == 255 else e2m1_lut(nibble) * ldexp(1.0, int(e) - 127)  # e==255 guarded to 0.0",
     },
 }
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v61.0 OMNIPOTENCE — Executable NumPy Unpack / Repack Converters
+# ---------------------------------------------------------------------------
+_NEXUS_QTYPE_I2_S = 45
+_NEXUS_QTYPE_NVFP4 = 46
+_I2_S_BLOCK_ELEMS = 128
+_I2_S_BLOCK_BYTES = 36
+_NVFP4_BLOCK_ELEMS = 16
+_NVFP4_BLOCK_BYTES = 9
+
+_E2M1_SIGNED_LUT = np.array(
+    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+    dtype=np.float32,
+)
+_E2M1_POS_VALS = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32)
+_AWQ_ORDER = (0, 2, 4, 6, 1, 3, 5, 7)
+
+
+def _build_fp8_e4m3fn_lut() -> np.ndarray:
+    lut = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        mant = b & 0x07
+        if exp == 0:
+            val = (mant / 8.0) * (2.0 ** -6)
+        elif exp == 15 and mant == 7:
+            # Guard FP8 E4M3FN NaN encodings (0x7F / 0xFF) to 0.0.
+            val = 0.0
+        else:
+            val = (1.0 + mant / 8.0) * (2.0 ** (exp - 7))
+        lut[b] = np.float32(sign * val)
+    return lut
+
+
+_FP8_E4M3FN_LUT = _build_fp8_e4m3fn_lut()
+_FP8_E4M3FN_POS_CODES = np.arange(127, dtype=np.uint8)  # excludes NaN 0x7F
+_FP8_E4M3FN_POS_VALS = _FP8_E4M3FN_LUT[_FP8_E4M3FN_POS_CODES]
+
+
+def _fp8_e4m3fn_to_f32(arr_u8: np.ndarray) -> np.ndarray:
+    u = np.asarray(arr_u8, dtype=np.uint8)
+    return _FP8_E4M3FN_LUT[u].copy()
+
+
+def _f32_to_fp8_e4m3fn(arr_f32: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr_f32, dtype=np.float32)
+    if x.size == 0:
+        return np.empty(x.shape, dtype=np.uint8)
+    safe = np.where(np.isfinite(x), x, np.float32(0.0))
+    sign_bit = np.where(np.signbit(safe), np.uint8(0x80), np.uint8(0))
+    mag = np.clip(np.abs(safe), np.float32(0.0), np.float32(448.0))
+    flat = mag.ravel()
+    # Exact nearest-code lookup against monotonic positive E4M3FN table (127 values).
+    idx = np.searchsorted(_FP8_E4M3FN_POS_VALS, flat, side="left")
+    hi = np.clip(idx, 0, _FP8_E4M3FN_POS_VALS.size - 1)
+    lo = np.clip(idx - 1, 0, _FP8_E4M3FN_POS_VALS.size - 1)
+    d_lo = np.abs(flat - _FP8_E4M3FN_POS_VALS[lo])
+    d_hi = np.abs(_FP8_E4M3FN_POS_VALS[hi] - flat)
+    best = np.where(d_hi < d_lo, hi, lo)
+    codes = _FP8_E4M3FN_POS_CODES[best].reshape(x.shape)
+    out = (codes | sign_bit).astype(np.uint8)
+    # Canonicalize -0.0 to +0.0 for deterministic round-trips.
+    return np.where(codes == 0, np.uint8(0), out).astype(np.uint8)
+
+
+def _quantize_e2m1_nibbles(vals_f32: np.ndarray) -> np.ndarray:
+    safe = np.where(np.isfinite(vals_f32), vals_f32, np.float32(0.0))
+    sign = np.where(safe < 0.0, np.uint8(8), np.uint8(0))
+    mag = np.clip(np.abs(safe), np.float32(0.0), np.float32(6.0))
+    flat = mag.ravel()
+    idx = np.searchsorted(_E2M1_POS_VALS, flat, side="left")
+    hi = np.clip(idx, 0, 7)
+    lo = np.clip(idx - 1, 0, 7)
+    d_lo = np.abs(flat - _E2M1_POS_VALS[lo])
+    d_hi = np.abs(_E2M1_POS_VALS[hi] - flat)
+    best = np.where(d_hi < d_lo, hi, lo).astype(np.uint8).reshape(vals_f32.shape)
+    out = (best | sign).astype(np.uint8)
+    return np.where(best == 0, np.uint8(0), out).astype(np.uint8)
+
+
+def _f32_to_bf16_bytes(w_f32: np.ndarray) -> bytes:
+    u32 = np.ascontiguousarray(w_f32, dtype="<f4").view("<u4")
+    # Round-to-nearest-even FP32 -> BF16.
+    rounding_bias = ((u32 >> np.uint32(16)) & np.uint32(1)) + np.uint32(0x7FFF)
+    bf16 = ((u32 + rounding_bias) >> np.uint32(16)).astype("<u2")
+    return bf16.tobytes()
+
+
+def _repack_target(w_f32: np.ndarray, target: str) -> tuple[bytes, Optional[int], str]:
+    tgt = str(target or "f16").strip().lower()
+    arr = np.ascontiguousarray(w_f32, dtype=np.float32)
+    if tgt in ("f32", "float32"):
+        return arr.astype("<f4", copy=False).tobytes(), 0, "f32"
+    if tgt in ("f16", "float16"):
+        return arr.astype("<f2").tobytes(), 1, "f16"
+    if tgt in ("bf16", "bfloat16"):
+        return _f32_to_bf16_bytes(arr), 30, "bf16"
+    if tgt in ("i2_s", "ternary_i2_s"):
+        return pack_i2s_weights(arr), _NEXUS_QTYPE_I2_S, "i2_s"
+    if tgt in ("nvfp4", "fp4_nv"):
+        return pack_nvfp4_weights(arr), _NEXUS_QTYPE_NVFP4, "nvfp4"
+    if tgt in ("fp8", "fp8_e4m3", "f8_e4m3"):
+        return _f32_to_fp8_e4m3fn(arr).tobytes(), 38, "fp8_e4m3"
+    raise ValueError(
+        f"Unsupported target format {target!r}; expected one of f32, f16, bf16, i2_s, nvfp4, fp8_e4m3"
+    )
+
+
+def pack_i2s_weights(w_f32: Any) -> bytes:
+    """Pack a finite 2D FP32 matrix into native `NEXUS_QTYPE_I2_S` (36 B / 128 elems).
+
+    Locked byte layout per block of 128 elements:
+      - bytes [0..31]: 32 B packed 2-bit ternary codes MSB-first
+        (`(c0<<6)|(c1<<4)|(c2<<2)|c3`, `{00: 0, 01: +1, 10: -1, 11: 0}`)
+      - bytes [32..35]: 4 B IEEE-754 little-endian FP32 least-squares block scale.
+    """
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"pack_i2s_weights expects 2D array [rows, cols], got shape {w.shape}")
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if rows <= 0 or cols <= 0 or (cols % _I2_S_BLOCK_ELEMS) != 0:
+        raise ValueError(
+            f"pack_i2s_weights requires positive rows and cols multiple of {_I2_S_BLOCK_ELEMS}, got {(rows, cols)}"
+        )
+    if not bool(np.all(np.isfinite(w))):
+        raise ValueError("pack_i2s_weights input contains non-finite values")
+    n_blk = cols // _I2_S_BLOCK_ELEMS
+    wb = w.reshape(rows * n_blk, _I2_S_BLOCK_ELEMS)
+    absmean = np.mean(np.abs(wb), axis=1, keepdims=True)
+    inv = np.divide(np.float32(1.0), absmean, out=np.zeros_like(absmean), where=(absmean > 0.0))
+    trits = np.clip(np.rint(wb * inv), -1.0, 1.0).astype(np.int8)
+    t_f = trits.astype(np.float32)
+    num = np.sum(wb * t_f, axis=1)
+    den = np.sum(t_f * t_f, axis=1)
+    scales = np.divide(num, den, out=np.zeros_like(num), where=(den > 0.0)).astype("<f4")
+    codes = np.where(trits == 1, 1, np.where(trits == -1, 2, 0)).astype(np.uint8)
+    c4 = codes.reshape(rows * n_blk, 32, 4)
+    packed_qs = (
+        (c4[:, :, 0] << np.uint8(6))
+        | (c4[:, :, 1] << np.uint8(4))
+        | (c4[:, :, 2] << np.uint8(2))
+        | c4[:, :, 3]
+    ).astype(np.uint8)
+    out = np.empty((rows * n_blk, _I2_S_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :32] = packed_qs
+    out[:, 32:36] = scales.view(np.uint8).reshape(rows * n_blk, 4)
+    return out.tobytes()
+
+
+def unpack_i2s_weights(data: Any, rows: int, cols: int) -> np.ndarray:
+    """Unpack native `NEXUS_QTYPE_I2_S` (36 B / 128 elems) bytes back to FP32 `[rows, cols]`."""
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % _I2_S_BLOCK_ELEMS) != 0:
+        raise ValueError(
+            f"unpack_i2s_weights requires positive rows and cols multiple of {_I2_S_BLOCK_ELEMS}, got {(r, c)}"
+        )
+    n_blk = r * (c // _I2_S_BLOCK_ELEMS)
+    need = n_blk * _I2_S_BLOCK_BYTES
+    raw = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else np.ascontiguousarray(data, dtype=np.uint8).ravel()
+    if int(raw.size) < need:
+        raise ValueError(f"unpack_i2s_weights buffer too small: got {raw.size} B, need {need} B")
+    blk = raw[:need].reshape(n_blk, _I2_S_BLOCK_BYTES)
+    qs = blk[:, :32]
+    scales = np.ascontiguousarray(blk[:, 32:36]).view("<f4").reshape(n_blk, 1)
+    scales = np.where(np.isfinite(scales), scales, np.float32(0.0))
+    codes = np.empty((n_blk, 32, 4), dtype=np.uint8)
+    codes[:, :, 0] = (qs >> np.uint8(6)) & np.uint8(3)
+    codes[:, :, 1] = (qs >> np.uint8(4)) & np.uint8(3)
+    codes[:, :, 2] = (qs >> np.uint8(2)) & np.uint8(3)
+    codes[:, :, 3] = qs & np.uint8(3)
+    trit_lut = np.array([0.0, 1.0, -1.0, 0.0], dtype=np.float32)
+    vals = trit_lut[codes.reshape(n_blk, _I2_S_BLOCK_ELEMS)] * scales
+    return np.ascontiguousarray(vals.reshape(r, c), dtype=np.float32)
+
+
+def pack_nvfp4_weights(w_f32: Any) -> bytes:
+    """Pack a finite 2D FP32 matrix into native `NEXUS_QTYPE_NVFP4` (9 B / 16 elems).
+
+    Locked byte layout per block of 16 elements:
+      - bytes [0..7]: 8 B packed E2M1 nibbles (`lo -> 2j`, `hi -> 2j+1`)
+      - byte  [8]:    1 B FP8 E4M3FN block scale (`max(|block|) / 6.0`).
+    """
+    w = np.ascontiguousarray(w_f32, dtype=np.float32)
+    if w.ndim != 2:
+        raise ValueError(f"pack_nvfp4_weights expects 2D array [rows, cols], got shape {w.shape}")
+    rows, cols = int(w.shape[0]), int(w.shape[1])
+    if rows <= 0 or cols <= 0 or (cols % _NVFP4_BLOCK_ELEMS) != 0:
+        raise ValueError(
+            f"pack_nvfp4_weights requires positive rows and cols multiple of {_NVFP4_BLOCK_ELEMS}, got {(rows, cols)}"
+        )
+    if not bool(np.all(np.isfinite(w))):
+        raise ValueError("pack_nvfp4_weights input contains non-finite values")
+    n_blk = rows * (cols // _NVFP4_BLOCK_ELEMS)
+    wb = w.reshape(n_blk, _NVFP4_BLOCK_ELEMS)
+    amax = np.max(np.abs(wb), axis=1)
+    s_codes = _f32_to_fp8_e4m3fn(amax / np.float32(6.0))
+    s_quant = _FP8_E4M3FN_LUT[s_codes].reshape(n_blk, 1)
+    inv = np.divide(np.float32(1.0), s_quant, out=np.zeros_like(s_quant), where=(s_quant > 0.0))
+    scaled = np.where(s_quant > 0.0, wb * inv, np.float32(0.0))
+    nib = _quantize_e2m1_nibbles(scaled)
+    lo = nib[:, 0::2]
+    hi = nib[:, 1::2]
+    packed_qs = (lo | (hi << np.uint8(4))).astype(np.uint8)
+    out = np.empty((n_blk, _NVFP4_BLOCK_BYTES), dtype=np.uint8)
+    out[:, :8] = packed_qs
+    out[:, 8] = s_codes
+    return out.tobytes()
+
+
+def unpack_nvfp4_weights(data: Any, rows: int, cols: int) -> np.ndarray:
+    """Unpack native `NEXUS_QTYPE_NVFP4` (9 B / 16 elems) bytes back to FP32 `[rows, cols]`."""
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % _NVFP4_BLOCK_ELEMS) != 0:
+        raise ValueError(
+            f"unpack_nvfp4_weights requires positive rows and cols multiple of {_NVFP4_BLOCK_ELEMS}, got {(r, c)}"
+        )
+    n_blk = r * (c // _NVFP4_BLOCK_ELEMS)
+    need = n_blk * _NVFP4_BLOCK_BYTES
+    raw = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else np.ascontiguousarray(data, dtype=np.uint8).ravel()
+    if int(raw.size) < need:
+        raise ValueError(f"unpack_nvfp4_weights buffer too small: got {raw.size} B, need {need} B")
+    blk = raw[:need].reshape(n_blk, _NVFP4_BLOCK_BYTES)
+    qs = blk[:, :8]
+    scales = _FP8_E4M3FN_LUT[blk[:, 8]].reshape(n_blk, 1)
+    vals = np.empty((n_blk, _NVFP4_BLOCK_ELEMS), dtype=np.float32)
+    vals[:, 0::2] = _E2M1_SIGNED_LUT[qs & np.uint8(0x0F)]
+    vals[:, 1::2] = _E2M1_SIGNED_LUT[(qs >> np.uint8(4)) & np.uint8(0x0F)]
+    vals *= scales
+    return np.ascontiguousarray(vals.reshape(r, c), dtype=np.float32)
+
+
+def _unpack_int4_words(packed_i32: np.ndarray, *, axis: int, awq_order: bool) -> np.ndarray:
+    u32 = np.asarray(packed_i32).astype(np.uint32, copy=False)
+    shifts = (
+        np.array([i * 4 for i in _AWQ_ORDER], dtype=np.uint32)
+        if awq_order
+        else np.array([i * 4 for i in range(8)], dtype=np.uint32)
+    )
+    if axis == 1:
+        # [R, C//8] -> [R, C]
+        r, c8 = u32.shape
+        out = ((u32[:, :, None] >> shifts[None, None, :]) & np.uint32(0xF)).astype(np.float32)
+        return out.reshape(r, c8 * 8)
+    # axis == 0: [R//8, C] -> [R, C]
+    r8, c = u32.shape
+    out = ((u32[:, None, :] >> shifts[None, :, None]) & np.uint32(0xF)).astype(np.float32)
+    return out.reshape(r8 * 8, c)
+
+
+def convert_awq_to_native(
+    qweight: Any,
+    qzeros: Any,
+    scales: Any,
+    *,
+    group_size: int = 128,
+    bits: int = 4,
+    awq_order: bool = True,
+    target: str = "f16",
+) -> dict[str, Any]:
+    """Executable AWQ 4-bit packed int32 unpacker & native repacker.
+
+    Expects standard AWQ GEMM layout:
+      - `qweight`: `[in_features, out_features // 8]` int32/uint32 (8 x 4-bit)
+      - `qzeros`:  `[num_groups, out_features // 8]` int32/uint32 (8 x 4-bit)
+      - `scales`:  `[num_groups, out_features]` float
+    Returns unpacked FP32 matrix `[out_features, in_features]` and packed `data`.
+    """
+    if int(bits) != 4:
+        raise ValueError(f"AWQ converter supports bits=4, got {bits}")
+    gs = int(group_size)
+    if gs <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+    qw = np.asarray(qweight)
+    qz = np.asarray(qzeros)
+    sc = np.asarray(scales, dtype=np.float32)
+    if qw.ndim != 2 or qz.ndim != 2 or sc.ndim != 2:
+        raise ValueError("AWQ qweight, qzeros, and scales must all be 2D arrays")
+    in_f = int(qw.shape[0])
+    out_f = int(qw.shape[1]) * 8
+    n_groups = int(sc.shape[0])
+    if int(qz.shape[0]) != n_groups or int(qz.shape[1]) * 8 != out_f or int(sc.shape[1]) != out_f:
+        raise ValueError(
+            f"AWQ shape mismatch: qweight={qw.shape}, qzeros={qz.shape}, scales={sc.shape}"
+        )
+    if n_groups * gs < in_f:
+        raise ValueError(
+            f"AWQ scales cover {n_groups * gs} rows < in_features={in_f} (group_size={gs})"
+        )
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("AWQ scales contain non-finite values")
+    w_u4 = _unpack_int4_words(qw, axis=1, awq_order=awq_order)
+    z_u4 = _unpack_int4_words(qz, axis=1, awq_order=awq_order)
+    grp_idx = np.arange(in_f, dtype=np.int64) // gs
+    w_in_out = (w_u4 - z_u4[grp_idx]) * sc[grp_idx]
+    w_out_in = np.ascontiguousarray(w_in_out.T, dtype=np.float32)
+    packed_bytes, qtype_id, canon_target = _repack_target(w_out_in, target)
+    return {
+        "source_format": "awq",
+        "target": canon_target,
+        "qtype": qtype_id,
+        "shape": (out_f, in_f),
+        "weight_f32": w_out_in,
+        "data": packed_bytes,
+        "bytes_in": int(qw.nbytes + qz.nbytes + sc.nbytes),
+        "bytes_out": len(packed_bytes),
+    }
+
+
+def convert_gptq_to_native(
+    qweight: Any,
+    qzeros: Any,
+    scales: Any,
+    g_idx: Any = None,
+    *,
+    group_size: int = 128,
+    bits: int = 4,
+    zero_point_offset: int = 1,
+    target: str = "f16",
+) -> dict[str, Any]:
+    """Executable GPTQ 4-bit packed int32 unpacker (with `g_idx`) & native repacker.
+
+    Expects standard GPTQ layout:
+      - `qweight`: `[in_features // 8, out_features]` int32/uint32 (8 x 4-bit)
+      - `qzeros`:  `[num_groups, out_features // 8]` int32/uint32 (8 x 4-bit)
+      - `scales`:  `[num_groups, out_features]` float
+      - `g_idx`:   optional `[in_features]` int32 group index per input channel
+    Returns unpacked FP32 matrix `[out_features, in_features]` and packed `data`.
+    """
+    if int(bits) != 4:
+        raise ValueError(f"GPTQ converter supports bits=4, got {bits}")
+    gs = int(group_size)
+    if gs <= 0:
+        raise ValueError(f"group_size must be positive, got {group_size}")
+    qw = np.asarray(qweight)
+    qz = np.asarray(qzeros)
+    sc = np.asarray(scales, dtype=np.float32)
+    if qw.ndim != 2 or qz.ndim != 2 or sc.ndim != 2:
+        raise ValueError("GPTQ qweight, qzeros, and scales must all be 2D arrays")
+    in_f = int(qw.shape[0]) * 8
+    out_f = int(qw.shape[1])
+    n_groups = int(sc.shape[0])
+    if int(qz.shape[0]) != n_groups or int(qz.shape[1]) * 8 != out_f or int(sc.shape[1]) != out_f:
+        raise ValueError(
+            f"GPTQ shape mismatch: qweight={qw.shape}, qzeros={qz.shape}, scales={sc.shape}"
+        )
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("GPTQ scales contain non-finite values")
+    if g_idx is None:
+        g = np.arange(in_f, dtype=np.int64) // gs
+    else:
+        g = np.asarray(g_idx, dtype=np.int64).ravel()
+        if int(g.size) != in_f:
+            raise ValueError(f"GPTQ g_idx length {g.size} != in_features {in_f}")
+    if int(g.size) > 0 and (int(np.min(g)) < 0 or int(np.max(g)) >= n_groups):
+        raise ValueError(f"GPTQ g_idx out of range [0, {n_groups})")
+    w_u4 = _unpack_int4_words(qw, axis=0, awq_order=False)
+    z_u4 = _unpack_int4_words(qz, axis=1, awq_order=False) + np.float32(zero_point_offset)
+    w_in_out = (w_u4 - z_u4[g]) * sc[g]
+    w_out_in = np.ascontiguousarray(w_in_out.T, dtype=np.float32)
+    packed_bytes, qtype_id, canon_target = _repack_target(w_out_in, target)
+    g_bytes = int(np.asarray(g_idx).nbytes) if g_idx is not None else 0
+    return {
+        "source_format": "gptq",
+        "target": canon_target,
+        "qtype": qtype_id,
+        "shape": (out_f, in_f),
+        "weight_f32": w_out_in,
+        "data": packed_bytes,
+        "bytes_in": int(qw.nbytes + qz.nbytes + sc.nbytes + g_bytes),
+        "bytes_out": len(packed_bytes),
+    }
+
+
+def convert_fp8_block_to_native(
+    w_fp8: Any,
+    weight_scale_inv: Any,
+    *,
+    block_r: int = 128,
+    block_c: int = 128,
+    target: str = "f16",
+) -> dict[str, Any]:
+    """Executable block-scaled `FP8_E4M3FN` unpacker & native repacker.
+
+    Decodes `w_fp8` (`uint8`, `[rows, cols]`) with NaN (`0x7F`/`0xFF`) guarded
+    to `0.0`, multiplies each `(block_r, block_c)` tile by `weight_scale_inv`,
+    and repacks into `target` (`f32`/`f16`/`bf16`/`i2_s`/`nvfp4`/`fp8_e4m3`).
+    """
+    br = int(block_r) if int(block_r) > 0 else 128
+    bc = int(block_c) if int(block_c) > 0 else 128
+    w_u8 = np.asarray(w_fp8, dtype=np.uint8)
+    sc = np.asarray(weight_scale_inv, dtype=np.float32)
+    if w_u8.ndim != 2:
+        raise ValueError(f"FP8 w_fp8 must be 2D [rows, cols], got shape {w_u8.shape}")
+    rows, cols = int(w_u8.shape[0]), int(w_u8.shape[1])
+    if rows <= 0 or cols <= 0:
+        raise ValueError(f"FP8 shape must be positive, got {(rows, cols)}")
+    if not bool(np.all(np.isfinite(sc))):
+        raise ValueError("FP8 weight_scale_inv contains non-finite values")
+    exp_r = (rows + br - 1) // br
+    exp_c = (cols + bc - 1) // bc
+    w_dec = _fp8_e4m3fn_to_f32(w_u8)
+    if sc.ndim == 0 or int(sc.size) == 1:
+        w_f32 = w_dec * np.float32(sc.reshape(-1)[0])
+    elif sc.ndim == 1 and int(sc.size) == rows:
+        w_f32 = w_dec * sc[:, None]
+    elif sc.ndim == 2 and tuple(sc.shape) == (exp_r, exp_c):
+        sc_full = np.repeat(np.repeat(sc, br, axis=0), bc, axis=1)[:rows, :cols]
+        w_f32 = w_dec * sc_full
+    else:
+        raise ValueError(
+            f"FP8 scale shape {sc.shape} incompatible with w_fp8={w_u8.shape} and block=({br}, {bc})"
+        )
+    w_f32 = np.ascontiguousarray(w_f32, dtype=np.float32)
+    if not bool(np.all(np.isfinite(w_f32))):
+        raise ValueError("FP8 dequantization produced non-finite values")
+    packed_bytes, qtype_id, canon_target = _repack_target(w_f32, target)
+    return {
+        "source_format": "fp8_e4m3",
+        "target": canon_target,
+        "qtype": qtype_id,
+        "shape": (rows, cols),
+        "weight_f32": w_f32,
+        "data": packed_bytes,
+        "bytes_in": int(w_u8.nbytes + sc.nbytes),
+        "bytes_out": len(packed_bytes),
+    }
 
 
 def detect_quantized_checkpoint_format(source: Any) -> dict[str, Any]:
@@ -1479,12 +1924,19 @@ __all__ = [
     "assess_safetensors_direct_stream",
     "build_quant_format_bridge_meta",
     "classify_model_family",
+    "convert_awq_to_native",
+    "convert_fp8_block_to_native",
+    "convert_gptq_to_native",
     "detect_quantized_checkpoint_format",
     "is_direct_native_dtype",
     "is_safetensors_direct_stream_eligible",
     "normalize_native_dtype",
+    "pack_i2s_weights",
+    "pack_nvfp4_weights",
     "resolve_native_model_source",
     "resolve_native_qtype",
     "resolve_or_build_tokenizer_json",
     "route_dtype_native",
+    "unpack_i2s_weights",
+    "unpack_nvfp4_weights",
 ]

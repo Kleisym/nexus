@@ -53,6 +53,8 @@ NEXUS_QTYPE_NXQ2_H = 41
 NEXUS_QTYPE_Q2_0 = 42
 NEXUS_QTYPE_NXQ2_E8 = 43
 NEXUS_QTYPE_NXQ_MIX = 44
+NEXUS_QTYPE_I2_S = 45
+NEXUS_QTYPE_NVFP4 = 46
 NEXUS_QTYPE_Q4_0_4X4 = 100
 
 NEXUS_NXQ_OUTLIER_VAL_F32 = 0
@@ -124,6 +126,8 @@ _QUANT_GEOM: dict[int, tuple[int, int]] = {
     NEXUS_QTYPE_NXQ2_H: (32, 10),
     NEXUS_QTYPE_Q2_0: (64, 18),
     NEXUS_QTYPE_NXQ2_E8: (32, 10),
+    NEXUS_QTYPE_I2_S: (128, 36),
+    NEXUS_QTYPE_NVFP4: (16, 9),
     NEXUS_QTYPE_Q4_0_4X4: (32, 18),
 }
 
@@ -5492,6 +5496,102 @@ def _bind_cloud_symbols(lib: ctypes.CDLL) -> None:
             ctypes.c_uint32,
             ctypes.c_uint32,
             ctypes.c_float,
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    # v61.0 OMNIPOTENCE V8 GPU hook exports (6 hooks)
+    _bind_opt(
+        lib,
+        "nexus_cloud_soa_gemm_prefill_v3_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_batch_seq_gqa_attend_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_quest_page_bounds_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_i2s_gemv_m1_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_nvfp4_gemv_m1_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ],
+        ctypes.c_int32,
+    )
+    _bind_opt(
+        lib,
+        "nexus_cloud_fp8_block_gemm_gpu",
+        [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_float),
         ],
         ctypes.c_int32,
@@ -14555,6 +14655,27 @@ class NexusCloudHandle:
             return None
         return make_stream_gpu_hooks_v7(self)
 
+    @property
+    def has_gpu_v8(self) -> bool:
+        """True if `nexus_cloud` exports any v61.0 OMNIPOTENCE V8 hook symbol."""
+        if not self._handle:
+            return False
+        syms = (
+            "nexus_cloud_soa_gemm_prefill_v3_gpu",
+            "nexus_cloud_batch_seq_gqa_attend_gpu",
+            "nexus_cloud_quest_page_bounds_gpu",
+            "nexus_cloud_i2s_gemv_m1_gpu",
+            "nexus_cloud_nvfp4_gemv_m1_gpu",
+            "nexus_cloud_fp8_block_gemm_gpu",
+        )
+        return any(getattr(self._lib, s, None) is not None for s in syms)
+
+    def fill_stream_gpu_hooks_v8(self) -> Optional["NexusStreamGpuHooksV8C"]:
+        """Populate a `NexusStreamGpuHooksV8C` struct bound to this cloud handle."""
+        if not self._handle:
+            return None
+        return make_stream_gpu_hooks_v8(self)
+
     def probe_gpu_bandwidth(self) -> dict[str, Any]:
         """Probe GPU VRAM and PCIe bandwidth via `nexus_cloud_probe_gpu_bandwidth`."""
         if not self._handle:
@@ -22582,6 +22703,148 @@ def make_stream_gpu_hooks_v7(
     return hooks
 
 
+class NexusStreamGpuHooksV8C(ctypes.Structure):
+    """Exact 48 B 64-bit ABI mirror of C `NexusStreamGpuHooksV8` (v61.0 OMNIPOTENCE)."""
+
+    _fields_ = [
+        ("soa_gemm_prefill_v3_gpu", ctypes.c_void_p),
+        ("batch_seq_gqa_attend_gpu", ctypes.c_void_p),
+        ("quest_page_bounds_gpu", ctypes.c_void_p),
+        ("i2s_gemv_m1_gpu", ctypes.c_void_p),
+        ("nvfp4_gemv_m1_gpu", ctypes.c_void_p),
+        ("fp8_block_gemm_gpu", ctypes.c_void_p),
+    ]
+
+
+class NexusStreamGpuStatsV10C(ctypes.Structure):
+    """Exact 744 B ABI mirror of C `NexusStreamGpuStatsV10` (v61.0 OMNIPOTENCE)."""
+
+    _fields_ = [
+        ("v9", NexusStreamGpuStatsV9C),
+        ("batch_step_calls", ctypes.c_uint64),
+        ("batch_step_tokens", ctypes.c_uint64),
+        ("batch_weight_reads_saved", ctypes.c_uint64),
+        ("quest_pages_total", ctypes.c_uint64),
+        ("quest_pages_selected", ctypes.c_uint64),
+        ("grammar_masked_steps", ctypes.c_uint64),
+        ("grammar_masked_tokens_total", ctypes.c_uint64),
+        ("eagle_draft_proposed", ctypes.c_uint64),
+        ("eagle_draft_accepted", ctypes.c_uint64),
+        ("i2s_nvfp4_gemm_calls", ctypes.c_uint64),
+        ("fp8_block_gemm_calls", ctypes.c_uint64),
+        ("opencl_prefill_v3_calls", ctypes.c_uint64),
+    ]
+
+
+NexusStreamGpuHooksV8 = NexusStreamGpuHooksV8C
+NexusStreamGpuStatsV10 = NexusStreamGpuStatsV10C
+
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    assert NexusStreamGpuHooksV8C.soa_gemm_prefill_v3_gpu.offset == 0
+    assert NexusStreamGpuHooksV8C.batch_seq_gqa_attend_gpu.offset == 8
+    assert NexusStreamGpuHooksV8C.quest_page_bounds_gpu.offset == 16
+    assert NexusStreamGpuHooksV8C.i2s_gemv_m1_gpu.offset == 24
+    assert NexusStreamGpuHooksV8C.nvfp4_gemv_m1_gpu.offset == 32
+    assert NexusStreamGpuHooksV8C.fp8_block_gemm_gpu.offset == 40
+    assert ctypes.sizeof(NexusStreamGpuHooksV8C) == 48, "NexusStreamGpuHooksV8C must be 48 B"
+assert NexusStreamGpuStatsV10C.v9.offset == 0, "NexusStreamGpuStatsV10C.v9 must be at offset 0"
+assert NexusStreamGpuStatsV10C.batch_step_calls.offset == 648, "batch_step_calls must be at offset 648"
+assert NexusStreamGpuStatsV10C.opencl_prefill_v3_calls.offset == 736, "opencl_prefill_v3_calls must be at offset 736"
+assert ctypes.sizeof(NexusStreamGpuStatsV10C) == 744, "NexusStreamGpuStatsV10C must be 744 B"
+
+_STREAM_GPU_STATS_V10_EXT_FIELDS: tuple[str, ...] = tuple(
+    name for name, _ctype in NexusStreamGpuStatsV10C._fields_ if name != "v9"
+)
+
+
+def _stream_gpu_stats_v10_to_dict(
+    st: Optional[NexusStreamGpuStatsV10C] = None,
+    *,
+    v9_base: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    if st is None:
+        out: dict[str, Any] = dict(v9_base) if v9_base is not None else _stream_gpu_stats_v9_to_dict(None)
+        for name in _STREAM_GPU_STATS_V10_EXT_FIELDS:
+            out[name] = 0
+        return out
+    out = dict(_stream_gpu_stats_v9_to_dict(st.v9))
+    for name in _STREAM_GPU_STATS_V10_EXT_FIELDS:
+        out[name] = int(getattr(st, name))
+    return out
+
+
+def make_stream_gpu_hooks_v8(
+    cloud_handle_or_lib: Any = None,
+    *,
+    soa_gemm_prefill_v3_gpu: Any = None,
+    batch_seq_gqa_attend_gpu: Any = None,
+    quest_page_bounds_gpu: Any = None,
+    i2s_gemv_m1_gpu: Any = None,
+    nvfp4_gemv_m1_gpu: Any = None,
+    fp8_block_gemm_gpu: Any = None,
+) -> Optional[NexusStreamGpuHooksV8C]:
+    """Build a `NexusStreamGpuHooksV8C` struct from a cloud handle, CDLL, or explicit callbacks."""
+    lib: Any = None
+    owner: Any = None
+    if cloud_handle_or_lib is not None:
+        if hasattr(cloud_handle_or_lib, "_lib"):
+            lib = getattr(cloud_handle_or_lib, "_lib")
+            owner = cloud_handle_or_lib
+        else:
+            lib = cloud_handle_or_lib
+            owner = cloud_handle_or_lib
+    elif all(
+        x is None
+        for x in (
+            soa_gemm_prefill_v3_gpu,
+            batch_seq_gqa_attend_gpu,
+            quest_page_bounds_gpu,
+            i2s_gemv_m1_gpu,
+            nvfp4_gemv_m1_gpu,
+            fp8_block_gemm_gpu,
+        )
+    ):
+        lib = _get_cloud_lib()
+        owner = lib
+
+    def _resolve(override: Any, sym_name: str) -> int:
+        if override is not None:
+            return _fn_ptr_addr(override)
+        if lib is None:
+            return 0
+        sym = getattr(lib, sym_name, None)
+        return _fn_ptr_addr(sym) if sym is not None else 0
+
+    addrs = {
+        "soa_gemm_prefill_v3_gpu": _resolve(soa_gemm_prefill_v3_gpu, "nexus_cloud_soa_gemm_prefill_v3_gpu"),
+        "batch_seq_gqa_attend_gpu": _resolve(batch_seq_gqa_attend_gpu, "nexus_cloud_batch_seq_gqa_attend_gpu"),
+        "quest_page_bounds_gpu": _resolve(quest_page_bounds_gpu, "nexus_cloud_quest_page_bounds_gpu"),
+        "i2s_gemv_m1_gpu": _resolve(i2s_gemv_m1_gpu, "nexus_cloud_i2s_gemv_m1_gpu"),
+        "nvfp4_gemv_m1_gpu": _resolve(nvfp4_gemv_m1_gpu, "nexus_cloud_nvfp4_gemv_m1_gpu"),
+        "fp8_block_gemm_gpu": _resolve(fp8_block_gemm_gpu, "nexus_cloud_fp8_block_gemm_gpu"),
+    }
+    if not any(addrs.values()):
+        return None
+    hooks = NexusStreamGpuHooksV8C(
+        soa_gemm_prefill_v3_gpu=ctypes.c_void_p(addrs["soa_gemm_prefill_v3_gpu"]),
+        batch_seq_gqa_attend_gpu=ctypes.c_void_p(addrs["batch_seq_gqa_attend_gpu"]),
+        quest_page_bounds_gpu=ctypes.c_void_p(addrs["quest_page_bounds_gpu"]),
+        i2s_gemv_m1_gpu=ctypes.c_void_p(addrs["i2s_gemv_m1_gpu"]),
+        nvfp4_gemv_m1_gpu=ctypes.c_void_p(addrs["nvfp4_gemv_m1_gpu"]),
+        fp8_block_gemm_gpu=ctypes.c_void_p(addrs["fp8_block_gemm_gpu"]),
+    )
+    hooks._owner = owner  # type: ignore[attr-defined]
+    hooks._keepalive = (  # type: ignore[attr-defined]
+        soa_gemm_prefill_v3_gpu,
+        batch_seq_gqa_attend_gpu,
+        quest_page_bounds_gpu,
+        i2s_gemv_m1_gpu,
+        nvfp4_gemv_m1_gpu,
+        fp8_block_gemm_gpu,
+    )
+    return hooks
+
+
 class NativeVisionMmproj:
     """Native C++20 multimodal vision projector (`mmproj`) wrapper with CPU/GPU placement."""
 
@@ -22897,6 +23160,7 @@ class NativeStreamingRuntime:
         self._attached_hooks_v5: Optional[NexusStreamGpuHooksV5C] = None
         self._attached_hooks_v6: Optional[NexusStreamGpuHooksV6C] = None
         self._attached_hooks_v7: Optional[NexusStreamGpuHooksV7C] = None
+        self._attached_hooks_v8: Optional[NexusStreamGpuHooksV8C] = None
         self._attached_cloud: Any = None
         self._fn_destroy = _cfunc(lib, "nexus_streaming_runtime_destroy", None, ctypes.c_void_p)
         self._fn_reset = _cfunc(lib, "nexus_streaming_runtime_reset", None, ctypes.c_void_p)
@@ -23376,6 +23640,101 @@ class NativeStreamingRuntime:
                 ctypes.c_float,
             )
             if getattr(lib, "nexus_streaming_runtime_set_tree_spec_config", None) is not None
+            else None
+        )
+        # v61.0 OMNIPOTENCE optional C-ABI bindings (degrade cleanly on older DLLs)
+        self._fn_attach_gpu_v8 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_attach_gpu_v8",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuHooksC),
+                ctypes.POINTER(NexusStreamGpuHooksV2C),
+                ctypes.POINTER(NexusStreamGpuHooksV3C),
+                ctypes.POINTER(NexusStreamGpuHooksV4C),
+                ctypes.POINTER(NexusStreamGpuHooksV5C),
+                ctypes.POINTER(NexusStreamGpuHooksV6C),
+                ctypes.POINTER(NexusStreamGpuHooksV7C),
+                ctypes.POINTER(NexusStreamGpuHooksV8C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_attach_gpu_v8", None) is not None
+            else None
+        )
+        self._fn_get_gpu_stats_v10 = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_get_gpu_stats_v10",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(NexusStreamGpuStatsV10C),
+            )
+            if getattr(lib, "nexus_streaming_runtime_get_gpu_stats_v10", None) is not None
+            else None
+        )
+        self._fn_step_batch = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_step_batch",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_float),
+            )
+            if getattr(lib, "nexus_streaming_runtime_step_batch", None) is not None
+            else None
+        )
+        self._fn_reset_slot = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_reset_slot",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_reset_slot", None) is not None
+            else None
+        )
+        self._fn_set_quest_kv_config = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_set_quest_kv_config",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_set_quest_kv_config", None) is not None
+            else None
+        )
+        self._fn_set_grammar_mask = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_set_grammar_mask",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_uint64),
+                ctypes.c_uint32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_set_grammar_mask", None) is not None
+            else None
+        )
+        self._fn_attach_eagle_head = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_attach_eagle_head",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+            )
+            if getattr(lib, "nexus_streaming_runtime_attach_eagle_head", None) is not None
             else None
         )
 
@@ -24200,6 +24559,232 @@ class NativeStreamingRuntime:
     def get_gpu_stats_v9(self) -> dict[str, Any]:
         """Alias for `gpu_stats_v9()` matching the `get_gpu_stats_v*` naming family."""
         return self.gpu_stats_v9()
+
+    def attach_gpu_v8(
+        self,
+        base_hooks: Optional[NexusStreamGpuHooksC] = None,
+        v2_hooks: Optional[NexusStreamGpuHooksV2C] = None,
+        v3_hooks: Optional[NexusStreamGpuHooksV3C] = None,
+        v4_hooks: Optional[NexusStreamGpuHooksV4C] = None,
+        v5_hooks: Optional[NexusStreamGpuHooksV5C] = None,
+        v6_hooks: Optional[NexusStreamGpuHooksV6C] = None,
+        v7_hooks: Optional[NexusStreamGpuHooksV7C] = None,
+        v8_hooks: Optional[NexusStreamGpuHooksV8C] = None,
+        *,
+        cloud_owner: Any = None,
+    ) -> int:
+        """Attach or detach v61.0 OMNIPOTENCE GPU V8 hooks with V7..V1 fallback."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        eff_v3 = v3_hooks
+        eff_v2 = v2_hooks if v2_hooks is not None else (eff_v3.v2 if eff_v3 is not None else None)
+        eff_base = base_hooks if base_hooks is not None else (eff_v2.base if eff_v2 is not None else None)
+        detaching = all(
+            x is None for x in (eff_base, eff_v2, eff_v3, v4_hooks, v5_hooks, v6_hooks, v7_hooks, v8_hooks)
+        )
+        if self._fn_attach_gpu_v8 is not None:
+            if detaching:
+                rc = int(
+                    self._fn_attach_gpu_v8(
+                        ctypes.c_void_p(self._handle), None, None, None, None, None, None, None, None
+                    )
+                )
+                if rc != 0:
+                    raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v8(detach) failed rc={rc}")
+                self._attached_hooks = None
+                self._attached_hooks_v2 = None
+                self._attached_hooks_v3 = None
+                self._attached_hooks_v4 = None
+                self._attached_hooks_v5 = None
+                self._attached_hooks_v6 = None
+                self._attached_hooks_v7 = None
+                self._attached_hooks_v8 = None
+                self._attached_cloud = None
+                return rc
+            if eff_base is None:
+                raise ValueError("attach_gpu_v8 requires base_hooks (or v2_hooks/v3_hooks with embedded base)")
+            rc = int(
+                self._fn_attach_gpu_v8(
+                    ctypes.c_void_p(self._handle),
+                    ctypes.byref(eff_base),
+                    None if eff_v2 is None else ctypes.byref(eff_v2),
+                    None if eff_v3 is None else ctypes.byref(eff_v3),
+                    None if v4_hooks is None else ctypes.byref(v4_hooks),
+                    None if v5_hooks is None else ctypes.byref(v5_hooks),
+                    None if v6_hooks is None else ctypes.byref(v6_hooks),
+                    None if v7_hooks is None else ctypes.byref(v7_hooks),
+                    None if v8_hooks is None else ctypes.byref(v8_hooks),
+                )
+            )
+            if rc != 0:
+                self._attached_hooks = None
+                self._attached_hooks_v2 = None
+                self._attached_hooks_v3 = None
+                self._attached_hooks_v4 = None
+                self._attached_hooks_v5 = None
+                self._attached_hooks_v6 = None
+                self._attached_hooks_v7 = None
+                self._attached_hooks_v8 = None
+                self._attached_cloud = None
+                raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v8 failed rc={rc}")
+            self._attached_hooks = eff_base
+            self._attached_hooks_v2 = eff_v2
+            self._attached_hooks_v3 = eff_v3
+            self._attached_hooks_v4 = v4_hooks
+            self._attached_hooks_v5 = v5_hooks
+            self._attached_hooks_v6 = v6_hooks
+            self._attached_hooks_v7 = v7_hooks
+            self._attached_hooks_v8 = v8_hooks
+            self._attached_cloud = (
+                cloud_owner
+                if cloud_owner is not None
+                else (
+                    getattr(v8_hooks, "_owner", None)
+                    or getattr(v7_hooks, "_owner", None)
+                    or getattr(v6_hooks, "_owner", None)
+                    or getattr(v5_hooks, "_owner", None)
+                    or getattr(v4_hooks, "_owner", None)
+                    or getattr(eff_v3, "_owner", None)
+                    or getattr(eff_v2, "_owner", None)
+                    or getattr(eff_base, "_owner", None)
+                )
+            )
+            return rc
+        self._attached_hooks_v8 = None
+        return self.attach_gpu_v7(
+            eff_base, eff_v2, eff_v3, v4_hooks, v5_hooks, v6_hooks, v7_hooks, cloud_owner=cloud_owner
+        )
+
+    def gpu_stats_v10(self) -> dict[str, Any]:
+        """Query all v61.0 OMNIPOTENCE GPU V10 telemetry counters with graceful V9..V1 fallback."""
+        if not self._handle:
+            raise RuntimeError("NativeStreamingRuntime is closed")
+        if self._fn_get_gpu_stats_v10 is None:
+            return _stream_gpu_stats_v10_to_dict(None, v9_base=self.gpu_stats_v9())
+        st = NexusStreamGpuStatsV10C()
+        rc = int(self._fn_get_gpu_stats_v10(ctypes.c_void_p(self._handle), ctypes.byref(st)))
+        if rc != 0:
+            raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v10 failed rc={rc}")
+        return _stream_gpu_stats_v10_to_dict(st)
+
+    def get_gpu_stats_v10(self) -> dict[str, Any]:
+        """Alias for `gpu_stats_v10()` matching the `get_gpu_stats_v*` naming family."""
+        return self.gpu_stats_v10()
+
+    def step_batch(
+        self,
+        slot_ids: Sequence[int] | np.ndarray,
+        token_ids: Sequence[int] | np.ndarray,
+        out_logits_bv: np.ndarray,
+    ) -> Optional[int]:
+        """Execute one native continuous-batch step sharing weight reads across B=1..16 slots."""
+        if not self._handle or self._fn_step_batch is None:
+            return None
+        slots = np.ascontiguousarray(slot_ids, dtype=np.uint32).ravel()
+        toks = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+        b = int(slots.size)
+        if b < 1 or b > 16 or int(toks.size) != b:
+            raise ValueError(f"step_batch requires matching slot_ids/token_ids with batch_size in [1, 16], got {b} and {toks.size}")
+        if int(np.max(slots)) >= 16:
+            raise ValueError(f"step_batch slot_ids must be in [0, 15], got max={int(np.max(slots))}")
+        v_dim = int(self._vocab_size or 0)
+        min_out = b * v_dim if v_dim > 0 else b
+        out_arr = _validate_out_buf(out_logits_bv, dtype=np.dtype(np.float32), min_elems=min_out, name="out_logits_bv")
+        rc = int(
+            self._fn_step_batch(
+                ctypes.c_void_p(self._handle),
+                slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+                toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                ctypes.c_uint32(b),
+                out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+        )
+        return rc
+
+    def reset_slot(self, slot_id: int) -> bool:
+        """Reset KV/SSM state for continuous-batch slot `0..15`."""
+        if not self._handle or self._fn_reset_slot is None:
+            return False
+        sid = int(slot_id)
+        if sid < 0 or sid >= 16:
+            raise ValueError(f"slot_id must be in [0, 15], got {slot_id}")
+        return int(self._fn_reset_slot(ctypes.c_void_p(self._handle), ctypes.c_uint32(sid))) == 0
+
+    def set_quest_kv_config(self, enabled: bool, page_size: int = 64, budget_pages: int = 16) -> bool:
+        """Configure native Quest min/max page-bound sparse KV selection."""
+        if not self._handle or self._fn_set_quest_kv_config is None:
+            return False
+        ps = max(1, int(page_size))
+        bp = max(0, int(budget_pages))
+        return int(
+            self._fn_set_quest_kv_config(
+                ctypes.c_void_p(self._handle),
+                ctypes.c_int32(1 if enabled else 0),
+                ctypes.c_uint32(ps),
+                ctypes.c_uint32(bp),
+            )
+        ) == 0
+
+    def set_grammar_mask(
+        self,
+        enabled: bool,
+        allow_bitmask: Optional[Sequence[int] | np.ndarray] = None,
+    ) -> bool:
+        """Configure native grammar FSM logit bitmask (`None` disables or clears)."""
+        if not self._handle or self._fn_set_grammar_mask is None:
+            return False
+        if not enabled or allow_bitmask is None:
+            return int(
+                self._fn_set_grammar_mask(
+                    ctypes.c_void_p(self._handle),
+                    ctypes.c_int32(1 if enabled else 0),
+                    ctypes.POINTER(ctypes.c_uint64)(),
+                    ctypes.c_uint32(0),
+                )
+            ) == 0
+        mask_arr = np.ascontiguousarray(allow_bitmask, dtype=np.uint64).ravel()
+        return int(
+            self._fn_set_grammar_mask(
+                ctypes.c_void_p(self._handle),
+                ctypes.c_int32(1),
+                mask_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+                ctypes.c_uint32(int(mask_arr.size)),
+            )
+        ) == 0
+
+    def attach_eagle_head(
+        self,
+        w_fuse_f32: Optional[Any],
+        w_head_f32: Optional[Any],
+        hidden_dim: int,
+        vocab_size: int,
+    ) -> bool:
+        """Attach or detach (`None`, `None`) a native EAGLE micro-drafter head."""
+        if not self._handle or self._fn_attach_eagle_head is None:
+            return False
+        hd = max(0, int(hidden_dim))
+        vd = max(0, int(vocab_size))
+        if w_fuse_f32 is None or w_head_f32 is None:
+            return int(
+                self._fn_attach_eagle_head(
+                    ctypes.c_void_p(self._handle),
+                    ctypes.POINTER(ctypes.c_float)(),
+                    ctypes.POINTER(ctypes.c_float)(),
+                    ctypes.c_uint32(0),
+                    ctypes.c_uint32(0),
+                )
+            ) == 0
+        wf_ptr, _kwf = _validate_in_f32_buf(w_fuse_f32, min_elems=hd * 2 * hd, name="w_fuse_f32")
+        wh_ptr, _kwh = _validate_in_f32_buf(w_head_f32, min_elems=vd * hd, name="w_head_f32")
+        return int(
+            self._fn_attach_eagle_head(
+                ctypes.c_void_p(self._handle),
+                wf_ptr,
+                wh_ptr,
+                ctypes.c_uint32(hd),
+                ctypes.c_uint32(vd),
+            )
+        ) == 0
 
     def attach_lora(
         self,
@@ -26543,3 +27128,537 @@ def nexus_lora_apply_f32(
             ctypes.c_float(float(scale)),
         )
     )
+
+
+# ---------------------------------------------------------------------------
+# NEXUS v61.0 OMNIPOTENCE: V8/V10 Wrappers, step_batch & Safe Kernel Bindings
+# ---------------------------------------------------------------------------
+def _validate_out_u32_buf(buf: Any, *, min_elems: int, name: str) -> np.ndarray:
+    return _validate_out_buf(buf, dtype=np.dtype(np.uint32), min_elems=min_elems, name=name)
+
+
+def _validate_out_i32_buf(buf: Any, *, min_elems: int, name: str) -> np.ndarray:
+    return _validate_out_buf(buf, dtype=np.dtype(np.int32), min_elems=min_elems, name=name)
+
+
+def sparse_indexer_topk_blocks_f32(
+    q_blk_f32: Any,
+    k_blk_f32: Any,
+    *,
+    top_k: int,
+    block_size: int = 64,
+    out_block_indices: Optional[np.ndarray] = None,
+    out_scores: Optional[np.ndarray] = None,
+) -> tuple[np.ndarray, Optional[np.ndarray]]:
+    """Safe wrapper for `nexus_sparse_indexer_topk_blocks_f32` with exact NumPy fallback."""
+    q = np.ascontiguousarray(q_blk_f32, dtype=np.float32)
+    k = np.ascontiguousarray(k_blk_f32, dtype=np.float32)
+    if q.ndim != 2 or k.ndim != 2 or int(q.shape[1]) != int(k.shape[1]):
+        raise ValueError(f"Expected 2D q/k with matching dim, got {q.shape} and {k.shape}")
+    num_q, dim = int(q.shape[0]), int(q.shape[1])
+    num_blocks = int(k.shape[0])
+    tk = max(1, min(int(top_k), num_blocks)) if num_blocks > 0 else 0
+    if out_block_indices is None:
+        idx_arr = np.full((num_q, max(1, tk)), -1, dtype=np.int32)
+    else:
+        idx_arr = _validate_out_i32_buf(out_block_indices, min_elems=num_q * tk, name="out_block_indices")
+    sc_arr: Optional[np.ndarray] = None
+    if out_scores is not None:
+        sc_arr = _validate_out_buf(out_scores, dtype=np.dtype(np.float32), min_elems=num_q * tk, name="out_scores")
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(
+        lib,
+        "nexus_sparse_indexer_topk_blocks_f32",
+        ctypes.c_int32,
+        f32_p,
+        f32_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int32),
+        f32_p,
+    )
+    if fn is not None and num_q > 0 and num_blocks > 0 and tk > 0:
+        rc = int(
+            fn(
+                q.ctypes.data_as(f32_p),
+                k.ctypes.data_as(f32_p),
+                ctypes.c_uint32(num_q),
+                ctypes.c_uint32(num_blocks),
+                ctypes.c_uint32(dim),
+                ctypes.c_uint32(tk),
+                ctypes.c_uint32(max(1, int(block_size))),
+                idx_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                sc_arr.ctypes.data_as(f32_p) if sc_arr is not None else f32_p(),
+            )
+        )
+        if rc == 0:
+            return idx_arr, sc_arr
+    if num_q > 0 and num_blocks > 0 and tk > 0:
+        scores = q @ k.T
+        for qi in range(num_q):
+            order = np.argsort(-scores[qi], kind="stable")[:tk]
+            idx_arr[qi, :tk] = order.astype(np.int32)
+            if sc_arr is not None:
+                sc_arr[qi, :tk] = scores[qi, order].astype(np.float32)
+    return idx_arr, sc_arr
+
+
+def streaming_runtime_attach_gpu_v8(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    base_hooks: Optional[NexusStreamGpuHooksC] = None,
+    v2_hooks: Optional[NexusStreamGpuHooksV2C] = None,
+    v3_hooks: Optional[NexusStreamGpuHooksV3C] = None,
+    v4_hooks: Optional[NexusStreamGpuHooksV4C] = None,
+    v5_hooks: Optional[NexusStreamGpuHooksV5C] = None,
+    v6_hooks: Optional[NexusStreamGpuHooksV6C] = None,
+    v7_hooks: Optional[NexusStreamGpuHooksV7C] = None,
+    v8_hooks: Optional[NexusStreamGpuHooksV8C] = None,
+    *,
+    cloud_owner: Any = None,
+) -> int:
+    """Thin wrapper over `nexus_streaming_runtime_attach_gpu_v8` with V7..V1 fallback."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.attach_gpu_v8(
+            base_hooks, v2_hooks, v3_hooks, v4_hooks, v5_hooks, v6_hooks, v7_hooks, v8_hooks, cloud_owner=cloud_owner
+        )
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_attach_gpu_v8",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuHooksC),
+        ctypes.POINTER(NexusStreamGpuHooksV2C),
+        ctypes.POINTER(NexusStreamGpuHooksV3C),
+        ctypes.POINTER(NexusStreamGpuHooksV4C),
+        ctypes.POINTER(NexusStreamGpuHooksV5C),
+        ctypes.POINTER(NexusStreamGpuHooksV6C),
+        ctypes.POINTER(NexusStreamGpuHooksV7C),
+        ctypes.POINTER(NexusStreamGpuHooksV8C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return streaming_runtime_attach_gpu_v7(
+            rt, base_hooks, v2_hooks, v3_hooks, v4_hooks, v5_hooks, v6_hooks, v7_hooks, cloud_owner=cloud_owner
+        )
+    eff_v3 = v3_hooks
+    eff_v2 = v2_hooks if v2_hooks is not None else (eff_v3.v2 if eff_v3 is not None else None)
+    eff_base = base_hooks if base_hooks is not None else (eff_v2.base if eff_v2 is not None else None)
+    rc = int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            None if eff_base is None else ctypes.byref(eff_base),
+            None if eff_v2 is None else ctypes.byref(eff_v2),
+            None if eff_v3 is None else ctypes.byref(eff_v3),
+            None if v4_hooks is None else ctypes.byref(v4_hooks),
+            None if v5_hooks is None else ctypes.byref(v5_hooks),
+            None if v6_hooks is None else ctypes.byref(v6_hooks),
+            None if v7_hooks is None else ctypes.byref(v7_hooks),
+            None if v8_hooks is None else ctypes.byref(v8_hooks),
+        )
+    )
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_attach_gpu_v8 failed rc={rc}")
+    return rc
+
+
+def streaming_runtime_get_gpu_stats_v10(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> dict[str, Any]:
+    """Thin wrapper over `nexus_streaming_runtime_get_gpu_stats_v10` with V9 fallback."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.gpu_stats_v10()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_gpu_stats_v10",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(NexusStreamGpuStatsV10C),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return _stream_gpu_stats_v10_to_dict(None, v9_base=streaming_runtime_get_gpu_stats_v9(rt))
+    st = NexusStreamGpuStatsV10C()
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.byref(st)))
+    if rc != 0:
+        raise RuntimeError(f"nexus_streaming_runtime_get_gpu_stats_v10 failed rc={rc}")
+    return _stream_gpu_stats_v10_to_dict(st)
+
+
+def streaming_runtime_step_batch(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    slot_ids: Sequence[int] | np.ndarray,
+    token_ids: Sequence[int] | np.ndarray,
+    out_logits_bv: np.ndarray,
+) -> Optional[int]:
+    """Thin wrapper over `nexus_streaming_runtime_step_batch` (returns None if unavailable)."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.step_batch(slot_ids, token_ids, out_logits_bv)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_step_batch",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_float),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return None
+    slots = np.ascontiguousarray(slot_ids, dtype=np.uint32).ravel()
+    toks = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
+    b = int(slots.size)
+    if b < 1 or b > 16 or int(toks.size) != b or int(np.max(slots)) >= 16:
+        raise ValueError(f"Invalid step_batch slots/tokens: batch_size={b}")
+    out_arr = _validate_out_buf(out_logits_bv, dtype=np.dtype(np.float32), min_elems=b, name="out_logits_bv")
+    return int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            slots.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32)),
+            toks.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.c_uint32(b),
+            out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        )
+    )
+
+
+def streaming_runtime_reset_slot(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    slot_id: int,
+) -> bool:
+    """Thin wrapper over `nexus_streaming_runtime_reset_slot`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.reset_slot(slot_id)
+    lib = _get_core_lib()
+    fn = _cfunc(lib, "nexus_streaming_runtime_reset_slot", ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32)
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return False
+    sid = int(slot_id)
+    if sid < 0 or sid >= 16:
+        raise ValueError(f"slot_id must be in [0, 15], got {slot_id}")
+    return int(fn(ctypes.c_void_p(raw_h), ctypes.c_uint32(sid))) == 0
+
+
+def streaming_runtime_set_quest_kv_config(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    enabled: bool,
+    page_size: int = 64,
+    budget_pages: int = 16,
+) -> bool:
+    """Thin wrapper over `nexus_streaming_runtime_set_quest_kv_config`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.set_quest_kv_config(enabled, page_size, budget_pages)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_set_quest_kv_config",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return False
+    return int(
+        fn(
+            ctypes.c_void_p(raw_h),
+            ctypes.c_int32(1 if enabled else 0),
+            ctypes.c_uint32(max(1, int(page_size))),
+            ctypes.c_uint32(max(0, int(budget_pages))),
+        )
+    ) == 0
+
+
+def streaming_runtime_set_grammar_mask(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    enabled: bool,
+    allow_bitmask: Optional[Sequence[int] | np.ndarray] = None,
+) -> bool:
+    """Thin wrapper over `nexus_streaming_runtime_set_grammar_mask`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.set_grammar_mask(enabled, allow_bitmask)
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_set_grammar_mask",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return False
+    if not enabled or allow_bitmask is None:
+        return int(fn(ctypes.c_void_p(raw_h), ctypes.c_int32(1 if enabled else 0), ctypes.POINTER(ctypes.c_uint64)(), ctypes.c_uint32(0))) == 0
+    arr = np.ascontiguousarray(allow_bitmask, dtype=np.uint64).ravel()
+    return int(fn(ctypes.c_void_p(raw_h), ctypes.c_int32(1), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)), ctypes.c_uint32(int(arr.size)))) == 0
+
+
+def streaming_runtime_attach_eagle_head(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+    w_fuse_f32: Optional[Any],
+    w_head_f32: Optional[Any],
+    hidden_dim: int,
+    vocab_size: int,
+) -> bool:
+    """Thin wrapper over `nexus_streaming_runtime_attach_eagle_head`."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.attach_eagle_head(w_fuse_f32, w_head_f32, hidden_dim, vocab_size)
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_attach_eagle_head",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        f32_p,
+        f32_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        return False
+    if w_fuse_f32 is None or w_head_f32 is None:
+        return int(fn(ctypes.c_void_p(raw_h), f32_p(), f32_p(), ctypes.c_uint32(0), ctypes.c_uint32(0))) == 0
+    hd, vd = max(0, int(hidden_dim)), max(0, int(vocab_size))
+    wf_ptr, _kwf = _validate_in_f32_buf(w_fuse_f32, min_elems=hd * 2 * hd, name="w_fuse_f32")
+    wh_ptr, _kwh = _validate_in_f32_buf(w_head_f32, min_elems=vd * hd, name="w_head_f32")
+    return int(fn(ctypes.c_void_p(raw_h), wf_ptr, wh_ptr, ctypes.c_uint32(hd), ctypes.c_uint32(vd))) == 0
+
+
+def nexus_i2_s_pack(w_f32: Any, rows: int, cols: int, out_i2s: Any) -> Optional[int]:
+    """Safe binding for `nexus_i2_s_pack` (36 B / 128 elems; returns None if unavailable)."""
+    lib = _get_core_lib()
+    fn = _cfunc(lib, "nexus_i2_s_pack", ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+    if fn is None:
+        return None
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % 128) != 0:
+        raise ValueError(f"Invalid I2_S shape: rows={r}, cols={c} (cols must be multiple of 128)")
+    w_ptr, _kw = _validate_in_f32_buf(w_f32, min_elems=r * c, name="w_f32")
+    out_arr = _validate_out_buf(out_i2s, dtype=np.dtype(np.uint8), min_elems=r * (c // 128) * 36, name="out_i2s")
+    return int(fn(w_ptr, ctypes.c_uint32(r), ctypes.c_uint32(c), ctypes.c_void_p(out_arr.ctypes.data)))
+
+
+def nexus_i2_s_dequant_f32(w_i2s: Any, rows: int, cols: int, out_f32: Any) -> Optional[int]:
+    """Safe binding for `nexus_i2_s_dequant_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    fn = _cfunc(lib, "nexus_i2_s_dequant_f32", ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float))
+    if fn is None:
+        return None
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % 128) != 0:
+        raise ValueError(f"Invalid I2_S shape: rows={r}, cols={c}")
+    w_arr = _validate_in_u8_buf(w_i2s, min_bytes=r * (c // 128) * 36, name="w_i2s")
+    out_arr = _validate_out_buf(out_f32, dtype=np.dtype(np.float32), min_elems=r * c, name="out_f32")
+    return int(fn(ctypes.c_void_p(w_arr.ctypes.data), ctypes.c_uint32(r), ctypes.c_uint32(c), out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+
+
+def nexus_i2_s_gemm_f32(w_i2s: Any, rows: int, cols: int, x_f32: Any, y_f32: Any, m: int) -> Optional[int]:
+    """Safe binding for `nexus_i2_s_gemm_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(lib, "nexus_i2_s_gemm_f32", ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, f32_p, f32_p, ctypes.c_uint32)
+    if fn is None:
+        return None
+    r, c, mm = int(rows), int(cols), int(m)
+    if r <= 0 or c <= 0 or mm <= 0 or (c % 128) != 0:
+        raise ValueError(f"Invalid I2_S GEMM shape: rows={r}, cols={c}, m={mm}")
+    w_arr = _validate_in_u8_buf(w_i2s, min_bytes=r * (c // 128) * 36, name="w_i2s")
+    x_ptr, _kx = _validate_in_f32_buf(x_f32, min_elems=mm * c, name="x_f32")
+    y_arr = _validate_out_buf(y_f32, dtype=np.dtype(np.float32), min_elems=mm * r, name="y_f32")
+    return int(fn(ctypes.c_void_p(w_arr.ctypes.data), ctypes.c_uint32(r), ctypes.c_uint32(c), x_ptr, y_arr.ctypes.data_as(f32_p), ctypes.c_uint32(mm)))
+
+
+def nexus_nvfp4_pack(w_f32: Any, rows: int, cols: int, out_nvfp4: Any) -> Optional[int]:
+    """Safe binding for `nexus_nvfp4_pack` (9 B / 16 elems; returns None if unavailable)."""
+    lib = _get_core_lib()
+    fn = _cfunc(lib, "nexus_nvfp4_pack", ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+    if fn is None:
+        return None
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % 16) != 0:
+        raise ValueError(f"Invalid NVFP4 shape: rows={r}, cols={c} (cols must be multiple of 16)")
+    w_ptr, _kw = _validate_in_f32_buf(w_f32, min_elems=r * c, name="w_f32")
+    out_arr = _validate_out_buf(out_nvfp4, dtype=np.dtype(np.uint8), min_elems=r * (c // 16) * 9, name="out_nvfp4")
+    return int(fn(w_ptr, ctypes.c_uint32(r), ctypes.c_uint32(c), ctypes.c_void_p(out_arr.ctypes.data)))
+
+
+def nexus_nvfp4_dequant_f32(w_nvfp4: Any, rows: int, cols: int, out_f32: Any) -> Optional[int]:
+    """Safe binding for `nexus_nvfp4_dequant_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    fn = _cfunc(lib, "nexus_nvfp4_dequant_f32", ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_float))
+    if fn is None:
+        return None
+    r, c = int(rows), int(cols)
+    if r <= 0 or c <= 0 or (c % 16) != 0:
+        raise ValueError(f"Invalid NVFP4 shape: rows={r}, cols={c}")
+    w_arr = _validate_in_u8_buf(w_nvfp4, min_bytes=r * (c // 16) * 9, name="w_nvfp4")
+    out_arr = _validate_out_buf(out_f32, dtype=np.dtype(np.float32), min_elems=r * c, name="out_f32")
+    return int(fn(ctypes.c_void_p(w_arr.ctypes.data), ctypes.c_uint32(r), ctypes.c_uint32(c), out_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+
+
+def nexus_nvfp4_gemm_f32(w_nvfp4: Any, rows: int, cols: int, x_f32: Any, y_f32: Any, m: int) -> Optional[int]:
+    """Safe binding for `nexus_nvfp4_gemm_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(lib, "nexus_nvfp4_gemm_f32", ctypes.c_int32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, f32_p, f32_p, ctypes.c_uint32)
+    if fn is None:
+        return None
+    r, c, mm = int(rows), int(cols), int(m)
+    if r <= 0 or c <= 0 or mm <= 0 or (c % 16) != 0:
+        raise ValueError(f"Invalid NVFP4 GEMM shape: rows={r}, cols={c}, m={mm}")
+    w_arr = _validate_in_u8_buf(w_nvfp4, min_bytes=r * (c // 16) * 9, name="w_nvfp4")
+    x_ptr, _kx = _validate_in_f32_buf(x_f32, min_elems=mm * c, name="x_f32")
+    y_arr = _validate_out_buf(y_f32, dtype=np.dtype(np.float32), min_elems=mm * r, name="y_f32")
+    return int(fn(ctypes.c_void_p(w_arr.ctypes.data), ctypes.c_uint32(r), ctypes.c_uint32(c), x_ptr, y_arr.ctypes.data_as(f32_p), ctypes.c_uint32(mm)))
+
+
+def nexus_fp8_e4m3_block_gemm_f32(
+    w_fp8: Any,
+    w_scales_f32: Any,
+    rows: int,
+    cols: int,
+    block_n: int,
+    block_k: int,
+    x_f32: Any,
+    y_f32: Any,
+    m: int,
+) -> Optional[int]:
+    """Safe binding for `nexus_fp8_e4m3_block_gemm_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(
+        lib,
+        "nexus_fp8_e4m3_block_gemm_f32",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        f32_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        f32_p,
+        f32_p,
+        ctypes.c_uint32,
+    )
+    if fn is None:
+        return None
+    r, c, mm = int(rows), int(cols), int(m)
+    bn = int(block_n) if int(block_n) > 0 else 128
+    bk = int(block_k) if int(block_k) > 0 else 128
+    if r <= 0 or c <= 0 or mm <= 0:
+        raise ValueError(f"Invalid FP8 block GEMM shape: rows={r}, cols={c}, m={mm}")
+    w_arr = _validate_in_u8_buf(w_fp8, min_bytes=r * c, name="w_fp8")
+    n_sc = ((r + bn - 1) // bn) * ((c + bk - 1) // bk)
+    sc_ptr, _ks = _validate_in_f32_buf(w_scales_f32, min_elems=n_sc, name="w_scales_f32")
+    x_ptr, _kx = _validate_in_f32_buf(x_f32, min_elems=mm * c, name="x_f32")
+    y_arr = _validate_out_buf(y_f32, dtype=np.dtype(np.float32), min_elems=mm * r, name="y_f32")
+    return int(
+        fn(
+            ctypes.c_void_p(w_arr.ctypes.data),
+            sc_ptr,
+            ctypes.c_uint32(r),
+            ctypes.c_uint32(c),
+            ctypes.c_uint32(bn),
+            ctypes.c_uint32(bk),
+            x_ptr,
+            y_arr.ctypes.data_as(f32_p),
+            ctypes.c_uint32(mm),
+        )
+    )
+
+
+def nexus_grammar_fsm_mask_logits_f32(
+    logits_f32: np.ndarray,
+    vocab_size: int,
+    num_states: int,
+    current_state: int,
+    state_bitmasks: np.ndarray,
+    words_per_state: int,
+    next_state_table_or_null: Optional[np.ndarray] = None,
+    chosen_token_or_neg1: int = -1,
+    out_next_state: Optional[np.ndarray] = None,
+    out_allowed_count: Optional[np.ndarray] = None,
+) -> Optional[int]:
+    """Safe binding for `nexus_grammar_fsm_mask_logits_f32` (returns None if unavailable)."""
+    lib = _get_core_lib()
+    f32_p = ctypes.POINTER(ctypes.c_float)
+    fn = _cfunc(
+        lib,
+        "nexus_grammar_fsm_mask_logits_f32",
+        ctypes.c_int32,
+        f32_p,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    if fn is None:
+        return None
+    vsz, ns, cur, wps = int(vocab_size), int(num_states), int(current_state), int(words_per_state)
+    if vsz <= 0 or ns <= 0 or wps <= 0:
+        raise ValueError(f"Invalid grammar FSM dims: vocab_size={vsz}, num_states={ns}, words_per_state={wps}")
+    if cur < 0 or cur >= ns:
+        raise ValueError(f"current_state out of range [0, {ns}): {cur}")
+    if chosen_token_or_neg1 < -1 or chosen_token_or_neg1 >= vsz:
+        raise ValueError(f"chosen_token_or_neg1 out of range [-1, {vsz}): {chosen_token_or_neg1}")
+    l_arr = _validate_out_buf(logits_f32, dtype=np.dtype(np.float32), min_elems=vsz, name="logits_f32")
+    bm = np.ascontiguousarray(state_bitmasks, dtype=np.uint64)
+    if int(bm.size) < ns * wps:
+        raise ValueError(f"state_bitmasks has {bm.size} u64 words, need {ns * wps}")
+    ns_arr: Optional[np.ndarray] = None
+    if next_state_table_or_null is not None:
+        ns_arr = np.ascontiguousarray(next_state_table_or_null, dtype=np.int32)
+        if int(ns_arr.size) < ns * vsz:
+            raise ValueError(f"next_state_table has {ns_arr.size} int32 entries, need {ns * vsz}")
+        ns_tbl = ns_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    else:
+        ns_tbl = ctypes.POINTER(ctypes.c_int32)()
+    out_ns_arr: Optional[np.ndarray] = None
+    if out_next_state is not None:
+        out_ns_arr = _validate_out_i32_buf(out_next_state, min_elems=1, name="out_next_state")
+        out_ns_p = out_ns_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+    else:
+        out_ns_p = ctypes.POINTER(ctypes.c_int32)()
+    out_ac_arr: Optional[np.ndarray] = None
+    if out_allowed_count is not None:
+        out_ac_arr = _validate_out_u32_buf(out_allowed_count, min_elems=1, name="out_allowed_count")
+        out_ac_p = out_ac_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+    else:
+        out_ac_p = ctypes.POINTER(ctypes.c_uint32)()
+    rc = int(
+        fn(
+            l_arr.ctypes.data_as(f32_p),
+            ctypes.c_uint32(vsz),
+            ctypes.c_uint32(ns),
+            ctypes.c_uint32(cur),
+            bm.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64)),
+            ctypes.c_uint32(wps),
+            ns_tbl,
+            ctypes.c_int32(int(chosen_token_or_neg1)),
+            out_ns_p,
+            out_ac_p,
+        )
+    )
+    del ns_arr, out_ns_arr, out_ac_arr, bm
+    return rc
