@@ -7362,13 +7362,41 @@ NEXUS_API int32_t nexus_zexp_compact_decode_bf16(
 // ============================================================================
 // Direct ZEXP-COMPACT (exp_codec=3, sm_codec=0) Fused Page Attention (0 32KiB tl_dec!)
 // ============================================================================
-NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
-    const uint8_t* payload, uint64_t payload_bytes,
-    const float* q_scaled_f32, const int64_t* q_positions_or_null,
-    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
-    uint32_t page_tokens, uint64_t start_tok, uint32_t head_dim, int32_t causal,
-    double* io_m, double* io_l, float* io_o
-) {
+// Pack args by pointer to avoid the LLVM/AppleClang arm64-apple-darwin tail-call bug
+// where widening stacked uint32_t start_tok to uint64_t omits zeroing the upper 32 bits
+// packed with head_dim at [sp+4].
+struct ZxcAttendPageArgs {
+    const uint8_t* payload;
+    uint64_t payload_bytes;
+    const float* q_scaled_f32;
+    const int64_t* q_positions_or_null;
+    uint32_t num_q_heads;
+    uint32_t num_kv_heads;
+    uint32_t num_q_tokens;
+    uint32_t page_tokens;
+    uint64_t start_tok;
+    uint32_t head_dim;
+    int32_t causal;
+    double* io_m;
+    double* io_l;
+    float* io_o;
+};
+
+static int32_t zxc_attend_page_bf16_f32_impl(const ZxcAttendPageArgs& args) {
+    const uint8_t* const payload = args.payload;
+    const uint64_t payload_bytes = args.payload_bytes;
+    const float* const q_scaled_f32 = args.q_scaled_f32;
+    const int64_t* const q_positions_or_null = args.q_positions_or_null;
+    const uint32_t num_q_heads = args.num_q_heads;
+    const uint32_t num_kv_heads = args.num_kv_heads;
+    const uint32_t num_q_tokens = args.num_q_tokens;
+    const uint32_t page_tokens = args.page_tokens;
+    const uint64_t start_tok = args.start_tok;
+    const uint32_t head_dim = args.head_dim;
+    const int32_t causal = args.causal;
+    double* const io_m = args.io_m;
+    double* const io_l = args.io_l;
+    float* const io_o = args.io_o;
     if (!payload || !q_scaled_f32 || !io_m || !io_l || !io_o) return -1;
     if (start_tok > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - static_cast<uint64_t>(page_tokens)) {
         return -1;
@@ -7743,6 +7771,21 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
     return (exp_ptr == exp_end) ? 0 : -2;
 }
 
+NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32_u64(
+    const uint8_t* payload, uint64_t payload_bytes,
+    const float* q_scaled_f32, const int64_t* q_positions_or_null,
+    uint32_t num_q_heads, uint32_t num_kv_heads, uint32_t num_q_tokens,
+    uint32_t page_tokens, uint64_t start_tok, uint32_t head_dim, int32_t causal,
+    double* io_m, double* io_l, float* io_o
+) {
+    const ZxcAttendPageArgs args{
+        payload, payload_bytes, q_scaled_f32, q_positions_or_null,
+        num_q_heads, num_kv_heads, num_q_tokens, page_tokens,
+        start_tok, head_dim, causal, io_m, io_l, io_o
+    };
+    return zxc_attend_page_bf16_f32_impl(args);
+}
+
 NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32(
     const uint8_t* payload, uint64_t payload_bytes,
     const float* q_scaled_f32, const int64_t* q_positions_or_null,
@@ -7750,11 +7793,12 @@ NEXUS_API int32_t nexus_zexp_compact_attend_page_bf16_f32(
     uint32_t page_tokens, uint32_t start_tok, uint32_t head_dim, int32_t causal,
     double* io_m, double* io_l, float* io_o
 ) {
-    return nexus_zexp_compact_attend_page_bf16_f32_u64(
+    const ZxcAttendPageArgs args{
         payload, payload_bytes, q_scaled_f32, q_positions_or_null,
-        num_q_heads, num_kv_heads, num_q_tokens,
-        page_tokens, static_cast<uint64_t>(start_tok), head_dim, causal,
-        io_m, io_l, io_o);
+        num_q_heads, num_kv_heads, num_q_tokens, page_tokens,
+        static_cast<uint64_t>(start_tok), head_dim, causal, io_m, io_l, io_o
+    };
+    return zxc_attend_page_bf16_f32_impl(args);
 }
 
 // Fast base-2 exp helpers (max rel error < 2e-7, exact 2^0 = 1.0, flushes < -126 to 0).
