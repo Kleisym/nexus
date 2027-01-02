@@ -742,11 +742,11 @@ static int32_t mtl_deltanet_chunk_wy(void* r, uint64_t d_q, uint64_t d_k, uint64
     auto ik = c->f32_bufs.find(d_k);
     auto iv = c->f32_bufs.find(d_v);
     auto ib = c->f32_bufs.find(d_beta);
-    auto id = c->f32_bufs.find(d_decay);
+    auto idec = c->f32_bufs.find(d_decay);
     auto is = c->f32_bufs.find(d_state_io);
     auto io = c->f32_bufs.find(d_out);
     if (!c->ready || !c->p_deltanet_wy || iq == c->f32_bufs.end() || ik == c->f32_bufs.end() ||
-        iv == c->f32_bufs.end() || ib == c->f32_bufs.end() || id == c->f32_bufs.end() ||
+        iv == c->f32_bufs.end() || ib == c->f32_bufs.end() || idec == c->f32_bufs.end() ||
         is == c->f32_bufs.end() || io == c->f32_bufs.end()) {
         set_err(e, ec, "Metal deltanet_chunk_wy: pipeline or buffer missing");
         return 0;
@@ -760,7 +760,7 @@ static int32_t mtl_deltanet_chunk_wy(void* r, uint64_t d_q, uint64_t d_k, uint64
         [enc setBuffer:ik->second.buf offset:0 atIndex:1];
         [enc setBuffer:iv->second.buf offset:0 atIndex:2];
         [enc setBuffer:ib->second.buf offset:0 atIndex:3];
-        [enc setBuffer:id->second.buf offset:0 atIndex:4];
+        [enc setBuffer:idec->second.buf offset:0 atIndex:4];
         [enc setBuffer:is->second.buf offset:0 atIndex:5];
         [enc setBuffer:io->second.buf offset:0 atIndex:6];
         [enc setBytes:&pc length:sizeof(pc) atIndex:7];
