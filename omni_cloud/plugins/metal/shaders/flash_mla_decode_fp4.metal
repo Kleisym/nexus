@@ -47,6 +47,7 @@ kernel void flash_mla_decode_fp4(device const float* q_nope       [[buffer(0)]],
                                  constant MlaFp4Params& pc        [[buffer(8)]],
                                  uint2 tg_id                      [[threadgroup_position_in_grid]],
                                  uint tid                         [[thread_index_in_threadgroup]]) {
+    threadgroup float s_red[64];
     uint h = tg_id.x;
     uint m = tg_id.y;
     if (h >= pc.n_heads || m >= pc.M || pc.page_size == 0u ||
@@ -71,7 +72,6 @@ kernel void flash_mla_decode_fp4(device const float* q_nope       [[buffer(0)]],
     uint mask = has_tm ? tree_mask[m] : 0u;
     uint mask_base = (seq_len > pc.M) ? (seq_len - pc.M) : 0u;
 
-    threadgroup float s_red[64];
     float m_cur = -3.402823466e+38f;
     float l_cur = 0.0f;
     bool first = true;
@@ -94,7 +94,7 @@ kernel void flash_mla_decode_fp4(device const float* q_nope       [[buffer(0)]],
         for (uint d = tid; d < pc.d_latent; d += 64u) {
             uint blk = d >> 5u;
             uint e = d & 31u;
-            device const uint8_t* bp = rp + ulong(blk) * 17ul;
+            device const uint8_t* bp = rp + ulong(blk) * 17u;
             float sc = ue8m0_to_f32(bp[0]);
             uint8_t qb = bp[1u + (e >> 1u)];
             uint nib = ((e & 1u) != 0u) ? (uint(qb) >> 4u) : (uint(qb) & 0x0Fu);
@@ -131,7 +131,7 @@ kernel void flash_mla_decode_fp4(device const float* q_nope       [[buffer(0)]],
             if (d < pc.d_latent) {
                 uint blk = d >> 5u;
                 uint e = d & 31u;
-                device const uint8_t* bp = rp + ulong(blk) * 17ul;
+                device const uint8_t* bp = rp + ulong(blk) * 17u;
                 float sc = ue8m0_to_f32(bp[0]);
                 uint8_t qb = bp[1u + (e >> 1u)];
                 uint nib = ((e & 1u) != 0u) ? (uint(qb) >> 4u) : (uint(qb) & 0x0Fu);

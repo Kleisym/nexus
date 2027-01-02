@@ -21,6 +21,7 @@ import ctypes
 import functools
 import hashlib
 import hmac
+import importlib.util
 import ipaddress
 import json
 import math
@@ -37,7 +38,7 @@ import time
 import zlib
 from dataclasses import asdict, dataclass
 from multiprocessing import shared_memory
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
@@ -4216,10 +4217,27 @@ DEFAULT_PD_MAX_INFLIGHT_CHUNKS = 4
 DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES = 256 * 1024
 DEFAULT_PD_MAX_QUEUE_BYTES = 64 * 1024 * 1024
 DEFAULT_PD_MAX_META_BYTES = 64 * 1024
+DEFAULT_PD_MAX_CONCURRENT_CONNECTIONS = 32
+DEFAULT_PD_RING_CAPACITY_BYTES = 16 * 1024 * 1024
+DEFAULT_PD_MAX_RING_CAPACITY_BYTES = 256 * 1024 * 1024
+
+# 32-byte SHM ring super-header: magic(4s), version(u16), reserved(u16),
+# capacity(u64), head(u64), tail(u64).
+_NXPD_RING_MAGIC = b"NXR0"
+_NXPD_RING_HDR = struct.Struct("<4sHHQQQ")
+assert _NXPD_RING_HDR.size == 32, f"Expected 32-byte NXR0 ring header, got {_NXPD_RING_HDR.size}"
+
+# 40-byte SHM ring slot header: magic(4s), kind(u16), flags(u16), meta_len(u32),
+# seq(u64), payload_len(u64), page_count(u32), page_size(u32), payload_crc32(u32).
+_NXPD_RING_SLOT_MAGIC = b"NXRS"
+_NXPD_RING_SLOT_HDR = struct.Struct("<4sHHIQQIII")
+assert _NXPD_RING_SLOT_HDR.size == 40, f"Expected 40-byte NXRS slot header, got {_NXPD_RING_SLOT_HDR.size}"
+_RING_KIND_DATA = 1
+_RING_KIND_WRAP_PAD = 2
 
 _PD_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PD_VALID_ROLES = frozenset(("prefill", "decode"))
-_PD_VALID_TRANSPORTS = frozenset(("shm", "tcp"))
+_PD_VALID_TRANSPORTS = frozenset(("shm", "shm_ring", "tcp", "rdma"))
 _PD_MAX_U32 = 0xFFFFFFFF
 _PD_MAX_I32 = 0x7FFFFFFF
 _PD_MAX_U64 = 0xFFFFFFFFFFFFFFFF
@@ -4239,6 +4257,541 @@ class PDBackpressureError(PDTransferError):
 
 class PDValidationError(ValueError):
     """Raised on invalid P/D identifiers, paths, hosts, page counts, sizes, or TLS policy."""
+
+
+class RdmaTransportUnavailableError(PDTransferError):
+    """Raised when RDMA transport is requested without a registered UCX/NIXL provider."""
+
+
+@runtime_checkable
+class PDTransportBackend(Protocol):
+    """Pluggable transport backend protocol for disaggregated P/D KV page transfer."""
+
+    name: str
+
+    def send_pages(
+        self,
+        pages: Sequence[bytes | bytearray | memoryview | np.ndarray],
+        *,
+        request_id: str,
+        page_ids: Sequence[int] | None = None,
+        layer_id: int = 0,
+    ) -> dict[str, Any]: ...
+
+    def recv_pages(
+        self,
+        *,
+        request_id: str | None = None,
+        release_view: bool = False,
+    ) -> tuple[dict[str, Any], list[memoryview]]: ...
+
+    def close(self) -> None: ...
+
+
+_RDMA_PROVIDER_LOCK = threading.Lock()
+_RDMA_PROVIDER: dict[str, Any] | None = None
+
+
+def register_rdma_provider(name: str, backend: PDTransportBackend) -> None:
+    """Explicitly register a real external UCX/NIXL RDMA transport provider."""
+    clean_name = _validate_pd_identifier(name, "rdma_provider")
+    if not isinstance(backend, PDTransportBackend):
+        raise PDValidationError(
+            f"RDMA provider backend must implement PDTransportBackend, got {type(backend).__name__}"
+        )
+    with _RDMA_PROVIDER_LOCK:
+        global _RDMA_PROVIDER
+        _RDMA_PROVIDER = {"name": clean_name, "backend": backend}
+
+
+def unregister_rdma_provider() -> None:
+    """Remove any registered external RDMA provider (restoring default unavailable state)."""
+    with _RDMA_PROVIDER_LOCK:
+        global _RDMA_PROVIDER
+        _RDMA_PROVIDER = None
+
+
+def probe_rdma_transport() -> dict[str, Any]:
+    """Honestly probe whether a real external UCX/NIXL RDMA transport provider is active.
+
+    Always reports ``rdma_available: False`` unless a real external provider was
+    explicitly registered via ``register_rdma_provider(...)``.
+    """
+    with _RDMA_PROVIDER_LOCK:
+        provider = dict(_RDMA_PROVIDER) if _RDMA_PROVIDER is not None else None
+    available = provider is not None
+    provider_name = str(provider["name"]) if provider is not None else None
+    ucx_present = importlib.util.find_spec("ucp") is not None
+    nixl_present = importlib.util.find_spec("nixl") is not None
+    return {
+        "rdma_available": available,
+        "provider": provider_name,
+        "ucx_module_present": bool(ucx_present),
+        "nixl_module_present": bool(nixl_present),
+        "supported_transports": ("shm", "shm_ring", "tcp") + (("rdma",) if available else ()),
+        "reason": (
+            f"External RDMA provider registered: {provider_name}"
+            if available
+            else "No external UCX/NIXL RDMA provider registered; use transport='shm_ring', 'shm', or 'tcp'"
+        ),
+    }
+
+
+def _align8(n: int) -> int:
+    return (n + 7) & ~7
+
+
+class ShmRingPDTransport:
+    """Zero-copy shared-memory ring buffer transport implementing ``PDTransportBackend``.
+
+    Uses monotonic 64-bit ``head``/``tail`` cursors, wrap-around skip sentinels
+    so every frame payload is contiguous for zero-copy ``memoryview`` slicing,
+    per-payload and per-page CRC32 verification, bounded capacity checks, and
+    clean unlink teardown.
+    """
+
+    def __init__(
+        self,
+        shm_name: str | None = None,
+        *,
+        capacity_bytes: int = DEFAULT_PD_RING_CAPACITY_BYTES,
+        create: bool = True,
+        unlink_on_close: bool | None = None,
+        max_pages: int = DEFAULT_PD_MAX_PAGES,
+        max_page_bytes: int = DEFAULT_PD_MAX_PAGE_BYTES,
+        max_meta_bytes: int = DEFAULT_PD_MAX_META_BYTES,
+        max_ring_bytes: int = DEFAULT_PD_MAX_RING_CAPACITY_BYTES,
+    ) -> None:
+        if not _is_strict_int(capacity_bytes) or capacity_bytes < 128 or capacity_bytes > max_ring_bytes:
+            raise PDValidationError(
+                f"capacity_bytes ({capacity_bytes}) must be in [128, {max_ring_bytes}]"
+            )
+        if not _is_strict_int(max_pages) or max_pages <= 0:
+            raise PDValidationError(f"max_pages must be positive int, got {max_pages!r}")
+        if not _is_strict_int(max_page_bytes) or max_page_bytes <= 0:
+            raise PDValidationError(f"max_page_bytes must be positive int, got {max_page_bytes!r}")
+        if not _is_strict_int(max_meta_bytes) or max_meta_bytes <= 0:
+            raise PDValidationError(f"max_meta_bytes must be positive int, got {max_meta_bytes!r}")
+
+        self.name = "shm_ring"
+        self.shm_name = (
+            _validate_pd_identifier(shm_name, "shm_name")
+            if shm_name is not None
+            else f"nxpdr_{secrets.token_hex(8)}"
+        )
+        self.capacity_bytes = int(capacity_bytes)
+        self.max_pages = int(max_pages)
+        self.max_page_bytes = int(max_page_bytes)
+        self.max_meta_bytes = int(max_meta_bytes)
+        self._owner = bool(create)
+        self._unlink_on_close = self._owner if unlink_on_close is None else bool(unlink_on_close)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._seq = 1
+        self._wraps = 0
+        self._integrity_errors = 0
+        self._overflow_rejections = 0
+        self._inflight_tails: dict[int, tuple[int, list[memoryview]]] = {}
+        self._next_view_token = 1
+
+        if create:
+            total_size = _NXPD_RING_HDR.size + self.capacity_bytes
+            self._shm = shared_memory.SharedMemory(name=self.shm_name, create=True, size=total_size)
+            buf = self._shm.buf
+            assert buf is not None
+            buf[0 : _NXPD_RING_HDR.size] = _NXPD_RING_HDR.pack(
+                _NXPD_RING_MAGIC, 1, 0, self.capacity_bytes, 0, 0
+            )
+        else:
+            self._shm = shared_memory.SharedMemory(name=self.shm_name, create=False)
+            buf = self._shm.buf
+            if buf is None or len(buf) < _NXPD_RING_HDR.size:
+                self._shm.close()
+                raise PDValidationError("SHM ring buffer truncated before super-header")
+            magic, ver, _res, cap, head, tail = _NXPD_RING_HDR.unpack(bytes(buf[0 : _NXPD_RING_HDR.size]))
+            if magic != _NXPD_RING_MAGIC or ver != 1:
+                self._shm.close()
+                raise PDValidationError(f"Invalid SHM ring header magic={magic!r} version={ver}")
+            if cap < 128 or len(buf) < _NXPD_RING_HDR.size + cap or head < tail or (head - tail) > cap:
+                self._shm.close()
+                raise PDValidationError("Corrupt SHM ring header capacity/cursor state")
+            self.capacity_bytes = int(cap)
+
+    def _read_hdr(self) -> tuple[int, int, int]:
+        buf = self._shm.buf
+        if buf is None or len(buf) < _NXPD_RING_HDR.size:
+            raise PDValidationError("SHM ring buffer closed or truncated")
+        magic, ver, _res, cap, head, tail = _NXPD_RING_HDR.unpack(bytes(buf[0 : _NXPD_RING_HDR.size]))
+        if magic != _NXPD_RING_MAGIC or ver != 1:
+            raise PDValidationError(f"Corrupt SHM ring super-header: magic={magic!r} ver={ver}")
+        if cap != self.capacity_bytes or head < tail or (head - tail) > cap:
+            raise PDValidationError(
+                f"Corrupt SHM ring cursors: cap={cap} expected={self.capacity_bytes} head={head} tail={tail}"
+            )
+        return int(cap), int(head), int(tail)
+
+    def _write_head(self, head: int) -> None:
+        buf = self._shm.buf
+        assert buf is not None
+        struct.pack_into("<Q", buf, 16, int(head) & _PD_MAX_U64)
+
+    def _write_tail(self, tail: int) -> None:
+        buf = self._shm.buf
+        assert buf is not None
+        struct.pack_into("<Q", buf, 24, int(tail) & _PD_MAX_U64)
+
+    def send_pages(
+        self,
+        pages: Sequence[bytes | bytearray | memoryview | np.ndarray],
+        *,
+        request_id: str,
+        page_ids: Sequence[int] | None = None,
+        layer_id: int = 0,
+    ) -> dict[str, Any]:
+        req_id = _validate_pd_identifier(request_id, "request_id")
+        if not _is_strict_int(layer_id) or layer_id < 0:
+            raise PDValidationError(f"layer_id must be non-negative int, got {layer_id!r}")
+        if self._closed:
+            raise PDTransferError("ShmRingPDTransport is closed")
+
+        norm_pages, ids_t, page_size, total_bytes, page_crcs, payload_crc = _normalize_pd_pages(
+            pages,
+            page_ids=page_ids,
+            max_pages=self.max_pages,
+            max_page_bytes=self.max_page_bytes,
+            max_transfer_bytes=self.capacity_bytes,
+        )
+        meta_bytes = json.dumps(
+            {
+                "request_id": req_id,
+                "layer_id": int(layer_id),
+                "page_ids": list(ids_t),
+                "page_crc32s": list(page_crcs),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        if len(meta_bytes) > self.max_meta_bytes:
+            raise PDValidationError(f"SHM ring metadata ({len(meta_bytes)}) exceeds {self.max_meta_bytes}")
+
+        hdr_sz = _NXPD_RING_SLOT_HDR.size
+        meta_pad_end = _align8(hdr_sz + len(meta_bytes))
+        slot_bytes = _align8(meta_pad_end + total_bytes)
+        if slot_bytes > self.capacity_bytes:
+            with self._lock:
+                self._overflow_rejections += 1
+            raise PDBackpressureError(
+                f"SHM ring slot ({slot_bytes} B) exceeds ring capacity ({self.capacity_bytes} B)"
+            )
+
+        with self._lock:
+            if self._closed:
+                raise PDTransferError("ShmRingPDTransport is closed")
+            cap, head, tail = self._read_hdr()
+            free_bytes = cap - (head - tail)
+            write_pos = head % cap
+            tail_space = cap - write_pos
+            need_wrap = tail_space < slot_bytes
+            total_needed = (tail_space + slot_bytes) if need_wrap else slot_bytes
+            if free_bytes < total_needed:
+                self._overflow_rejections += 1
+                raise PDBackpressureError(
+                    f"SHM ring overflow: need {total_needed} B (wrap={need_wrap}), free={free_bytes} B"
+                )
+            buf = self._shm.buf
+            assert buf is not None
+            data_base = _NXPD_RING_HDR.size
+            if need_wrap:
+                if tail_space >= hdr_sz:
+                    buf[data_base + write_pos : data_base + write_pos + hdr_sz] = _NXPD_RING_SLOT_HDR.pack(
+                        _NXPD_RING_SLOT_MAGIC,
+                        _RING_KIND_WRAP_PAD,
+                        0,
+                        0,
+                        0,
+                        tail_space - hdr_sz,
+                        0,
+                        0,
+                        0,
+                    )
+                head += tail_space
+                write_pos = 0
+                self._wraps += 1
+
+            seq = self._seq
+            self._seq += 1
+            slot_off = data_base + write_pos
+            buf[slot_off : slot_off + hdr_sz] = _NXPD_RING_SLOT_HDR.pack(
+                _NXPD_RING_SLOT_MAGIC,
+                _RING_KIND_DATA,
+                0,
+                len(meta_bytes),
+                seq & _PD_MAX_U64,
+                total_bytes & _PD_MAX_U64,
+                len(norm_pages),
+                page_size,
+                payload_crc,
+            )
+            m_start = slot_off + hdr_sz
+            buf[m_start : m_start + len(meta_bytes)] = meta_bytes
+            payload_off = slot_off + meta_pad_end
+            # Write directly into shared memory ring slice (zero intermediate payload concat copy).
+            p_cur = payload_off
+            for pg in norm_pages:
+                buf[p_cur : p_cur + page_size] = pg
+                p_cur += page_size
+            new_head = head + slot_bytes
+            self._write_head(new_head)
+
+        return {
+            "request_id": req_id,
+            "layer_id": int(layer_id),
+            "page_ids": ids_t,
+            "page_count": len(norm_pages),
+            "page_size_bytes": page_size,
+            "total_bytes": total_bytes,
+            "slot_bytes": slot_bytes,
+            "payload_offset": payload_off,
+            "payload_crc32": payload_crc,
+            "page_crc32s": page_crcs,
+            "chunks_transferred": 1,
+            "seq": seq,
+            "wrapped": need_wrap,
+            "shm_name": self.shm_name,
+            "zero_copy": True,
+        }
+
+    def recv_pages(
+        self,
+        *,
+        request_id: str | None = None,
+        release_view: bool = False,
+    ) -> tuple[dict[str, Any], list[memoryview]]:
+        """Read next frame from the ring as zero-copy ``memoryview`` slices into ``shm.buf``."""
+        if request_id is not None:
+            _validate_pd_identifier(request_id, "request_id")
+        if self._closed:
+            raise PDTransferError("ShmRingPDTransport is closed")
+
+        hdr_sz = _NXPD_RING_SLOT_HDR.size
+        with self._lock:
+            if self._closed:
+                raise PDTransferError("ShmRingPDTransport is closed")
+            cap, head, tail = self._read_hdr()
+            buf = self._shm.buf
+            assert buf is not None
+            data_base = _NXPD_RING_HDR.size
+
+            # Advance past any wrap padding sentinel(s).
+            while tail < head:
+                read_pos = tail % cap
+                tail_space = cap - read_pos
+                if tail_space < hdr_sz:
+                    if head - tail < tail_space:
+                        raise PDValidationError("Truncated SHM ring wrap gap")
+                    tail += tail_space
+                    self._write_tail(tail)
+                    continue
+                slot_off = data_base + read_pos
+                magic, kind, _flags, meta_len, seq, payload_len, page_count, page_size, payload_crc = (
+                    _NXPD_RING_SLOT_HDR.unpack(bytes(buf[slot_off : slot_off + hdr_sz]))
+                )
+                if magic != _NXPD_RING_SLOT_MAGIC:
+                    self._integrity_errors += 1
+                    raise PDIntegrityError(f"Invalid SHM ring slot magic: {magic!r}")
+                if kind == _RING_KIND_WRAP_PAD:
+                    skip_len = hdr_sz + int(payload_len)
+                    if skip_len <= 0 or skip_len > tail_space or skip_len > (head - tail):
+                        raise PDValidationError("Corrupt SHM ring wrap padding length")
+                    tail += skip_len
+                    self._write_tail(tail)
+                    continue
+                if kind != _RING_KIND_DATA:
+                    raise PDValidationError(f"Unknown SHM ring slot kind: {kind}")
+                break
+            else:
+                raise PDTransferError("SHM ring buffer is empty")
+
+            read_pos = tail % cap
+            tail_space = cap - read_pos
+            if meta_len <= 0 or meta_len > self.max_meta_bytes:
+                raise PDValidationError(f"Invalid SHM ring meta_len: {meta_len}")
+            if page_count <= 0 or page_count > self.max_pages:
+                raise PDValidationError(f"Invalid SHM ring page_count: {page_count}")
+            if page_size <= 0 or page_size > self.max_page_bytes:
+                raise PDValidationError(f"Invalid SHM ring page_size: {page_size}")
+            if payload_len != int(page_count) * int(page_size):
+                raise PDValidationError("SHM ring payload_len != page_count * page_size")
+            meta_pad_end = _align8(hdr_sz + int(meta_len))
+            slot_bytes = _align8(meta_pad_end + int(payload_len))
+            if slot_bytes > tail_space or slot_bytes > (head - tail):
+                raise PDValidationError("SHM ring slot overflows ring bounds")
+
+            slot_off = data_base + read_pos
+            meta_raw = bytes(buf[slot_off + hdr_sz : slot_off + hdr_sz + int(meta_len)])
+            meta = json.loads(meta_raw.decode("utf-8"))
+            if not isinstance(meta, dict):
+                raise PDValidationError("SHM ring metadata must be a JSON object")
+            got_req_id = _validate_pd_identifier(str(meta["request_id"]), "request_id")
+            if request_id is not None and got_req_id != request_id:
+                raise PDValidationError(
+                    f"SHM ring request_id mismatch: got {got_req_id!r}, expected {request_id!r}"
+                )
+            page_ids_raw = meta.get("page_ids")
+            page_crcs_raw = meta.get("page_crc32s")
+            if not isinstance(page_ids_raw, list) or len(page_ids_raw) != int(page_count):
+                raise PDValidationError("SHM ring page_ids length mismatch")
+            if not isinstance(page_crcs_raw, list) or len(page_crcs_raw) != int(page_count):
+                raise PDValidationError("SHM ring page_crc32s length mismatch")
+
+            payload_off = slot_off + meta_pad_end
+            full_mv = buf[payload_off : payload_off + int(payload_len)]
+            try:
+                got_full = _crc32_u32(full_mv)
+                if got_full != int(payload_crc):
+                    self._integrity_errors += 1
+                    raise PDIntegrityError(
+                        f"SHM ring payload CRC32 mismatch: got 0x{got_full:08x}, expected 0x{int(payload_crc):08x}"
+                    )
+                views: list[memoryview] = []
+                ps = int(page_size)
+                try:
+                    for i in range(int(page_count)):
+                        pv = full_mv[i * ps : (i + 1) * ps]
+                        views.append(pv)
+                        pcrc = _crc32_u32(pv)
+                        if pcrc != int(page_crcs_raw[i]):
+                            self._integrity_errors += 1
+                            raise PDIntegrityError(
+                                f"SHM ring page {i} CRC32 mismatch: got 0x{pcrc:08x}, "
+                                f"expected 0x{int(page_crcs_raw[i]):08x}"
+                            )
+                except Exception:
+                    for v in views:
+                        try:
+                            v.release()
+                        except Exception:
+                            pass
+                    raise
+            finally:
+                try:
+                    full_mv.release()
+                except Exception:
+                    pass
+
+            new_tail = tail + slot_bytes
+            info = {
+                "request_id": got_req_id,
+                "layer_id": int(meta.get("layer_id", 0)),
+                "page_ids": tuple(int(x) for x in page_ids_raw),
+                "page_count": int(page_count),
+                "page_size_bytes": ps,
+                "total_bytes": int(payload_len),
+                "payload_offset": payload_off,
+                "payload_crc32": got_full,
+                "page_crc32s": tuple(int(x) for x in page_crcs_raw),
+                "seq": int(seq),
+                "slot_bytes": slot_bytes,
+                "shm_name": self.shm_name,
+                "zero_copy": True,
+            }
+            if release_view:
+                for v in views:
+                    v.release()
+                self._write_tail(new_tail)
+                return info, []
+            tok = self._next_view_token
+            self._next_view_token += 1
+            info["view_token"] = tok
+            self._inflight_tails[tok] = (new_tail, views)
+            return info, views
+
+    def release_views(self, views: Sequence[memoryview] | None = None, *, view_token: int | None = None) -> None:
+        """Release borrowed zero-copy ``memoryview`` slices and advance ring tail safely."""
+        with self._lock:
+            target_tok: int | None = view_token
+            if target_tok is None and views is not None:
+                v_ids = {id(v) for v in views}
+                for tok, (_nt, stored_vs) in self._inflight_tails.items():
+                    if any(id(sv) in v_ids for sv in stored_vs):
+                        target_tok = tok
+                        break
+            if target_tok is not None:
+                entry = self._inflight_tails.pop(target_tok, None)
+                if entry is not None:
+                    new_tail, stored_vs = entry
+                    for sv in stored_vs:
+                        try:
+                            sv.release()
+                        except Exception:
+                            pass
+                    if not self._closed:
+                        self._write_tail(new_tail)
+            if views is not None:
+                for v in views:
+                    try:
+                        v.release()
+                    except Exception:
+                        pass
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            if self._closed:
+                return {
+                    "shm_name": self.shm_name,
+                    "capacity_bytes": self.capacity_bytes,
+                    "head": 0,
+                    "tail": 0,
+                    "used_bytes": 0,
+                    "free_bytes": 0,
+                    "wraps": self._wraps,
+                    "integrity_errors": self._integrity_errors,
+                    "overflow_rejections": self._overflow_rejections,
+                    "open_views": 0,
+                    "closed": True,
+                }
+            cap, head, tail = self._read_hdr()
+            return {
+                "shm_name": self.shm_name,
+                "capacity_bytes": cap,
+                "head": head,
+                "tail": tail,
+                "used_bytes": head - tail,
+                "free_bytes": cap - (head - tail),
+                "wraps": self._wraps,
+                "integrity_errors": self._integrity_errors,
+                "overflow_rejections": self._overflow_rejections,
+                "open_views": sum(len(vs) for _nt, vs in self._inflight_tails.values()),
+                "closed": False,
+            }
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            pending = list(self._inflight_tails.values())
+            self._inflight_tails.clear()
+        for _nt, vs in pending:
+            for v in vs:
+                try:
+                    v.release()
+                except Exception:
+                    pass
+        try:
+            self._shm.close()
+        except (BufferError, OSError):
+            pass
+        if self._unlink_on_close:
+            try:
+                self._shm.unlink()
+            except (FileNotFoundError, OSError):
+                pass
+
+    def __enter__(self) -> "ShmRingPDTransport":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -4653,6 +5206,7 @@ class _PDDecodeNodeServer:
         backpressure_window_bytes: int,
         max_meta_bytes: int,
         io_timeout_s: float,
+        max_concurrent_connections: int = DEFAULT_PD_MAX_CONCURRENT_CONNECTIONS,
     ) -> None:
         self.config = config
         self.server_ssl_context = server_ssl_context
@@ -4663,6 +5217,7 @@ class _PDDecodeNodeServer:
         self.backpressure_window_bytes = backpressure_window_bytes
         self.max_meta_bytes = max_meta_bytes
         self.io_timeout_s = io_timeout_s
+        self.max_concurrent_connections = int(max_concurrent_connections)
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -4680,6 +5235,7 @@ class _PDDecodeNodeServer:
         self.rejected_transfers = 0
         self.integrity_failures = 0
         self.backpressure_rejections = 0
+        self.connection_limit_rejections = 0
         self.completed_transfers = 0
         self._store: dict[str, tuple[list[bytes], tuple[int, ...], int, int, tuple[int, ...], int]] = {}
 
@@ -4819,7 +5375,36 @@ class _PDDecodeNodeServer:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.settimeout(self.io_timeout_s)
             with self._lock:
-                self._active_socks.add(conn)
+                if len(self._active_socks) >= self.max_concurrent_connections:
+                    self.connection_limit_rejections += 1
+                    over_limit = True
+                else:
+                    self._active_socks.add(conn)
+                    over_limit = False
+            if over_limit:
+                try:
+                    if self.server_ssl_context is None:
+                        conn.settimeout(min(self.io_timeout_s, 0.25))
+                        err_body = json.dumps(
+                            {
+                                "error_type": "PDBackpressureError",
+                                "message": f"max_concurrent_connections ({self.max_concurrent_connections}) exceeded",
+                            },
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        _send_pd_ctrl(conn, op=_NXPD_OP_ERR, seq=0, payload=err_body)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                continue
             ct = threading.Thread(
                 target=self._serve_conn,
                 args=(conn,),
@@ -5026,6 +5611,7 @@ class _PDDecodeNodeServer:
             return {
                 "open_listeners": 1 if self._listen_sock is not None else 0,
                 "open_sockets": len(self._active_socks),
+                "connection_limit_rejections": self.connection_limit_rejections,
                 "alive_threads": (
                     (1 if (self._thread is not None and self._thread.is_alive()) else 0)
                     + sum(1 for t in self._conn_threads if t.is_alive())
@@ -5099,6 +5685,8 @@ class DisaggregatedPDCoordinator:
         backpressure_window_bytes: int = DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES,
         max_meta_bytes: int = DEFAULT_PD_MAX_META_BYTES,
         io_timeout_s: float = 5.0,
+        max_concurrent_connections: int = DEFAULT_PD_MAX_CONCURRENT_CONNECTIONS,
+        ring_capacity_bytes: int = DEFAULT_PD_RING_CAPACITY_BYTES,
     ) -> None:
         if not _is_strict_int(max_pages) or max_pages <= 0:
             raise PDValidationError(f"max_pages must be positive int, got {max_pages!r}")
@@ -5122,6 +5710,18 @@ class DisaggregatedPDCoordinator:
             )
         if not _is_strict_int(max_meta_bytes) or max_meta_bytes <= 0:
             raise PDValidationError(f"max_meta_bytes must be positive int, got {max_meta_bytes!r}")
+        if not _is_strict_int(max_concurrent_connections) or max_concurrent_connections < 1:
+            raise PDValidationError(
+                f"max_concurrent_connections must be >= 1, got {max_concurrent_connections!r}"
+            )
+        if (
+            not _is_strict_int(ring_capacity_bytes)
+            or ring_capacity_bytes < 128
+            or ring_capacity_bytes > DEFAULT_PD_MAX_RING_CAPACITY_BYTES
+        ):
+            raise PDValidationError(
+                f"ring_capacity_bytes ({ring_capacity_bytes}) must be in [128, {DEFAULT_PD_MAX_RING_CAPACITY_BYTES}]"
+            )
         tout = float(io_timeout_s)
         if not math.isfinite(tout) or tout <= 0.0:
             raise PDValidationError(f"io_timeout_s must be finite and > 0, got {io_timeout_s!r}")
@@ -5145,6 +5745,8 @@ class DisaggregatedPDCoordinator:
         self.backpressure_window_bytes = backpressure_window_bytes
         self.max_meta_bytes = max_meta_bytes
         self.io_timeout_s = tout
+        self.max_concurrent_connections = int(max_concurrent_connections)
+        self.ring_capacity_bytes = int(ring_capacity_bytes)
 
         self._lock = threading.Lock()
         self._closed = False
@@ -5153,6 +5755,7 @@ class DisaggregatedPDCoordinator:
         self._nodes: dict[str, PDNodeConfig] = {}
         self._decode_servers: dict[str, _PDDecodeNodeServer] = {}
         self._open_shm: dict[str, shared_memory.SharedMemory] = {}
+        self._ring_transports: dict[str, ShmRingPDTransport] = {}
         self._receipts: list[PDTransferReceipt] = []
         self._total_bytes_transferred = 0
         self._total_pages_transferred = 0
@@ -5184,6 +5787,7 @@ class DisaggregatedPDCoordinator:
                     backpressure_window_bytes=self.backpressure_window_bytes,
                     max_meta_bytes=self.max_meta_bytes,
                     io_timeout_s=self.io_timeout_s,
+                    max_concurrent_connections=self.max_concurrent_connections,
                 )
                 self._decode_servers[node.node_id] = server
         if server is not None:
@@ -5610,7 +6214,13 @@ class DisaggregatedPDCoordinator:
             raise PDValidationError(f"layer_id must be non-negative int, got {layer_id!r}")
         tr = str(transport).strip().lower()
         if tr not in _PD_VALID_TRANSPORTS:
-            raise PDValidationError(f"Unsupported transport {transport!r}; expected 'shm' or 'tcp'")
+            raise PDValidationError(
+                f"Unsupported transport {transport!r}; expected 'shm', 'shm_ring', 'tcp', or 'rdma'"
+            )
+        if tr == "rdma":
+            probe = probe_rdma_transport()
+            if not probe["rdma_available"]:
+                raise RdmaTransportUnavailableError(probe["reason"])
         eff_chunk = self.chunk_size_bytes if chunk_size_bytes is None else chunk_size_bytes
         if not _is_strict_int(eff_chunk) or not (1 <= eff_chunk <= self.max_chunk_bytes):
             raise PDValidationError(
@@ -5668,6 +6278,78 @@ class DisaggregatedPDCoordinator:
                 # Commit into decode node only when caller invokes receive_shm_pages(..., release_after=...).
                 pass
             eff_tr_label = "shm"
+        elif tr == "shm_ring":
+            eff_shm_name = (
+                _validate_pd_identifier(shm_name, "shm_name")
+                if shm_name is not None
+                else f"nxpdr_{secrets.token_hex(8)}"
+            )
+            ring = ShmRingPDTransport(
+                eff_shm_name,
+                capacity_bytes=max(self.ring_capacity_bytes, _align8(total_bytes + self.max_meta_bytes + 128)),
+                create=True,
+                unlink_on_close=True,
+                max_pages=self.max_pages,
+                max_page_bytes=self.max_page_bytes,
+                max_meta_bytes=self.max_meta_bytes,
+            )
+            with self._lock:
+                self._ring_transports[eff_shm_name] = ring
+            stalls = 0
+            chunks = 1
+            try:
+                send_info = ring.send_pages(
+                    norm_pages,
+                    request_id=req_id,
+                    page_ids=ids_t,
+                    layer_id=layer_id,
+                )
+                chunks = int(send_info["chunks_transferred"])
+                if not keep_shm:
+                    with self._lock:
+                        srv = self._decode_servers.get(eff_dst)
+                    if srv is None or not srv.alive:
+                        raise KeyError(f"No active decode node {eff_dst!r}")
+                    srv.reserve_capacity(total_bytes, len(norm_pages))
+                    reserved = total_bytes
+                    try:
+                        r_info, views = ring.recv_pages(request_id=req_id, release_view=False)
+                        try:
+                            pages_out = [bytes(v) for v in views]
+                            srv.commit_pages(
+                                req_id,
+                                pages_out,
+                                ids_t,
+                                int(layer_id),
+                                page_size,
+                                tuple(r_info["page_crc32s"]),
+                                int(r_info["payload_crc32"]),
+                                from_reservation=True,
+                            )
+                            reserved = 0
+                        finally:
+                            ring.release_views(views, view_token=r_info.get("view_token"))
+                    finally:
+                        if reserved > 0:
+                            srv.release_reservation(reserved)
+            finally:
+                if not keep_shm:
+                    with self._lock:
+                        self._ring_transports.pop(eff_shm_name, None)
+                    ring.close()
+            eff_tr_label = "shm_ring"
+        elif tr == "rdma":
+            with _RDMA_PROVIDER_LOCK:
+                provider = _RDMA_PROVIDER
+            if provider is None:
+                raise RdmaTransportUnavailableError(
+                    "No external UCX/NIXL RDMA provider registered; use transport='shm_ring', 'shm', or 'tcp'"
+                )
+            backend: PDTransportBackend = provider["backend"]
+            r_send = backend.send_pages(norm_pages, request_id=req_id, page_ids=ids_t, layer_id=layer_id)
+            chunks = int(r_send.get("chunks_transferred", 1))
+            stalls = int(r_send.get("backpressure_stalls", 0))
+            eff_tr_label = "rdma"
         else:
             chunks, stalls, tls_ver = self._send_tcp_pages(
                 request_id=req_id,
@@ -5733,6 +6415,7 @@ class DisaggregatedPDCoordinator:
     def status(self) -> dict[str, Any]:
         with self._lock:
             open_shm = len(self._open_shm)
+            open_rings = len(self._ring_transports)
             servers = list(self._decode_servers.values())
             nodes_summary = {
                 nid: {
@@ -5743,6 +6426,12 @@ class DisaggregatedPDCoordinator:
                     "used_bytes": self._decode_servers[nid].used_bytes if nid in self._decode_servers else 0,
                     "reserved_bytes": (
                         self._decode_servers[nid].reserved_bytes if nid in self._decode_servers else 0
+                    ),
+                    "active_connections": (
+                        len(self._decode_servers[nid]._active_socks) if nid in self._decode_servers else 0
+                    ),
+                    "connection_limit_rejections": (
+                        self._decode_servers[nid].connection_limit_rejections if nid in self._decode_servers else 0
                     ),
                 }
                 for nid, cfg in self._nodes.items()
@@ -5755,17 +6444,22 @@ class DisaggregatedPDCoordinator:
             rcpt_count = len(self._receipts)
         open_listeners = 0
         open_sockets = 0
+        conn_limit_rejs = 0
         alive_threads = 0
         for srv in servers:
             rc = srv.resource_counts()
             open_listeners += rc["open_listeners"]
             open_sockets += rc["open_sockets"]
+            conn_limit_rejs += rc["connection_limit_rejections"]
             alive_threads += rc["alive_threads"]
         return {
             "status": "stopped" if closed else "active",
             "node_count": len(nodes_summary),
             "nodes": nodes_summary,
             "tls_enabled": self.server_ssl_context is not None or self.client_ssl_context is not None,
+            "max_concurrent_connections": self.max_concurrent_connections,
+            "connection_limit_rejections": conn_limit_rejs,
+            "rdma_available": bool(probe_rdma_transport()["rdma_available"]),
             "transfers_completed": rcpt_count,
             "total_bytes_transferred": tot_bytes,
             "total_pages_transferred": tot_pages,
@@ -5774,6 +6468,7 @@ class DisaggregatedPDCoordinator:
             "open_listeners": open_listeners,
             "open_sockets": open_sockets,
             "open_shm_segments": open_shm,
+            "open_ring_transports": open_rings,
             "alive_threads": alive_threads,
         }
 
@@ -5784,6 +6479,10 @@ class DisaggregatedPDCoordinator:
             self._closed = True
             servers = list(self._decode_servers.values())
             shm_names = list(self._open_shm.keys())
+            rings = list(self._ring_transports.values())
+            self._ring_transports.clear()
+        for ring in rings:
+            ring.close()
         for name in shm_names:
             self.release_shm(name)
         for srv in servers:
@@ -5811,12 +6510,15 @@ __all__ = [
     "DEFAULT_PD_BACKPRESSURE_WINDOW_BYTES",
     "DEFAULT_PD_CHUNK_BYTES",
     "DEFAULT_PD_MAX_CHUNK_BYTES",
+    "DEFAULT_PD_MAX_CONCURRENT_CONNECTIONS",
     "DEFAULT_PD_MAX_INFLIGHT_CHUNKS",
     "DEFAULT_PD_MAX_META_BYTES",
     "DEFAULT_PD_MAX_PAGE_BYTES",
     "DEFAULT_PD_MAX_PAGES",
     "DEFAULT_PD_MAX_QUEUE_BYTES",
+    "DEFAULT_PD_MAX_RING_CAPACITY_BYTES",
     "DEFAULT_PD_MAX_TRANSFER_BYTES",
+    "DEFAULT_PD_RING_CAPACITY_BYTES",
     "DEFAULT_TCP_IW10_BYTES",
     "DisaggregatedPDCoordinator",
     "HeteroClusterPlanner",
@@ -5828,12 +6530,18 @@ __all__ = [
     "PDNodeConfig",
     "PDTransferError",
     "PDTransferReceipt",
+    "PDTransportBackend",
     "PDValidationError",
+    "RdmaTransportUnavailableError",
+    "ShmRingPDTransport",
     "StagePlacementPlan",
     "TensorShardAssignment",
     "WeakNodeProfile",
     "build_cluster_bandwidth_audit",
     "build_pd_ssl_context",
     "plan_heterogeneous_split",
+    "probe_rdma_transport",
+    "register_rdma_provider",
     "select_adaptive_nxac_codec",
+    "unregister_rdma_provider",
 ]

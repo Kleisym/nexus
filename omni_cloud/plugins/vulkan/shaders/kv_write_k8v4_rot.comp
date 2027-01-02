@@ -72,9 +72,9 @@ void main() {
     float v_val = (isnan(v_raw) || isinf(v_raw)) ? 0.0 : v_raw;
     s_tmp[e] = v_val;
     barrier();
-    for (uint step = 1u; step < 32u; step <<= 1u) {
-        uint p = e ^ step;
-        float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+    for (uint st = 1u; st < 32u; st <<= 1u) {
+        uint p = e ^ st;
+        float sg = ((e & st) != 0u) ? -1.0 : 1.0;
         float vr = sg * s_tmp[e] + s_tmp[p];
         barrier();
         s_tmp[e] = vr;

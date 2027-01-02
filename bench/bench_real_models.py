@@ -1,4 +1,4 @@
-"""NEXUS v61.0 OMNIPOTENCE — Universal real-model benchmark & inspection harness.
+"""NEXUS v62.0 SOVEREIGNTY — Universal real-model benchmark & inspection harness.
 
 Evaluates any local model checkpoint honestly without hardcoded model names,
 brand strings, synthetic mocks, or blocking waits:
@@ -53,8 +53,8 @@ NEXUS_RT_KV_DISK_PAGED = 3
 NEXUS_STREAM_GPU_FLAG_UNIFIED_MEMORY = 1 << 0
 NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR = 1 << 1
 _PREFILL_CHUNK_TOKENS = 64
-_NEXUS_VERSION = "61.0.0"
-_NEXUS_CODENAME = "OMNIPOTENCE"
+_NEXUS_VERSION = "62.0.0"
+_NEXUS_CODENAME = "SOVEREIGNTY"
 _NXLS_MAGIC = b"NXLS4300"
 _SAFE_READ_CHUNK = 4 * 1024 * 1024
 _DEFAULT_PROMPT = "Explain in two concise sentences how paged virtual memory works."
@@ -2898,36 +2898,169 @@ def _run_safetensors_native(
 # ---------------------------------------------------------------------------
 # External Baseline CLI Runners (list args, zero shell injection)
 # ---------------------------------------------------------------------------
-def _run_baseline_bench(exe: str, model_path: pathlib.Path, max_tokens: int, n_threads: int) -> dict[str, Any]:
-    cmd = [exe, "-m", str(model_path), "-p", "64", "-n", str(max_tokens), "-t", str(n_threads), "-o", "json"]
+def _parse_baseline_bench_output(
+    stdout_text: str,
+    *,
+    anonymize: bool = False,
+    model_path: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Parse `llama-bench` JSON or Markdown table output for pp64/tg32/tg128 safely."""
+    pp_tok_s: float | None = None
+    tg_tok_s: float | None = None
+    pp64_tok_s: float | None = None
+    tg32_tok_s: float | None = None
+    tg128_tok_s: float | None = None
+    rows_out: list[dict[str, Any]] = []
+    model_stem = model_path.stem if model_path is not None else ""
+    model_name = model_path.name if model_path is not None else ""
+
+    def _clean(val: str) -> str:
+        s = _scrub_sensitive(val)
+        if anonymize:
+            for needle in (model_name, model_stem):
+                if needle and len(needle) >= 3:
+                    s = re.sub(re.escape(needle), "<model>", s, flags=re.IGNORECASE)
+        return s
+
+    def _record_row(n_prompt: int, n_gen: int, avg_ts: float, std_ts: float | None = None, raw_test: str = "") -> None:
+        nonlocal pp_tok_s, tg_tok_s, pp64_tok_s, tg32_tok_s, tg128_tok_s
+        val = round(float(avg_ts), 3)
+        entry: dict[str, Any] = {
+            "n_prompt": int(n_prompt),
+            "n_gen": int(n_gen),
+            "avg_ts": val,
+        }
+        if std_ts is not None:
+            entry["stddev_ts"] = round(float(std_ts), 3)
+        if n_prompt > 0 and n_gen == 0:
+            entry["test"] = f"pp{n_prompt}"
+            pp_tok_s = val
+            if n_prompt == 64:
+                pp64_tok_s = val
+        elif n_gen > 0:
+            entry["test"] = f"tg{n_gen}"
+            tg_tok_s = val
+            if n_gen == 32:
+                tg32_tok_s = val
+            elif n_gen == 128:
+                tg128_tok_s = val
+        elif raw_test:
+            entry["test"] = _clean(raw_test) if anonymize else raw_test
+        rows_out.append(entry)
+
+    txt = stdout_text.strip()
+    output_format = "unknown"
+    if txt:
+        parsed_json = False
+        try:
+            parsed = json.loads(txt)
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for row in items:
+                if not isinstance(row, dict):
+                    continue
+                np_v = int(row.get("n_prompt", 0) or 0)
+                ng_v = int(row.get("n_gen", 0) or 0)
+                if "avg_ts" in row and row["avg_ts"] is not None:
+                    sd_raw = row.get("stddev_ts")
+                    _record_row(
+                        np_v,
+                        ng_v,
+                        float(row["avg_ts"]),
+                        float(sd_raw) if sd_raw is not None else None,
+                    )
+            parsed_json = True
+            output_format = "json"
+        except Exception:
+            parsed_json = False
+
+        if not parsed_json:
+            # Markdown table fallback: `| model | size | params | backend | threads | test | t/s |`
+            md_test_re = re.compile(r"\b(pp|tg)(\d+)\b", re.IGNORECASE)
+            md_ts_re = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(?:±|\+/-|\+-)\s*([0-9]+(?:\.[0-9]+)?)")
+            for line in txt.splitlines():
+                if "|" not in line or "---" in line:
+                    continue
+                cols = [c.strip() for c in line.strip().strip("|").split("|")]
+                if len(cols) < 2:
+                    continue
+                joined_test = ""
+                for col in cols:
+                    mt = md_test_re.search(col)
+                    if mt:
+                        joined_test = mt.group(0).lower()
+                        break
+                if not joined_test:
+                    continue
+                ts_cell = cols[-1]
+                ms = md_ts_re.search(ts_cell)
+                avg_v: float | None = None
+                std_v: float | None = None
+                if ms:
+                    avg_v = float(ms.group(1))
+                    std_v = float(ms.group(2))
+                else:
+                    m_num = re.search(r"([0-9]+(?:\.[0-9]+)?)", ts_cell)
+                    if m_num:
+                        avg_v = float(m_num.group(1))
+                if avg_v is None:
+                    continue
+                mt2 = md_test_re.match(joined_test)
+                if not mt2:
+                    continue
+                kind = mt2.group(1).lower()
+                cnt = int(mt2.group(2))
+                if kind == "pp":
+                    _record_row(cnt, 0, avg_v, std_v, raw_test=joined_test)
+                else:
+                    _record_row(0, cnt, avg_v, std_v, raw_test=joined_test)
+                output_format = "markdown"
+
+    res: dict[str, Any] = {
+        "output_format": output_format,
+        "pp_tok_s": pp_tok_s,
+        "tg_tok_s": tg_tok_s,
+        "pp64_tok_s": pp64_tok_s,
+        "tg32_tok_s": tg32_tok_s,
+        "tg128_tok_s": tg128_tok_s,
+        "rows": rows_out,
+        "anonymized": bool(anonymize),
+    }
+    if not anonymize:
+        res["model_tag"] = model_stem
+    return res
+
+
+def _run_baseline_bench(
+    exe: str,
+    model_path: pathlib.Path,
+    max_tokens: int,
+    n_threads: int,
+    *,
+    anonymize: bool = False,
+) -> dict[str, Any]:
+    n_list = "32,128" if int(max_tokens) >= 128 else f"{max(1, int(max_tokens))},128"
+    cmd = [exe, "-m", str(model_path), "-p", "64", "-n", n_list, "-t", str(n_threads), "-o", "json"]
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(cmd, shell=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
     except Exception as exc:
-        return {"status": "error", "detail": str(exc)}
+        detail = _scrub_sensitive(str(exc)) if anonymize else str(exc)
+        return {"status": "error", "detail": detail}
     elapsed_ms = (time.perf_counter() - t0) * 1e3
-    pp_tok_s = None
-    tg_tok_s = None
-    if proc.returncode == 0 and proc.stdout.strip():
-        try:
-            parsed = json.loads(proc.stdout)
-            rows = parsed if isinstance(parsed, list) else [parsed]
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if int(row.get("n_prompt", 0)) > 0 and "avg_ts" in row:
-                    pp_tok_s = round(float(row["avg_ts"]), 3)
-                if int(row.get("n_gen", 0)) > 0 and "avg_ts" in row:
-                    tg_tok_s = round(float(row["avg_ts"]), 3)
-        except Exception:
-            pass
-    return {
+    parsed = _parse_baseline_bench_output(
+        proc.stdout or "",
+        anonymize=anonymize,
+        model_path=model_path,
+    )
+    out: dict[str, Any] = {
         "status": "ok" if proc.returncode == 0 else "nonzero_exit",
         "exit_code": int(proc.returncode),
         "elapsed_ms": round(elapsed_ms, 2),
-        "pp_tok_s": pp_tok_s,
-        "tg_tok_s": tg_tok_s,
+        **parsed,
     }
+    if anonymize and proc.stderr:
+        out["stderr_summary"] = _scrub_sensitive(proc.stderr[:240])
+    return out
 
 
 def _run_baseline_cli(
@@ -3133,7 +3266,13 @@ def benchmark_model(
             nexus_res["detail"] = _scrub_sensitive(str(nexus_res["detail"]))
         report["nexus"] = nexus_res
         if baseline_bench:
-            b_res = _run_baseline_bench(baseline_bench, primary_file, max_tokens=max_tokens, n_threads=n_threads)
+            b_res = _run_baseline_bench(
+                baseline_bench,
+                primary_file,
+                max_tokens=max_tokens,
+                n_threads=n_threads,
+                anonymize=anonymize,
+            )
             if anonymize and "detail" in b_res:
                 b_res["detail"] = _scrub_sensitive(str(b_res["detail"]))
             report["baseline_bench"] = b_res
@@ -3258,6 +3397,9 @@ def benchmark_model(
         "mt_ram_ro_bw_gbps": nx_res.get("mt_ram_ro_bw_gbps"),
     }
     res_dir = _ROOT / "bench" / "results"
+    v61_d = _compute_baseline_delta(res_dir / "v61_real_models.json", structural_label, nx_res, "v61")
+    if v61_d is not None:
+        report["v61_delta"] = v61_d
     v60_d = _compute_baseline_delta(res_dir / "v60_real_models.json", structural_label, nx_res, "v60")
     if v60_d is not None:
         report["v60_delta"] = v60_d
@@ -3287,8 +3429,15 @@ def _run_batch_sweep(
     gpu_mode: str,
     batch_sizes: tuple[int, ...] = (1, 4, 8),
     steps: int = 8,
+    warmup_steps: int = 1,
 ) -> dict[str, Any]:
-    """Measure native `step_batch` throughput vs sequential B=1 across B=1,4,8 (zero sleeps)."""
+    """Measure steady-state native `step_batch` throughput vs sequential B=1 across B=1,4,8.
+
+    Supports both dense and hybrid (PLE/Shared-KV/SSM/MLA) architectures when
+    advertised by `get_batch_caps()`. Executes `warmup_steps` unmeasured step(s)
+    on BOTH `step_batch` and sequential paths before timing so B=1 compares
+    steady-state vs steady-state honestly without cold-warmup skew.
+    """
     from nexus.core.native_backend import NativeStreamingBackend
 
     be = None
@@ -3301,18 +3450,51 @@ def _run_batch_sweep(
         )
         st = be.stats()
         vocab = int(st.get("vocab_size") or 0)
-        if vocab <= 0 or getattr(getattr(be, "_rt", None), "_fn_step_batch", None) is None:
+        rt = getattr(be, "_rt", None)
+        if vocab <= 0 or getattr(rt, "_fn_step_batch", None) is None:
             return {
                 "status": "unavailable",
                 "reason": "native step_batch export unavailable or vocab_size unknown",
                 "results": {},
             }
+        batch_caps: dict[str, Any] = {}
+        if callable(getattr(be, "get_batch_caps", None)):
+            try:
+                raw_caps = be.get_batch_caps()
+                if isinstance(raw_caps, Mapping):
+                    batch_caps = dict(raw_caps)
+            except Exception:
+                batch_caps = {}
+        elif callable(getattr(rt, "get_batch_caps", None)):
+            try:
+                raw_caps = rt.get_batch_caps()
+                if isinstance(raw_caps, Mapping):
+                    batch_caps = dict(raw_caps)
+            except Exception:
+                batch_caps = {}
+        max_slots = int(batch_caps.get("max_slots", 32) or 32)
         out_seq = np.empty((1, vocab), dtype=np.float32)
+        n_warm = max(0, int(warmup_steps))
         results: dict[str, Any] = {}
         for b in batch_sizes:
+            if b > max_slots:
+                results[f"B={b}"] = {"status": "skipped_exceeds_max_slots", "max_slots": max_slots}
+                continue
             slots = np.arange(b, dtype=np.uint32)
             toks = np.ones(b, dtype=np.int32)
             out_b = np.empty((b, vocab), dtype=np.float32)
+            # Reset and run unmeasured warmup on step_batch path before timing.
+            for sid in range(b):
+                be.reset_slot(sid)
+            warm_ok = True
+            for _ in range(n_warm):
+                rc_w = be.step_batch(slots, toks, out_b)
+                if rc_w != 0:
+                    warm_ok = False
+                    break
+            if not warm_ok:
+                results[f"B={b}"] = {"status": "failed"}
+                continue
             for sid in range(b):
                 be.reset_slot(sid)
             t0 = time.perf_counter()
@@ -3326,22 +3508,52 @@ def _run_batch_sweep(
             if not ok:
                 results[f"B={b}"] = {"status": "failed"}
                 continue
+            # Reset and run unmeasured warmup on sequential path before timing.
+            for sid in range(b):
+                be.reset_slot(sid)
+            seq_ok = True
+            for _ in range(n_warm):
+                for sid in range(b):
+                    rc_sw = be.step_batch(np.asarray([sid], dtype=np.uint32), np.asarray([1], dtype=np.int32), out_seq)
+                    if rc_sw != 0:
+                        seq_ok = False
+                        break
+                if not seq_ok:
+                    break
+            if not seq_ok:
+                results[f"B={b}"] = {"status": "failed"}
+                continue
             for sid in range(b):
                 be.reset_slot(sid)
             t1 = time.perf_counter()
             for _ in range(steps):
                 for sid in range(b):
-                    be.step_batch(np.asarray([sid], dtype=np.uint32), np.asarray([1], dtype=np.int32), out_seq)
+                    rc_s = be.step_batch(np.asarray([sid], dtype=np.uint32), np.asarray([1], dtype=np.int32), out_seq)
+                    if rc_s != 0:
+                        seq_ok = False
+                        break
+                if not seq_ok:
+                    break
             seq_s = max(1e-9, time.perf_counter() - t1)
+            if not seq_ok:
+                results[f"B={b}"] = {"status": "failed"}
+                continue
             tok_total = b * steps
             results[f"B={b}"] = {
                 "status": "ok",
+                "warmup_steps": n_warm,
                 "batch_tok_s": round(tok_total / batch_s, 3),
                 "seq_tok_s": round(tok_total / seq_s, 3),
                 "speedup_vs_seq_x": round(seq_s / batch_s, 3),
                 "weight_reads_saved": int((b - 1) * steps),
             }
-        return {"status": "ok", "steps": int(steps), "results": results}
+        return {
+            "status": "ok",
+            "steps": int(steps),
+            "warmup_steps": n_warm,
+            "batch_caps": batch_caps,
+            "results": results,
+        }
     except Exception as exc:
         return {"status": "error", "detail": str(exc), "results": {}}
     finally:
@@ -3350,7 +3562,7 @@ def _run_batch_sweep(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NEXUS v61.0 OMNIPOTENCE Real-Model Benchmark Harness")
+    parser = argparse.ArgumentParser(description="NEXUS v62.0 SOVEREIGNTY Real-Model Benchmark Harness")
     parser.add_argument("--model", required=True, type=str, help="Path to model file or HF directory")
     parser.add_argument("--baseline-bench", default="", type=str, help="Optional external benchmark CLI executable")
     parser.add_argument("--baseline-cli", default="", type=str, help="Optional external generation CLI executable")
@@ -3393,7 +3605,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.out:
         out_p = pathlib.Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(payload, encoding="utf-8")
+        out_p.write_bytes((payload + "\n").encode("utf-8"))
     print(payload)
     return 0
 

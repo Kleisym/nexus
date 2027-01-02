@@ -11129,6 +11129,166 @@ uint w=i>>6u;ulong ok=(w<num_words)?((allow_bitmask[w]>>(i&63u))&1ul):0ul;
 if(ok==0ul)logits[i]=as_float(0xFF800000u);}
 )CL";
 
+// Kernel Part 69 (v62.0 SOVEREIGNTY): 64x64 transposed padded LDS As[32][68]+Bs[32][68] (17 KiB)
+//   prefill v4 for Q4_K, Q6_K, IQ4_XS with conflict-free float4 LDS reads, 0-conflict transposed
+//   writes, single-pass 100%-active weight unpacking, and float4 epilogue. Zero spill.
+static const char* kNexusOpenClKernelsPart69 = R"CL(
+#define NX69_SWZ() \
+uint _gng=get_num_groups(0),_gmg=get_num_groups(1),_lin=get_group_id(1)*_gng+get_group_id(0);\
+uint _swm=(_gmg<8u)?_gmg:8u,_psz=_swm*_gng,_pan=_lin/_psz,_rem=_lin-_pan*_psz,_pmb=_pan*_swm;\
+uint _pmh=min(_swm,_gmg-_pmb),_bn=_rem/_pmh,_bm=_pmb+(_rem-_bn*_pmh),m0=_bm*64u,n0_s=_bn*64u;
+#define NX69_ST8(A,p0,v0,v1) {\
+A[(p0)][ar]=(v0).x;A[(p0)+1u][ar]=(v0).y;A[(p0)+8u][ar]=(v0).z;A[(p0)+9u][ar]=(v0).w;\
+A[(p0)+16u][ar]=(v1).x;A[(p0)+17u][ar]=(v1).y;A[(p0)+24u][ar]=(v1).z;A[(p0)+25u][ar]=(v1).w;}
+#define NX69_Q4SC(h,c) \
+if((c)<2u){uint _s0=(c)<<4u,_sp=(h).y>>_s0,_mp=(h).z>>_s0;\
+_sl=(float)(_sp&63u);_ml=(float)(_mp&63u);_sh=(float)((_sp>>8u)&63u);_mh=(float)((_mp>>8u)&63u);}\
+else{uint _s0=((c)-2u)<<4u,_s8=(h).w>>_s0,_a=(h).y>>_s0,_b=(h).z>>_s0;\
+_sl=(float)((_s8&15u)|(((_a>>6u)&3u)<<4u));_ml=(float)(((_s8>>4u)&15u)|(((_b>>6u)&3u)<<4u));\
+_sh=(float)(((_s8>>8u)&15u)|(((_a>>14u)&3u)<<4u));_mh=(float)(((_s8>>12u)&15u)|(((_b>>14u)&3u)<<4u));}
+#define NX69_FMA44(a,b) \
+c00=mad((a).x,(b).x,c00);c01=mad((a).x,(b).y,c01);c02=mad((a).x,(b).z,c02);c03=mad((a).x,(b).w,c03);\
+c10=mad((a).y,(b).x,c10);c11=mad((a).y,(b).y,c11);c12=mad((a).y,(b).z,c12);c13=mad((a).y,(b).w,c13);\
+c20=mad((a).z,(b).x,c20);c21=mad((a).z,(b).y,c21);c22=mad((a).z,(b).z,c22);c23=mad((a).z,(b).w,c23);\
+c30=mad((a).w,(b).x,c30);c31=mad((a).w,(b).y,c31);c32=mad((a).w,(b).z,c32);c33=mad((a).w,(b).w,c33);
+#define NX69_COMP32() {\
+float4 _a0=*(__local const float4*)(&As[0][rm0]),_b0=*(__local const float4*)(&Bs[0][rn0]);\
+for(uint _k=0u;_k<30u;_k+=2u){\
+float4 _a1=*(__local const float4*)(&As[_k+1u][rm0]),_b1=*(__local const float4*)(&Bs[_k+1u][rn0]);\
+NX69_FMA44(_a0,_b0)\
+_a0=*(__local const float4*)(&As[_k+2u][rm0]);_b0=*(__local const float4*)(&Bs[_k+2u][rn0]);\
+NX69_FMA44(_a1,_b1)}\
+float4 _a1=*(__local const float4*)(&As[31][rm0]),_b1=*(__local const float4*)(&Bs[31][rn0]);\
+NX69_FMA44(_a0,_b0)\
+NX69_FMA44(_a1,_b1)}
+#define NX69_EPILOGUE() \
+int na4=((N&3u)==0u);uint gm0=m0+rm0,gn0=n0_s+rn0;\
+float4 ba=(float4)(0.0f);\
+if(has_bias){if(na4&&gn0+3u<N)ba=*(__global const float4*)(bias+gn0);\
+else ba=(float4)((gn0<N)?bias[gn0]:0.0f,(gn0+1u<N)?bias[gn0+1u]:0.0f,(gn0+2u<N)?bias[gn0+2u]:0.0f,(gn0+3u<N)?bias[gn0+3u]:0.0f);}
+#define NX69_ST4(r,v0,v1,v2,v3) {\
+uint _gm=gm0+(r);if(_gm<M){ulong _yo=(ulong)_gm*N+gn0;float4 _rv=(float4)((v0),(v1),(v2),(v3))+ba;\
+if(na4&&gn0+3u<N){__global float4*_p=(__global float4*)(Y+_yo);if(add_to_y)*_p+=_rv;else *_p=_rv;}\
+else{if(gn0<N){if(add_to_y)Y[_yo]+=_rv.x;else Y[_yo]=_rv.x;}if(gn0+1u<N){if(add_to_y)Y[_yo+1u]+=_rv.y;else Y[_yo+1u]=_rv.y;}\
+if(gn0+2u<N){if(add_to_y)Y[_yo+2u]+=_rv.z;else Y[_yo+2u]=_rv.z;}if(gn0+3u<N){if(add_to_y)Y[_yo+3u]+=_rv.w;else Y[_yo+3u]=_rv.w;}}}}
+__kernel void nx_q4_k_soa_gemm_prefill_v4_w64(__global const uint4*restrict W_qs,__global const uint4*restrict W_sc,
+__global const float4*restrict X4,__global const float*restrict bias,__global float*restrict Y,
+const uint M,const uint N,const uint K,const int has_bias,const int add_to_y){
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX69_SWZ()
+uint nsb=K>>8u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u;
+__local float As[32][68]__attribute__((aligned(16))),Bs[32][68]__attribute__((aligned(16)));
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0,c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0;
+uint ar=tid>>2u,aq=tid&3u,p0=aq<<1u,gm=m0+ar,gr=n0_s+ar;int gm_ok=(gm<M),r_ok=(gr<N);
+__global const float4*xr=X4+(ulong)(gm_ok?gm:0u)*kx4+p0;
+__global const uint2*wq2=(__global const uint2*)W_qs;
+ulong tile_base=(ulong)(r_ok?(gr>>3u):0u)*(ulong)nsb,r_in=(ulong)(gr&7u);
+for(uint sb=0u;sb<nsb;++sb){
+ulong rs=((tile_base+sb)<<3u)+r_in;
+uint4 h=r_ok?W_sc[rs]:(uint4)(0u);
+float2 dm=r_ok?nx63_unpack_h2(h.x):(float2)(0.0f);
+for(uint c=0u;c<4u;++c){uint b8=(sb<<6u)+(c<<4u);
+uint2 qv=r_ok?wq2[(rs<<4u)+(c<<2u)+aq]:(uint2)(0u);
+float4 x0=gm_ok?xr[b8]:(float4)(0.0f),x1=gm_ok?xr[b8+1u]:(float4)(0.0f);
+float _sl,_ml,_sh,_mh;NX69_Q4SC(h,c)
+float4 d_lo=(float4)(dm.x*_sl),m_lo=(float4)(-dm.y*_ml);
+float4 w0=mad(convert_float4(as_uchar4(qv.x&0x0F0F0F0Fu)),d_lo,m_lo);
+float4 w1=mad(convert_float4(as_uchar4(qv.y&0x0F0F0F0Fu)),d_lo,m_lo);
+NX69_ST8(As,p0,x0,x1)NX69_ST8(Bs,p0,w0,w1)
+barrier(CLK_LOCAL_MEM_FENCE);
+NX69_COMP32()
+barrier(CLK_LOCAL_MEM_FENCE);
+x0=gm_ok?xr[b8+8u]:(float4)(0.0f);x1=gm_ok?xr[b8+9u]:(float4)(0.0f);
+float4 d_hi=(float4)(dm.x*_sh),m_hi=(float4)(-dm.y*_mh);
+w0=mad(convert_float4(as_uchar4((qv.x>>4u)&0x0F0F0F0Fu)),d_hi,m_hi);
+w1=mad(convert_float4(as_uchar4((qv.y>>4u)&0x0F0F0F0Fu)),d_hi,m_hi);
+NX69_ST8(As,p0,x0,x1)NX69_ST8(Bs,p0,w0,w1)
+barrier(CLK_LOCAL_MEM_FENCE);
+NX69_COMP32()
+barrier(CLK_LOCAL_MEM_FENCE);}}
+NX69_EPILOGUE()
+NX69_ST4(0u,c00,c01,c02,c03)NX69_ST4(1u,c10,c11,c12,c13)NX69_ST4(2u,c20,c21,c22,c23)NX69_ST4(3u,c30,c31,c32,c33)}
+__kernel void nx_q6_k_soa_gemm_prefill_v4_w64(__global const uint4*restrict W_qs,__global const uchar*restrict W_meta,
+const ulong sc_off,const ulong d_off,__global const float4*restrict X4,__global const float*restrict bias,__global float*restrict Y,
+const uint M,const uint N,const uint K,const int has_bias,const int add_to_y){
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX69_SWZ()
+uint nsb=K>>8u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u;
+__local float As[32][68]__attribute__((aligned(16))),Bs[32][68]__attribute__((aligned(16)));
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0,c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0;
+uint ar=tid>>2u,aq=tid&3u,p0=aq<<1u,hf=aq>>1u,jp=aq&1u,gm=m0+ar,gr=n0_s+ar;int gm_ok=(gm<M),r_ok=(gr<N);
+__global const float4*xr=X4+(ulong)(gm_ok?gm:0u)*kx4+p0;
+__global const uint2*wq2=(__global const uint2*)W_qs;__global const uint2*wqh2=(__global const uint2*)W_meta;
+__global const uint4*wsc=(__global const uint4*)(W_meta+sc_off);__global const ushort*wd=(__global const ushort*)(W_meta+d_off);
+ulong tile_base=(ulong)(r_ok?(gr>>3u):0u)*(ulong)nsb,r_in=(ulong)(gr&7u);
+for(uint sb=0u;sb<nsb;++sb){
+ulong rs=((tile_base+sb)<<3u)+r_in;
+uint4 sc4=r_ok?wsc[rs]:(uint4)(0u);float d=r_ok?nx_f16_to_f32_fast(wd[rs]):0.0f;
+for(uint n=0u;n<2u;++n){
+uint2 qh=r_ok?wqh2[(rs<<3u)+((n*2u+hf)<<1u)+jp]:(uint2)(0u);
+uint sw_lo=n?sc4.z:sc4.x,sw_hi=n?sc4.w:sc4.y;
+for(uint gp=0u;gp<2u;++gp){
+uint2 ql=r_ok?wq2[(rs<<4u)+((n*4u+gp*2u+hf)<<1u)+jp]:(uint2)(0u);
+uint ss=((gp<<1u)+hf)<<3u,b8=(sb<<6u)+(((n<<2u)+gp)<<3u);
+float4 x0=gm_ok?xr[b8]:(float4)(0.0f),x1=gm_ok?xr[b8+1u]:(float4)(0.0f);
+float ds0=d*(float)(char)((sw_lo>>ss)&0xFFu);uint qhs0=gp<<1u;
+uint qb0=(ql.x&0x0F0F0F0Fu)|(((qh.x>>qhs0)&0x03030303u)<<4u);
+uint qb1=(ql.y&0x0F0F0F0Fu)|(((qh.y>>qhs0)&0x03030303u)<<4u);
+float4 w0=mad(convert_float4(as_uchar4(qb0)),(float4)(ds0),(float4)(-32.0f*ds0));
+float4 w1=mad(convert_float4(as_uchar4(qb1)),(float4)(ds0),(float4)(-32.0f*ds0));
+NX69_ST8(As,p0,x0,x1)NX69_ST8(Bs,p0,w0,w1)
+barrier(CLK_LOCAL_MEM_FENCE);
+NX69_COMP32()
+barrier(CLK_LOCAL_MEM_FENCE);
+x0=gm_ok?xr[b8+16u]:(float4)(0.0f);x1=gm_ok?xr[b8+17u]:(float4)(0.0f);
+float ds1=d*(float)(char)((sw_hi>>ss)&0xFFu);uint qhs1=(gp+2u)<<1u;
+qb0=((ql.x>>4u)&0x0F0F0F0Fu)|(((qh.x>>qhs1)&0x03030303u)<<4u);
+qb1=((ql.y>>4u)&0x0F0F0F0Fu)|(((qh.y>>qhs1)&0x03030303u)<<4u);
+w0=mad(convert_float4(as_uchar4(qb0)),(float4)(ds1),(float4)(-32.0f*ds1));
+w1=mad(convert_float4(as_uchar4(qb1)),(float4)(ds1),(float4)(-32.0f*ds1));
+NX69_ST8(As,p0,x0,x1)NX69_ST8(Bs,p0,w0,w1)
+barrier(CLK_LOCAL_MEM_FENCE);
+NX69_COMP32()
+barrier(CLK_LOCAL_MEM_FENCE);}}}
+NX69_EPILOGUE()
+NX69_ST4(0u,c00,c01,c02,c03)NX69_ST4(1u,c10,c11,c12,c13)NX69_ST4(2u,c20,c21,c22,c23)NX69_ST4(3u,c30,c31,c32,c33)}
+__kernel void nx_iq4_xs_soa_gemm_prefill_v4_w64(__global const uint4*restrict W_qs,__global const uint2*restrict W_sc,
+__global const float4*restrict X4,__global const float*restrict bias,__global float*restrict Y,
+const uint M,const uint N,const uint K,const int has_bias,const int add_to_y){
+uint tx=get_local_id(0),ty=get_local_id(1),tid=ty*16u+tx;NX69_SWZ()
+__local float lut[16];if(tid<16u)lut[tid]=(float)kIq4NlValues[tid];
+uint nsb=K>>8u,kx4=K>>2u,rm0=ty*4u,rn0=tx*4u;
+__local float As[32][68]__attribute__((aligned(16))),Bs[32][68]__attribute__((aligned(16)));
+float c00=0,c01=0,c02=0,c03=0,c10=0,c11=0,c12=0,c13=0,c20=0,c21=0,c22=0,c23=0,c30=0,c31=0,c32=0,c33=0;
+uint ar=tid>>2u,aq=tid&3u,p0=aq<<1u,gm=m0+ar,gr=n0_s+ar;int gm_ok=(gm<M),r_ok=(gr<N);
+__global const float4*xr=X4+(ulong)(gm_ok?gm:0u)*kx4+aq;
+__global const uint*wq=(__global const uint*)W_qs;
+ulong tile_base=(ulong)(r_ok?(gr>>3u):0u)*(ulong)nsb,r_in=(ulong)(gr&7u);
+barrier(CLK_LOCAL_MEM_FENCE);
+for(uint sb=0u;sb<nsb;++sb){
+ulong rs=((tile_base+sb)<<3u)+r_in;
+uint2 hdr=r_ok?W_sc[rs]:(uint2)(0u);
+float d=r_ok?nx_f16_to_f32_fast((ushort)(hdr.x&0xFFFFu)):0.0f;
+for(uint sub=0u;sub<8u;++sub){uint b8=(sb<<6u)+(sub<<3u);
+uint qv=r_ok?wq[(rs<<5u)+(sub<<2u)+aq]:0u;
+float4 x0=gm_ok?xr[b8]:(float4)(0.0f),x1=gm_ok?xr[b8+4u]:(float4)(0.0f);
+uint sl=(hdr.y>>(sub<<2u))&15u,sh2=((hdr.x>>16u)>>(sub<<1u))&3u;
+float dl=d*(float)((int)(sl|(sh2<<4u))-32);
+float4 w0=(float4)(lut[qv&15u],lut[(qv>>8u)&15u],lut[(qv>>16u)&15u],lut[(qv>>24u)&15u])*dl;
+float4 w1=(float4)(lut[(qv>>4u)&15u],lut[(qv>>12u)&15u],lut[(qv>>20u)&15u],lut[(qv>>28u)&15u])*dl;
+NX69_ST8(As,p0,x0,x1)NX69_ST8(Bs,p0,w0,w1)
+barrier(CLK_LOCAL_MEM_FENCE);
+NX69_COMP32()
+barrier(CLK_LOCAL_MEM_FENCE);}}
+NX69_EPILOGUE()
+NX69_ST4(0u,c00,c01,c02,c03)NX69_ST4(1u,c10,c11,c12,c13)NX69_ST4(2u,c20,c21,c22,c23)NX69_ST4(3u,c30,c31,c32,c33)}
+#undef NX69_ST4
+#undef NX69_EPILOGUE
+#undef NX69_COMP32
+#undef NX69_FMA44
+#undef NX69_Q4SC
+#undef NX69_ST8
+#undef NX69_SWZ
+)CL";
+
 using nexus::nxq::kNxq2E8Lut512;
 using nexus::nxq::kNxq2E8InvScale;
 
@@ -11736,6 +11896,10 @@ struct NexusOpenClGpu::Impl {
     cl_kernel k_fp8_e4m3_block_gemm_f32 = nullptr;
     cl_kernel k_eagle_micro_draft_f32 = nullptr;
     cl_kernel k_grammar_mask_logits_f32 = nullptr;
+    // v62.0 SOVEREIGNTY Part69 kernels
+    cl_kernel k_q4_k_soa_gemm_prefill_v4_w64 = nullptr;
+    cl_kernel k_q6_k_soa_gemm_prefill_v4_w64 = nullptr;
+    cl_kernel k_iq4_xs_soa_gemm_prefill_v4_w64 = nullptr;
     bool use_q4k_soa_m1_v2 = false;
     bool use_prefill_v2_q4k = false;
     bool use_prefill_v2_q6k = false;
@@ -11743,6 +11907,9 @@ struct NexusOpenClGpu::Impl {
     bool use_prefill_v3_q4k = false;
     bool use_prefill_v3_q6k = false;
     bool use_prefill_v3_iq4xs = false;
+    bool use_prefill_v4_q4k = false;
+    bool use_prefill_v4_q6k = false;
+    bool use_prefill_v4_iq4xs = false;
     static constexpr size_t kP64ScratchSlots = 8u;
     cl_mem p64_pool[kP64ScratchSlots]{};
     size_t p64_pool_bytes[kP64ScratchSlots]{};
@@ -13136,17 +13303,24 @@ struct NexusOpenClGpu::Impl {
                 k = is_q4k ? k_q4_k_soa_gemv_smallm_w64 : (is_q6k ? k_q6_k_soa_gemv_smallm_w64 : k_iq4_xs_soa_gemv_smallm_w64);
                 global[1] = ((static_cast<size_t>(M) + 7u) / 8u) * 4u;
             } else {
-                const bool use_v3 = (M >= 32u) &&
+                const bool use_v4 = (M >= 32u) &&
+                    ((is_q4k && use_prefill_v4_q4k && k_q4_k_soa_gemm_prefill_v4_w64) ||
+                     (is_q6k && use_prefill_v4_q6k && k_q6_k_soa_gemm_prefill_v4_w64) ||
+                     (!is_q4k && !is_q6k && use_prefill_v4_iq4xs && k_iq4_xs_soa_gemm_prefill_v4_w64));
+                const bool use_v3 = !use_v4 && (M >= 32u) &&
                     ((is_q4k && use_prefill_v3_q4k && k_q4_k_soa_gemm_prefill_v3_w64) ||
                      (is_q6k && use_prefill_v3_q6k && k_q6_k_soa_gemm_prefill_v3_w64) ||
                      (!is_q4k && !is_q6k && use_prefill_v3_iq4xs && k_iq4_xs_soa_gemm_prefill_v3_w64));
-                const bool use_v2 = !use_v3 && (M >= 32u) &&
+                const bool use_v2 = !use_v4 && !use_v3 && (M >= 32u) &&
                     ((is_q4k && use_prefill_v2_q4k && k_q4_k_soa_gemm_prefill_v2_w64) ||
                      (is_q6k && use_prefill_v2_q6k && k_q6_k_soa_gemm_prefill_v2_w64) ||
                      (!is_q4k && !is_q6k && use_prefill_v2_iq4xs && k_iq4_xs_soa_gemm_prefill_v2_w64));
                 local[0] = 16u; local[1] = 16u;
                 global[0] = ((static_cast<size_t>(N) + 63u) / 64u) * 16u;
-                if (use_v3) {
+                if (use_v4) {
+                    k = is_q4k ? k_q4_k_soa_gemm_prefill_v4_w64 : (is_q6k ? k_q6_k_soa_gemm_prefill_v4_w64 : k_iq4_xs_soa_gemm_prefill_v4_w64);
+                    global[1] = ((static_cast<size_t>(M) + 63u) / 64u) * 16u;
+                } else if (use_v3) {
                     k = is_q4k ? k_q4_k_soa_gemm_prefill_v3_w64 : (is_q6k ? k_q6_k_soa_gemm_prefill_v3_w64 : k_iq4_xs_soa_gemm_prefill_v3_w64);
                     global[1] = ((static_cast<size_t>(M) + 63u) / 64u) * 16u;
                 } else if (use_v2) {
@@ -16667,6 +16841,8 @@ struct NexusOpenClGpu::Impl {
         rel_k(k_i2s_ternary_gemv_m1_w64); rel_k(k_nvfp4_gemv_m1_w64);
         rel_k(k_fp8_e4m3_block_gemm_f32); rel_k(k_eagle_micro_draft_f32);
         rel_k(k_grammar_mask_logits_f32);
+        rel_k(k_q4_k_soa_gemm_prefill_v4_w64); rel_k(k_q6_k_soa_gemm_prefill_v4_w64);
+        rel_k(k_iq4_xs_soa_gemm_prefill_v4_w64);
 
         if (prog) { api.clReleaseProgram(prog); prog = nullptr; }
         if (owns_q_dma && q_dma) { api.clReleaseCommandQueue(q_dma); }
@@ -16905,7 +17081,7 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         impl_->owns_q_dma = false;
     }
 
-    const char* srcs[68] = {
+    const char* srcs[69] = {
         kNexusOpenClKernelsPart1,
         kNexusOpenClKernelsPart2,
         kNexusOpenClKernelsPart3,
@@ -16973,8 +17149,9 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         kNexusOpenClKernelsPart65,
         kNexusOpenClKernelsPart66,
         kNexusOpenClKernelsPart67,
-        kNexusOpenClKernelsPart68};
-    const size_t src_lens[68] = {
+        kNexusOpenClKernelsPart68,
+        kNexusOpenClKernelsPart69};
+    const size_t src_lens[69] = {
         std::strlen(srcs[0]), std::strlen(srcs[1]), std::strlen(srcs[2]),
         std::strlen(srcs[3]), std::strlen(srcs[4]), std::strlen(srcs[5]),
         std::strlen(srcs[6]), std::strlen(srcs[7]), std::strlen(srcs[8]),
@@ -16997,14 +17174,15 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         std::strlen(srcs[57]), std::strlen(srcs[58]), std::strlen(srcs[59]),
         std::strlen(srcs[60]), std::strlen(srcs[61]),
         std::strlen(srcs[62]), std::strlen(srcs[63]), std::strlen(srcs[64]),
-        std::strlen(srcs[65]), std::strlen(srcs[66]), std::strlen(srcs[67])};
-    for (int pi = 0; pi < 68; ++pi) {
+        std::strlen(srcs[65]), std::strlen(srcs[66]), std::strlen(srcs[67]),
+        std::strlen(srcs[68])};
+    for (int pi = 0; pi < 69; ++pi) {
         if (src_lens[pi] >= 16380u) {
             if (err_out) *err_out = "OpenCL kernel literal Part" + std::to_string(pi + 1) + " exceeds MSVC C2026 limit";
             return false;
         }
     }
-    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 68u, srcs, src_lens, &st);
+    impl_->prog = impl_->api.clCreateProgramWithSource(impl_->ctx, 69u, srcs, src_lens, &st);
     if (st != CL_SUCCESS || !impl_->prog) {
         if (err_out) *err_out = "clCreateProgramWithSource failed rc=" + std::to_string(st);
         return false;
@@ -17359,7 +17537,10 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         !mk("nx_nvfp4_gemv_m1_w64", impl_->k_nvfp4_gemv_m1_w64) ||
         !mk("nx_fp8_e4m3_block_gemm_f32", impl_->k_fp8_e4m3_block_gemm_f32) ||
         !mk("nx_eagle_micro_draft_f32", impl_->k_eagle_micro_draft_f32) ||
-        !mk("nx_grammar_mask_logits_f32", impl_->k_grammar_mask_logits_f32)) {
+        !mk("nx_grammar_mask_logits_f32", impl_->k_grammar_mask_logits_f32) ||
+        !mk("nx_q4_k_soa_gemm_prefill_v4_w64", impl_->k_q4_k_soa_gemm_prefill_v4_w64) ||
+        !mk("nx_q6_k_soa_gemm_prefill_v4_w64", impl_->k_q6_k_soa_gemm_prefill_v4_w64) ||
+        !mk("nx_iq4_xs_soa_gemm_prefill_v4_w64", impl_->k_iq4_xs_soa_gemm_prefill_v4_w64)) {
         return false;
     }
 
@@ -17710,6 +17891,9 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
         log_kwg("nx_fp8_e4m3_block_gemm_f32", impl_->k_fp8_e4m3_block_gemm_f32, true, true);
         log_kwg("nx_eagle_micro_draft_f32", impl_->k_eagle_micro_draft_f32, false, true);
         log_kwg("nx_grammar_mask_logits_f32", impl_->k_grammar_mask_logits_f32, false, true);
+        log_kwg("nx_q4_k_soa_gemm_prefill_v4_w64", impl_->k_q4_k_soa_gemm_prefill_v4_w64, true, true);
+        log_kwg("nx_q6_k_soa_gemm_prefill_v4_w64", impl_->k_q6_k_soa_gemm_prefill_v4_w64, true, true);
+        log_kwg("nx_iq4_xs_soa_gemm_prefill_v4_w64", impl_->k_iq4_xs_soa_gemm_prefill_v4_w64, true, true);
     }
 
     float zero_f[4]{0.0f, 0.0f, 0.0f, 0.0f};
@@ -17773,6 +17957,9 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
     impl_->use_prefill_v3_q4k = false;
     impl_->use_prefill_v3_q6k = false;
     impl_->use_prefill_v3_iq4xs = false;
+    impl_->use_prefill_v4_q4k = false;
+    impl_->use_prefill_v4_q6k = false;
+    impl_->use_prefill_v4_iq4xs = false;
     {
         const uint32_t gN = 4096u, gK = 2048u, gM = 64u, nsb = gK >> 8u, ntiles = gN >> 3u;
         const size_t sb_tot = static_cast<size_t>(ntiles) * nsb * 8u;
@@ -17850,35 +18037,43 @@ bool NexusOpenClGpu::init(uint32_t device_index, uint64_t vram_budget_bytes, std
                 if (a > b) std::swap(a, b);
                 return b;
             };
-            auto gate3 = [&](cl_kernel k1, cl_kernel k2, cl_kernel k3, bool is_q6, double& o1, double& o2, double& o3) {
-                double s1[3], s2[3], s3[3];
-                s1[0] = bench_pf(k1, is_q6, 64u); s2[0] = bench_pf(k2, is_q6, 32u); s3[0] = bench_pf(k3, is_q6, 64u);
-                s3[1] = bench_pf(k3, is_q6, 64u); s1[1] = bench_pf(k1, is_q6, 64u); s2[1] = bench_pf(k2, is_q6, 32u);
-                s2[2] = bench_pf(k2, is_q6, 32u); s3[2] = bench_pf(k3, is_q6, 64u); s1[2] = bench_pf(k1, is_q6, 64u);
-                o1 = med3(s1[0], s1[1], s1[2]); o2 = med3(s2[0], s2[1], s2[2]); o3 = med3(s3[0], s3[1], s3[2]);
+            auto gate4 = [&](cl_kernel k1, cl_kernel k2, cl_kernel k3, cl_kernel k4, bool is_q6, double& o1, double& o2, double& o3, double& o4) {
+                double s1[3], s2[3], s3[3], s4[3];
+                s1[0] = bench_pf(k1, is_q6, 64u); s2[0] = bench_pf(k2, is_q6, 32u); s3[0] = bench_pf(k3, is_q6, 64u); s4[0] = bench_pf(k4, is_q6, 64u);
+                s4[1] = bench_pf(k4, is_q6, 64u); s1[1] = bench_pf(k1, is_q6, 64u); s2[1] = bench_pf(k2, is_q6, 32u); s3[1] = bench_pf(k3, is_q6, 64u);
+                s3[2] = bench_pf(k3, is_q6, 64u); s4[2] = bench_pf(k4, is_q6, 64u); s1[2] = bench_pf(k1, is_q6, 64u); s2[2] = bench_pf(k2, is_q6, 32u);
+                o1 = med3(s1[0], s1[1], s1[2]); o2 = med3(s2[0], s2[1], s2[2]);
+                o3 = med3(s3[0], s3[1], s3[2]); o4 = med3(s4[0], s4[1], s4[2]);
             };
-            double t_pf4_v1 = 1e9, t_pf4_v2 = 1e9, t_pf4_v3 = 1e9;
-            double t_pf6_v1 = 1e9, t_pf6_v2 = 1e9, t_pf6_v3 = 1e9;
-            double t_pfi_v1 = 1e9, t_pfi_v2 = 1e9, t_pfi_v3 = 1e9;
-            gate3(impl_->k_q4_k_soa_gemm_prefill_w64, impl_->k_q4_k_soa_gemm_prefill_v2_w64, impl_->k_q4_k_soa_gemm_prefill_v3_w64, false, t_pf4_v1, t_pf4_v2, t_pf4_v3);
-            gate3(impl_->k_q6_k_soa_gemm_prefill_w64, impl_->k_q6_k_soa_gemm_prefill_v2_w64, impl_->k_q6_k_soa_gemm_prefill_v3_w64, true,  t_pf6_v1, t_pf6_v2, t_pf6_v3);
-            gate3(impl_->k_iq4_xs_soa_gemm_prefill_w64, impl_->k_iq4_xs_soa_gemm_prefill_v2_w64, impl_->k_iq4_xs_soa_gemm_prefill_v3_w64, false, t_pfi_v1, t_pfi_v2, t_pfi_v3);
+            double t_pf4_v1 = 1e9, t_pf4_v2 = 1e9, t_pf4_v3 = 1e9, t_pf4_v4 = 1e9;
+            double t_pf6_v1 = 1e9, t_pf6_v2 = 1e9, t_pf6_v3 = 1e9, t_pf6_v4 = 1e9;
+            double t_pfi_v1 = 1e9, t_pfi_v2 = 1e9, t_pfi_v3 = 1e9, t_pfi_v4 = 1e9;
+            gate4(impl_->k_q4_k_soa_gemm_prefill_w64, impl_->k_q4_k_soa_gemm_prefill_v2_w64, impl_->k_q4_k_soa_gemm_prefill_v3_w64, impl_->k_q4_k_soa_gemm_prefill_v4_w64, false, t_pf4_v1, t_pf4_v2, t_pf4_v3, t_pf4_v4);
+            gate4(impl_->k_q6_k_soa_gemm_prefill_w64, impl_->k_q6_k_soa_gemm_prefill_v2_w64, impl_->k_q6_k_soa_gemm_prefill_v3_w64, impl_->k_q6_k_soa_gemm_prefill_v4_w64, true,  t_pf6_v1, t_pf6_v2, t_pf6_v3, t_pf6_v4);
+            gate4(impl_->k_iq4_xs_soa_gemm_prefill_w64, impl_->k_iq4_xs_soa_gemm_prefill_v2_w64, impl_->k_iq4_xs_soa_gemm_prefill_v3_w64, impl_->k_iq4_xs_soa_gemm_prefill_v4_w64, false, t_pfi_v1, t_pfi_v2, t_pfi_v3, t_pfi_v4);
             impl_->use_prefill_v2_q4k = (t_pf4_v2 < t_pf4_v1 * 0.98);
             impl_->use_prefill_v2_q6k = (t_pf6_v2 < t_pf6_v1 * 0.98);
             impl_->use_prefill_v2_iq4xs = (t_pfi_v2 < t_pfi_v1 * 0.98);
             impl_->use_prefill_v3_q4k = (t_pf4_v3 < std::min(t_pf4_v1, t_pf4_v2) * 0.98);
             impl_->use_prefill_v3_q6k = (t_pf6_v3 < std::min(t_pf6_v1, t_pf6_v2) * 0.98);
             impl_->use_prefill_v3_iq4xs = (t_pfi_v3 < std::min(t_pfi_v1, t_pfi_v2) * 0.98);
+            impl_->use_prefill_v4_q4k = (t_pf4_v4 < std::min(t_pf4_v1, std::min(t_pf4_v2, t_pf4_v3)) * 0.98);
+            impl_->use_prefill_v4_q6k = (t_pf6_v4 < std::min(t_pf6_v1, std::min(t_pf6_v2, t_pf6_v3)) * 0.98);
+            impl_->use_prefill_v4_iq4xs = (t_pfi_v4 < std::min(t_pfi_v1, std::min(t_pfi_v2, t_pfi_v3)) * 0.98);
             std::fprintf(stderr,
                 "[INFO] v60 Part63 gate: q4k_m1 v1=%.3fms v2=%.3fms(use=%d) pf_q4k v1=%.3fms v2=%.3fms(use=%d) pf_q6k v1=%.3fms v2=%.3fms(use=%d) pf_iq4xs v1=%.3fms v2=%.3fms(use=%d)\n"
-                "[INFO] v61 Part66 gate (4096x2048 M=64): pf_q4k v3=%.3fms(use=%d) pf_q6k v3=%.3fms(use=%d) pf_iq4xs v3=%.3fms(use=%d)\n",
+                "[INFO] v61 Part66 gate (4096x2048 M=64): pf_q4k v3=%.3fms(use=%d) pf_q6k v3=%.3fms(use=%d) pf_iq4xs v3=%.3fms(use=%d)\n"
+                "[INFO] v62 Part69 gate (4096x2048 M=64): pf_q4k v1=%.3fms v4=%.3fms(use=%d) pf_q6k v1=%.3fms v4=%.3fms(use=%d) pf_iq4xs v1=%.3fms v4=%.3fms(use=%d)\n",
                 t_q4_v1, t_q4_v2, int(impl_->use_q4k_soa_m1_v2),
                 t_pf4_v1, t_pf4_v2, int(impl_->use_prefill_v2_q4k),
                 t_pf6_v1, t_pf6_v2, int(impl_->use_prefill_v2_q6k),
                 t_pfi_v1, t_pfi_v2, int(impl_->use_prefill_v2_iq4xs),
                 t_pf4_v3, int(impl_->use_prefill_v3_q4k),
                 t_pf6_v3, int(impl_->use_prefill_v3_q6k),
-                t_pfi_v3, int(impl_->use_prefill_v3_iq4xs));
+                t_pfi_v3, int(impl_->use_prefill_v3_iq4xs),
+                t_pf4_v1, t_pf4_v4, int(impl_->use_prefill_v4_q4k),
+                t_pf6_v1, t_pf6_v4, int(impl_->use_prefill_v4_q6k),
+                t_pfi_v1, t_pfi_v4, int(impl_->use_prefill_v4_iq4xs));
         }
         if (bwq) impl_->api.clReleaseMemObject(bwq);
         if (bsc4) impl_->api.clReleaseMemObject(bsc4);
@@ -25414,13 +25609,19 @@ bool NexusOpenClGpu::soa_gemm_prefill_v3_gpu(uint64_t tid,
         if (err_out) *err_out = "soa_gemm_prefill_v3_gpu: tensor missing, non-SoA, or shape mismatch";
         return false;
     }
-    const bool use_v3 = (qtype == 12) ? impl_->use_prefill_v3_q4k
-                      : (qtype == 14) ? impl_->use_prefill_v3_q6k
-                                      : impl_->use_prefill_v3_iq4xs;
-    const bool use_v2 = !use_v3 && ((qtype == 12) ? impl_->use_prefill_v2_q4k
-                                  : (qtype == 14) ? impl_->use_prefill_v2_q6k
-                                                  : impl_->use_prefill_v2_iq4xs);
-    cl_kernel k = use_v3 ? ((qtype == 12) ? impl_->k_q4_k_soa_gemm_prefill_v3_w64
+    const bool use_v4 = (qtype == 12) ? impl_->use_prefill_v4_q4k
+                      : (qtype == 14) ? impl_->use_prefill_v4_q6k
+                                      : impl_->use_prefill_v4_iq4xs;
+    const bool use_v3 = !use_v4 && ((qtype == 12) ? impl_->use_prefill_v3_q4k
+                                  : (qtype == 14) ? impl_->use_prefill_v3_q6k
+                                                  : impl_->use_prefill_v3_iq4xs);
+    const bool use_v2 = !use_v4 && !use_v3 && ((qtype == 12) ? impl_->use_prefill_v2_q4k
+                                             : (qtype == 14) ? impl_->use_prefill_v2_q6k
+                                                             : impl_->use_prefill_v2_iq4xs);
+    cl_kernel k = use_v4 ? ((qtype == 12) ? impl_->k_q4_k_soa_gemm_prefill_v4_w64
+                          : (qtype == 14) ? impl_->k_q6_k_soa_gemm_prefill_v4_w64
+                                          : impl_->k_iq4_xs_soa_gemm_prefill_v4_w64)
+                : use_v3 ? ((qtype == 12) ? impl_->k_q4_k_soa_gemm_prefill_v3_w64
                           : (qtype == 14) ? impl_->k_q6_k_soa_gemm_prefill_v3_w64
                                           : impl_->k_iq4_xs_soa_gemm_prefill_v3_w64)
                 : use_v2 ? ((qtype == 12) ? impl_->k_q4_k_soa_gemm_prefill_v2_w64
@@ -33735,6 +33936,249 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
                                                                   ",all_spill=" + std::to_string(gpu.impl_->all_max_private_mem_spill) +
                                                                   ",quant_spill=" + std::to_string(gpu.impl_->quant_max_private_mem_spill) +
                                                                   ",vram_after=" + std::to_string(gpu.summary().vram_used_bytes - vram_61));
+
+                                                            // v62.0 SOVEREIGNTY Part69 self-tests (3 new checks: 175 -> 178+ PASS)
+                                                            const uint64_t vram_62 = gpu.summary().vram_used_bytes;
+                                                            auto rel_max62 = [](const std::vector<float>& a, const std::vector<float>& b) {
+                                                                float mr = 0.0f;
+                                                                for (size_t i = 0u; i < a.size(); ++i)
+                                                                    mr = std::max(mr, std::fabs(a[i] - b[i]) / std::max(1.0f, std::fabs(a[i])));
+                                                                return mr;
+                                                            };
+                                                            auto run_v4_direct = [&](uint64_t tid, int32_t qt,
+                                                                                     const std::vector<float>& xp,
+                                                                                     const std::vector<float>* bias_opt,
+                                                                                     int add_to_y,
+                                                                                     uint32_t pM, uint32_t pN, uint32_t pK,
+                                                                                     std::vector<float>& yout) -> bool {
+                                                                std::lock_guard<std::mutex> lk(gpu.impl_->mu);
+                                                                auto it = gpu.impl_->quant_tensors.find(tid);
+                                                                if (it == gpu.impl_->quant_tensors.end()) return false;
+                                                                cl_kernel k = (qt == 12) ? gpu.impl_->k_q4_k_soa_gemm_prefill_v4_w64
+                                                                            : (qt == 14) ? gpu.impl_->k_q6_k_soa_gemm_prefill_v4_w64
+                                                                                         : gpu.impl_->k_iq4_xs_soa_gemm_prefill_v4_w64;
+                                                                const size_t xb = xp.size() * 4u, yb = yout.size() * 4u;
+                                                                if (!k || !gpu.impl_->ensure_scratch(gpu.impl_->scratch_x, gpu.impl_->scratch_x_bytes, xb) ||
+                                                                    !gpu.impl_->ensure_scratch(gpu.impl_->scratch_y, gpu.impl_->scratch_y_bytes, yb) ||
+                                                                    !gpu.impl_->dma_upload(gpu.impl_->scratch_x, xp.data(), xb, true)) return false;
+                                                                if (add_to_y && !gpu.impl_->dma_upload(gpu.impl_->scratch_y, yout.data(), yb, true)) return false;
+                                                                cl_mem bias_arg = gpu.impl_->dummy_f32;
+                                                                cl_mem bias_tmp = nullptr;
+                                                                cl_int s = CL_SUCCESS;
+                                                                const int has_bias = (bias_opt && bias_opt->size() == pN) ? 1 : 0;
+                                                                if (has_bias) {
+                                                                    bias_tmp = gpu.impl_->api.clCreateBuffer(gpu.impl_->ctx, CL_MEM_READ_ONLY, bias_opt->size() * 4u, nullptr, &s);
+                                                                    if (s != CL_SUCCESS || !bias_tmp || !gpu.impl_->dma_upload(bias_tmp, bias_opt->data(), bias_opt->size() * 4u, true)) {
+                                                                        if (bias_tmp) gpu.impl_->api.clReleaseMemObject(bias_tmp);
+                                                                        return false;
+                                                                    }
+                                                                    bias_arg = bias_tmp;
+                                                                }
+                                                                int ai = 0;
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &it->second.d_qs);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &it->second.d_scales);
+                                                                if (qt == 14) {
+                                                                    s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint64_t), &it->second.soa_sc_off);
+                                                                    s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint64_t), &it->second.soa_d_off);
+                                                                }
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &gpu.impl_->scratch_x);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &bias_arg);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &gpu.impl_->scratch_y);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &pM);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &pN);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &pK);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(int), &has_bias);
+                                                                s |= gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(int), &add_to_y);
+                                                                const size_t l[2] = {16u, 16u};
+                                                                const size_t g[2] = {((static_cast<size_t>(pN) + 63u) / 64u) * 16u,
+                                                                                     ((static_cast<size_t>(pM) + 63u) / 64u) * 16u};
+                                                                s |= gpu.impl_->api.clEnqueueNDRangeKernel(gpu.impl_->queue, k, 2u, nullptr, g, l, 0u, nullptr, nullptr);
+                                                                const bool ok = (s == CL_SUCCESS) && gpu.impl_->dma_download(gpu.impl_->scratch_y, yout.data(), yb);
+                                                                if (bias_tmp) gpu.impl_->api.clReleaseMemObject(bias_tmp);
+                                                                return ok;
+                                                            };
+                                                            // 1) Part69: Q4_K v4 parity (odd + aligned float4 epilogue, bias+add) & 4096x2048 M=64 BW gate
+                                                            bool ok62_q4 = true;
+                                                            float e62_q4 = 999.0f, e62_q4_ba = 999.0f, e62_q4_api = 999.0f;
+                                                            double g62_v1 = 0.0, g62_v4 = 0.0;
+                                                            {
+                                                                const uint32_t pN = 133u, pK = 512u, pM = 71u;
+                                                                std::vector<uint8_t> rq4; std::vector<float> fq4;
+                                                                mk_q4k(pN, pK, 0x62120001u, rq4, fq4);
+                                                                std::vector<float> xp(static_cast<size_t>(pM) * pK), bp(pN);
+                                                                for (size_t i = 0u; i < xp.size(); ++i) xp[i] = std::sin(static_cast<float>(i) * 0.017f) * 0.35f;
+                                                                for (uint32_t j = 0u; j < pN; ++j) bp[j] = std::cos(static_cast<float>(j) * 0.11f) * 0.2f;
+                                                                set_soa_env60("force");
+                                                                ok62_q4 = gpu.put_tensor_quant(2201ull, 12, rq4.data(), rq4.size(), pN, pK, &err);
+                                                                set_soa_env60("");
+                                                                std::vector<float> y0(static_cast<size_t>(pM) * pN, 0.0f), ya(y0.size(), 0.0f), yba(y0.size(), 0.25f);
+                                                                ok62_q4 = ok62_q4 &&
+                                                                    run_v4_direct(2201ull, 12, xp, nullptr, 0, pM, pN, pK, y0) &&
+                                                                    run_v4_direct(2201ull, 12, xp, &bp, 1, pM, pN, pK, yba) &&
+                                                                    gpu.soa_gemm_prefill_v3_gpu(2201ull, 12, xp.data(), pM, pN, pK, ya.data(), &err);
+                                                                if (ok62_q4) {
+                                                                    auto r4 = cpu_mm(xp, fq4, pM, pN, pK);
+                                                                    std::vector<float> rba(r4.size());
+                                                                    for (uint32_t m = 0u; m < pM; ++m)
+                                                                        for (uint32_t n = 0u; n < pN; ++n)
+                                                                            rba[static_cast<size_t>(m) * pN + n] = r4[static_cast<size_t>(m) * pN + n] + bp[n] + 0.25f;
+                                                                    e62_q4 = rel_max62(r4, y0);
+                                                                    e62_q4_ba = rel_max62(rba, yba);
+                                                                    e62_q4_api = rel_max62(r4, ya);
+                                                                }
+                                                                gpu.remove_quant_tensor(2201ull);
+                                                                // Aligned N=128 float4 epilogue parity with bias+add
+                                                                const uint32_t aN = 128u, aK = 512u, aM = 64u;
+                                                                std::vector<uint8_t> rq4a; std::vector<float> fq4a;
+                                                                mk_q4k(aN, aK, 0x62120002u, rq4a, fq4a);
+                                                                std::vector<float> xa(static_cast<size_t>(aM) * aK), ba_v(aN);
+                                                                for (size_t i = 0u; i < xa.size(); ++i) xa[i] = std::sin(static_cast<float>(i) * 0.013f) * 0.3f;
+                                                                for (uint32_t j = 0u; j < aN; ++j) ba_v[j] = std::sin(static_cast<float>(j) * 0.09f) * 0.15f;
+                                                                set_soa_env60("force");
+                                                                const bool aok = gpu.put_tensor_quant(2204ull, 12, rq4a.data(), rq4a.size(), aN, aK, &err);
+                                                                set_soa_env60("");
+                                                                std::vector<float> yal(static_cast<size_t>(aM) * aN, -0.5f);
+                                                                if (aok && run_v4_direct(2204ull, 12, xa, &ba_v, 1, aM, aN, aK, yal)) {
+                                                                    auto ra = cpu_mm(xa, fq4a, aM, aN, aK);
+                                                                    for (uint32_t m = 0u; m < aM; ++m)
+                                                                        for (uint32_t n = 0u; n < aN; ++n)
+                                                                            ra[static_cast<size_t>(m) * aN + n] += ba_v[n] - 0.5f;
+                                                                    e62_q4_ba = std::max(e62_q4_ba, rel_max62(ra, yal));
+                                                                } else {
+                                                                    ok62_q4 = false;
+                                                                }
+                                                                if (aok) gpu.remove_quant_tensor(2204ull);
+                                                                // 4096x2048 M=64 Q4_K v1 vs v4 GB/s probe
+                                                                const uint32_t bN = 4096u, bK = 2048u;
+                                                                std::vector<uint8_t> bq4(static_cast<size_t>(bN) * (bK / 256u) * 144u, 0x22u);
+                                                                std::vector<float> bx(static_cast<size_t>(64u) * bK, 0.01f);
+                                                                set_soa_env60("force");
+                                                                const bool bok62 = gpu.put_tensor_quant(2211ull, 12, bq4.data(), bq4.size(), bN, bK, &err);
+                                                                set_soa_env60("");
+                                                                if (bok62) {
+                                                                    {
+                                                                        std::lock_guard<std::mutex> lk(gpu.impl_->mu);
+                                                                        auto it = gpu.impl_->quant_tensors.find(2211ull);
+                                                                        if (it != gpu.impl_->quant_tensors.end() &&
+                                                                            gpu.impl_->ensure_scratch(gpu.impl_->scratch_x, gpu.impl_->scratch_x_bytes, bx.size() * 4u) &&
+                                                                            gpu.impl_->ensure_scratch(gpu.impl_->scratch_y, gpu.impl_->scratch_y_bytes, static_cast<size_t>(64u) * bN * 4u) &&
+                                                                            gpu.impl_->dma_upload(gpu.impl_->scratch_x, bx.data(), bx.size() * 4u)) {
+                                                                            const int z0 = 0;
+                                                                            auto tm_pf = [&](cl_kernel k) -> double {
+                                                                                const uint32_t m64 = 64u;
+                                                                                int ai = 0;
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &it->second.d_qs);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &it->second.d_scales);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &gpu.impl_->scratch_x);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &gpu.impl_->dummy_f32);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(cl_mem), &gpu.impl_->scratch_y);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &m64);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &bN);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(uint32_t), &bK);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(int), &z0);
+                                                                                gpu.impl_->api.clSetKernelArg(k, ai++, sizeof(int), &z0);
+                                                                                const size_t l[2] = {16u, 16u}, g[2] = {(static_cast<size_t>(bN) / 64u) * 16u, 16u};
+                                                                                for (int w = 0; w < 3; ++w) gpu.impl_->api.clEnqueueNDRangeKernel(gpu.impl_->queue, k, 2u, nullptr, g, l, 0u, nullptr, nullptr);
+                                                                                gpu.impl_->api.clFinish(gpu.impl_->queue);
+                                                                                const auto t0 = SteadyClock::now();
+                                                                                for (int r = 0; r < 10; ++r) gpu.impl_->api.clEnqueueNDRangeKernel(gpu.impl_->queue, k, 2u, nullptr, g, l, 0u, nullptr, nullptr);
+                                                                                gpu.impl_->api.clFinish(gpu.impl_->queue);
+                                                                                const double ab = double(bq4.size()) + 64.0 * double(bK + bN) * 4.0;
+                                                                                return (10.0 * ab) / std::max(1e-9, std::chrono::duration<double>(SteadyClock::now() - t0).count()) / 1e9;
+                                                                            };
+                                                                            g62_v1 = tm_pf(gpu.impl_->k_q4_k_soa_gemm_prefill_w64);
+                                                                            g62_v4 = tm_pf(gpu.impl_->k_q4_k_soa_gemm_prefill_v4_w64);
+                                                                        }
+                                                                    }
+                                                                    gpu.remove_quant_tensor(2211ull);
+                                                                } else {
+                                                                    ok62_q4 = false;
+                                                                }
+                                                            }
+                                                            check("opencl_v62_part69_prefill_v4_q4k_parity_and_gate",
+                                                                  ok62_q4 && e62_q4 < 1e-4f && e62_q4_ba < 2e-4f && e62_q4_api < 1e-4f &&
+                                                                  gpu.summary().vram_used_bytes == vram_62,
+                                                                  "e_q4=" + std::to_string(e62_q4) + ",e_ba=" + std::to_string(e62_q4_ba) +
+                                                                  ",e_api=" + std::to_string(e62_q4_api) +
+                                                                  ",v1_gbps=" + std::to_string(g62_v1) + ",v4_gbps=" + std::to_string(g62_v4) +
+                                                                  ",use_v4=" + std::to_string(int(gpu.impl_->use_prefill_v4_q4k)) +
+                                                                  ",vram_after=" + std::to_string(gpu.summary().vram_used_bytes - vram_62));
+
+                                                            // 2) Part69: Q6_K and IQ4_XS v4 parity (odd + aligned, bias+add, API dispatch)
+                                                            bool ok62_qi = true;
+                                                            float e62_q6 = 999.0f, e62_iq = 999.0f, e62_q6_ba = 999.0f, e62_iq_ba = 999.0f;
+                                                            {
+                                                                const uint32_t pN = 133u, pK = 512u, pM = 71u;
+                                                                std::vector<uint8_t> rq6, ri4; std::vector<float> fq6, fi4;
+                                                                mk_q6k(pN, pK, 0x62140001u, rq6, fq6);
+                                                                mk_iq4xs(pN, pK, 0x62230001u, ri4, fi4);
+                                                                std::vector<float> xp(static_cast<size_t>(pM) * pK), bp(pN);
+                                                                for (size_t i = 0u; i < xp.size(); ++i) xp[i] = std::sin(static_cast<float>(i) * 0.021f) * 0.35f;
+                                                                for (uint32_t j = 0u; j < pN; ++j) bp[j] = std::sin(static_cast<float>(j) * 0.07f) * 0.25f;
+                                                                set_soa_env60("force");
+                                                                ok62_qi = gpu.put_tensor_quant(2202ull, 14, rq6.data(), rq6.size(), pN, pK, &err) &&
+                                                                          gpu.put_tensor_quant(2203ull, 23, ri4.data(), ri4.size(), pN, pK, &err);
+                                                                set_soa_env60("");
+                                                                std::vector<float> y6(static_cast<size_t>(pM) * pN, 0.0f), y6a(y6.size(), 0.0f), y6b(y6.size(), 0.5f);
+                                                                std::vector<float> yi(y6.size(), 0.0f), yia(y6.size(), 0.0f), yib(y6.size(), -0.25f);
+                                                                ok62_qi = ok62_qi &&
+                                                                    run_v4_direct(2202ull, 14, xp, nullptr, 0, pM, pN, pK, y6) &&
+                                                                    run_v4_direct(2202ull, 14, xp, &bp, 1, pM, pN, pK, y6b) &&
+                                                                    gpu.soa_gemm_prefill_v3_gpu(2202ull, 14, xp.data(), pM, pN, pK, y6a.data(), &err) &&
+                                                                    run_v4_direct(2203ull, 23, xp, nullptr, 0, pM, pN, pK, yi) &&
+                                                                    run_v4_direct(2203ull, 23, xp, &bp, 1, pM, pN, pK, yib) &&
+                                                                    gpu.soa_gemm_prefill_v3_gpu(2203ull, 23, xp.data(), pM, pN, pK, yia.data(), &err);
+                                                                if (ok62_qi) {
+                                                                    auto r6 = cpu_mm(xp, fq6, pM, pN, pK);
+                                                                    auto ri = cpu_mm(xp, fi4, pM, pN, pK);
+                                                                    std::vector<float> r6b(r6.size()), rib(ri.size());
+                                                                    for (uint32_t m = 0u; m < pM; ++m) {
+                                                                        for (uint32_t n = 0u; n < pN; ++n) {
+                                                                            const size_t oi = static_cast<size_t>(m) * pN + n;
+                                                                            r6b[oi] = r6[oi] + bp[n] + 0.5f;
+                                                                            rib[oi] = ri[oi] + bp[n] - 0.25f;
+                                                                        }
+                                                                    }
+                                                                    e62_q6 = std::max(rel_max62(r6, y6), rel_max62(r6, y6a));
+                                                                    e62_iq = std::max(rel_max62(ri, yi), rel_max62(ri, yia));
+                                                                    e62_q6_ba = rel_max62(r6b, y6b);
+                                                                    e62_iq_ba = rel_max62(rib, yib);
+                                                                }
+                                                                gpu.remove_quant_tensor(2202ull);
+                                                                gpu.remove_quant_tensor(2203ull);
+                                                            }
+                                                            check("opencl_v62_part69_prefill_v4_q6k_iq4xs_parity",
+                                                                  ok62_qi && e62_q6 < 1e-4f && e62_iq < 1e-4f && e62_q6_ba < 1e-4f && e62_iq_ba < 1e-4f &&
+                                                                  gpu.summary().vram_used_bytes == vram_62,
+                                                                  "e_q6=" + std::to_string(e62_q6) + ",e_q6_ba=" + std::to_string(e62_q6_ba) +
+                                                                  ",e_iq=" + std::to_string(e62_iq) + ",e_iq_ba=" + std::to_string(e62_iq_ba) +
+                                                                  ",use_v4_q6=" + std::to_string(int(gpu.impl_->use_prefill_v4_q6k)) +
+                                                                  ",use_v4_iq=" + std::to_string(int(gpu.impl_->use_prefill_v4_iq4xs)) +
+                                                                  ",vram_after=" + std::to_string(gpu.summary().vram_used_bytes - vram_62));
+
+                                                            // 3) Part69: explicit private_mem_spill == 0 B audit + clean VRAM
+                                                            cl_ulong sp62_q4 = 999ull, sp62_q6 = 999ull, sp62_iq = 999ull;
+                                                            bool ok62_sp = false;
+                                                            {
+                                                                std::lock_guard<std::mutex> lk(gpu.impl_->mu);
+                                                                ok62_sp = gpu.impl_->k_q4_k_soa_gemm_prefill_v4_w64 &&
+                                                                          gpu.impl_->k_q6_k_soa_gemm_prefill_v4_w64 &&
+                                                                          gpu.impl_->k_iq4_xs_soa_gemm_prefill_v4_w64 &&
+                                                                          gpu.impl_->api.clGetKernelWorkGroupInfo(gpu.impl_->k_q4_k_soa_gemm_prefill_v4_w64, gpu.impl_->device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(sp62_q4), &sp62_q4, nullptr) == CL_SUCCESS &&
+                                                                          gpu.impl_->api.clGetKernelWorkGroupInfo(gpu.impl_->k_q6_k_soa_gemm_prefill_v4_w64, gpu.impl_->device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(sp62_q6), &sp62_q6, nullptr) == CL_SUCCESS &&
+                                                                          gpu.impl_->api.clGetKernelWorkGroupInfo(gpu.impl_->k_iq4_xs_soa_gemm_prefill_v4_w64, gpu.impl_->device, CL_KERNEL_PRIVATE_MEM_SIZE, sizeof(sp62_iq), &sp62_iq, nullptr) == CL_SUCCESS;
+                                                            }
+                                                            check("opencl_v62_part69_zero_spill_and_vram_clean",
+                                                                  ok62_sp && sp62_q4 == 0ull && sp62_q6 == 0ull && sp62_iq == 0ull &&
+                                                                  gpu.impl_->all_max_private_mem_spill == 0ull &&
+                                                                  gpu.impl_->quant_max_private_mem_spill == 0ull &&
+                                                                  gpu.summary().vram_used_bytes == vram_62,
+                                                                  "v4_q4_spill=" + std::to_string(sp62_q4) +
+                                                                  ",v4_q6_spill=" + std::to_string(sp62_q6) +
+                                                                  ",v4_iq_spill=" + std::to_string(sp62_iq) +
+                                                                  ",all_spill=" + std::to_string(gpu.impl_->all_max_private_mem_spill) +
+                                                                  ",quant_spill=" + std::to_string(gpu.impl_->quant_max_private_mem_spill) +
+                                                                  ",vram_after=" + std::to_string(gpu.summary().vram_used_bytes - vram_62));
                                                         }
                                                 }
                                             }

@@ -27,22 +27,22 @@ void main() {
     uint t = gl_WorkGroupID.x * 4u + wy;
     uint m = gl_WorkGroupID.y;
 
-    bool active = (m < pc.M && t < pc.kv_len);
-    bool masked = active && (pc.causal != 0u) && (t > (pc.seq_offset + m));
-    bool do_eval = active && !masked;
+    bool is_active = (m < pc.M && t < pc.kv_len);
+    bool masked = is_active && (pc.causal != 0u) && (t > (pc.seq_offset + m));
+    bool do_eval = is_active && !masked;
     float eff_scale = (pc.scale != 0.0) ? pc.scale : inversesqrt(max(float(pc.d_idx), 1.0));
 
     float sum = 0.0;
     uint k_base = t * pc.d_idx;
     for (uint ih = 0u; ih < pc.n_idx_heads; ++ih) {
-        float dot = 0.0;
+        float acc_dot = 0.0;
         if (do_eval) {
             uint q_base = (m * pc.n_idx_heads + ih) * pc.d_idx;
             for (uint d = lane; d < pc.d_idx; d += 32u) {
-                dot += q_idx[q_base + d] * k_idx[k_base + d];
+                acc_dot += q_idx[q_base + d] * k_idx[k_base + d];
             }
         }
-        s_red[wy][lane] = dot;
+        s_red[wy][lane] = acc_dot;
         barrier();
         for (uint s = 16u; s > 0u; s >>= 1u) {
             if (lane < s) s_red[wy][lane] += s_red[wy][lane + s];
@@ -54,7 +54,7 @@ void main() {
         }
         barrier();
     }
-    if (lane == 0u && active) {
+    if (lane == 0u && is_active) {
         scores[m * pc.kv_len + t] = masked ? -3.402823466e+38 : sum;
     }
 }

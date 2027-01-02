@@ -27,7 +27,10 @@ from nexus.cloud.supercluster import (
     PDNodeConfig,
     PDTransferError,
     PDTransferReceipt,
+    PDTransportBackend,
     PDValidationError,
+    RdmaTransportUnavailableError,
+    ShmRingPDTransport,
     WeakNodeProfile,
     _NXPD_CHUNK_HDR,
     _NXPD_CREDIT_HDR,
@@ -40,6 +43,9 @@ from nexus.cloud.supercluster import (
     _NXPD_VERSION,
     _recv_exact,
     build_pd_ssl_context,
+    probe_rdma_transport,
+    register_rdma_provider,
+    unregister_rdma_provider,
 )
 
 
@@ -663,6 +669,142 @@ def test_pd_multinode_routing_and_clean_teardown() -> None:
 
     with pytest.raises(PDTransferError):
         coord.transfer_kv_pages([b"x" * 64], request_id="after-close")
+
+
+def test_pd_shm_ring_zero_copy_wraparound_crc_and_unlink() -> None:
+    ring_name = "nxpdr_v62_rt_01"
+    with ShmRingPDTransport(ring_name, capacity_bytes=1024, create=True) as ring:
+        assert isinstance(ring, PDTransportBackend)
+
+        p1 = [b"A" * 256, b"B" * 256]
+        s1 = ring.send_pages(p1, request_id="r-ring-1", page_ids=[0, 1], layer_id=2)
+        assert s1["zero_copy"] is True
+        assert s1["wrapped"] is False
+
+        info1, views1 = ring.recv_pages(request_id="r-ring-1", release_view=False)
+        assert len(views1) == 2
+        assert all(isinstance(v, memoryview) for v in views1)
+        # Verify true zero-copy: view directly aliases the shared memory buffer object.
+        assert views1[0].obj is ring._shm.buf.obj
+        assert [bytes(v) for v in views1] == p1
+        ring.release_views(views1, view_token=info1["view_token"])
+
+        # Second write forces wrap-around sentinel because ~656 bytes remain at end < 656 slot!
+        p2 = [b"C" * 256, b"D" * 256]
+        s2 = ring.send_pages(p2, request_id="r-ring-2", page_ids=[2, 3], layer_id=2)
+        assert s2["wrapped"] is True
+        assert ring.status()["wraps"] >= 1
+
+        # Ring overflow check while p2 is still unread (capacity=1024 cannot fit a second 600+B slot).
+        with pytest.raises(PDBackpressureError):
+            ring.send_pages([b"E" * 256, b"F" * 256], request_id="r-ring-ovf")
+
+        # Tamper with 1 byte inside SHM payload region -> CRC32 integrity error.
+        probe_shm = shared_memory.SharedMemory(name=ring_name, create=False)
+        try:
+            assert probe_shm.buf is not None
+            tamper_off = int(s2["payload_offset"]) + 17
+            orig = probe_shm.buf[tamper_off]
+            probe_shm.buf[tamper_off] ^= 0x5A
+            with pytest.raises(PDIntegrityError):
+                ring.recv_pages(request_id="r-ring-2", release_view=False)
+            # Restore byte and confirm clean zero-copy read succeeds.
+            probe_shm.buf[tamper_off] = orig
+        finally:
+            probe_shm.close()
+
+        info2, views2 = ring.recv_pages(request_id="r-ring-2", release_view=False)
+        assert [bytes(v) for v in views2] == p2
+        ring.release_views(views2, view_token=info2["view_token"])
+        assert ring.status()["used_bytes"] == 0
+        assert ring.status()["open_views"] == 0
+
+    with pytest.raises(FileNotFoundError):
+        shared_memory.SharedMemory(name=ring_name, create=False)
+
+    # Coordinator integration with transport="shm_ring"
+    nodes = [
+        PDNodeConfig("pf-r", role="prefill"),
+        PDNodeConfig("dc-r", role="decode", max_queue_bytes=1024 * 1024),
+    ]
+    with DisaggregatedPDCoordinator(nodes, ring_capacity_bytes=8192) as coord:
+        pages = [b"X" * 512, b"Y" * 512]
+        rcpt = coord.transfer_kv_pages(pages, request_id="coord-ring-1", transport="shm_ring")
+        assert rcpt.transport == "shm_ring"
+        assert coord.get_received_pages("dc-r", "coord-ring-1") == pages
+        assert coord.status()["open_ring_transports"] == 0
+
+
+def test_pd_rdma_unavailable_honest_probe_and_connection_cap() -> None:
+    unregister_rdma_provider()
+    probe = probe_rdma_transport()
+    assert probe["rdma_available"] is False
+    assert probe["provider"] is None
+    assert "shm_ring" in probe["supported_transports"]
+    assert "rdma" not in probe["supported_transports"]
+
+    nodes = [
+        PDNodeConfig("pf-cap", role="prefill"),
+        PDNodeConfig("dc-cap", role="decode", max_queue_bytes=65536),
+    ]
+    with DisaggregatedPDCoordinator(nodes, max_concurrent_connections=2, io_timeout_s=2.0) as coord:
+        assert coord.status()["rdma_available"] is False
+        assert coord.status()["max_concurrent_connections"] == 2
+        with pytest.raises(RdmaTransportUnavailableError):
+            coord.transfer_kv_pages([b"R" * 64], request_id="rdma-denied", transport="rdma")
+
+        # Verify explicit external provider registration/unregistration hook
+        class _DummyProvider:
+            name = "rdma"
+
+            def send_pages(self, pages, *, request_id, page_ids=None, layer_id=0):
+                _ = (pages, request_id, page_ids, layer_id)
+                return {"chunks_transferred": 1, "backpressure_stalls": 0}
+
+            def recv_pages(self, *, request_id=None, release_view=False):
+                _ = (request_id, release_view)
+                return ({}, [])
+
+            def close(self) -> None:
+                pass
+
+        register_rdma_provider("ucx-test", _DummyProvider())
+        try:
+            assert probe_rdma_transport()["rdma_available"] is True
+            r_ext = coord.transfer_kv_pages([b"R" * 64], request_id="rdma-ext", transport="rdma")
+            assert r_ext.transport == "rdma"
+        finally:
+            unregister_rdma_provider()
+        assert probe_rdma_transport()["rdma_available"] is False
+
+        # Verify max_concurrent_connections=2 rejects a 3rd simultaneous TCP socket cleanly
+        host, port = coord.node_endpoint("dc-cap")
+        held: list[socket.socket] = []
+        try:
+            for _ in range(2):
+                s = socket.create_connection((host, port), timeout=2.0)
+                held.append(s)
+            # Send minimal handshake on 3rd socket; loop accepts & rejects immediately over cap
+            # Wait deterministically until server tracks both held sockets without any sleep.
+            deadline_iters = 0
+            while coord.status()["nodes"]["dc-cap"]["active_connections"] < 2 and deadline_iters < 100000:
+                deadline_iters += 1
+            with socket.create_connection((host, port), timeout=2.0) as extra:
+                err = _recv_raw_err(extra)
+                assert err["error_type"] == "PDBackpressureError"
+            assert coord.status()["connection_limit_rejections"] >= 1
+        finally:
+            for s in held:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    st = coord.status()
+    assert st["open_listeners"] == 0
+    assert st["open_sockets"] == 0
+    assert st["open_ring_transports"] == 0
+    assert st["alive_threads"] == 0
 
 
 def test_pd_zero_sleep_ast_audit() -> None:

@@ -1,0 +1,527 @@
+{
+  "version": "62.0.0",
+  "codename": "SOVEREIGNTY",
+  "anonymized": true,
+  "external_cli": "external_vulkan_cpu_bench_cli",
+  "external_cli_version": "load_backend: loaded RPC backend from <path>\nggml_vulkan: Found 1 Vulkan devices:\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | reba",
+  "session_note": "Measured live on the same machine immediately after v62_real_models.json (sequential, no concurrent GPU/CPU workloads).",
+  "comparisons": [
+    {
+      "id": "M2",
+      "structural_label": "4.6B PLE+SWA Q4_0/Q6_K GGUF",
+      "nexus_gpu": {
+        "row_id": "4_46b_gpu",
+        "status": "ok",
+        "backend_mode": "gpu_v8_omnipotence",
+        "pp64_tok_s": 381.356,
+        "prefill_prompt_tok_s": 136.185,
+        "tg_tok_s": 29.431,
+        "tokens_generated": 32
+      },
+      "nexus_cpu": {
+        "row_id": "3_46b_cpu",
+        "status": "ok",
+        "backend_mode": "cpu_streaming",
+        "pp64_tok_s": 51.434,
+        "prefill_prompt_tok_s": 51.45,
+        "tg_tok_s": 10.005,
+        "tokens_generated": 32
+      },
+      "external_vulkan": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "99",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 39.2,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 687.962,
+            "stddev_ts": 38.835,
+            "avg_ns": 93176900,
+            "stddev_ns": 5259743
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 24.07,
+            "stddev_ts": 0.191,
+            "avg_ns": 1329506000,
+            "stddev_ns": 10572519
+          }
+        ],
+        "metrics": {
+          "pp64": 687.962,
+          "tg32": 24.07,
+          "tg16": null,
+          "tg": 24.07
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "external_cpu": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "0",
+          "-t",
+          "6",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 17.7,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 92.11,
+            "stddev_ts": 0.427,
+            "avg_ns": 694825250,
+            "stddev_ns": 3223911
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 5.163,
+            "stddev_ts": 0.335,
+            "avg_ns": 6210956400,
+            "stddev_ns": 402493806
+          }
+        ],
+        "metrics": {
+          "pp64": 92.11,
+          "tg32": 5.163,
+          "tg16": null,
+          "tg": 5.163
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "nexus_vs_vulkan_pp64_x": 0.554,
+      "nexus_vs_vulkan_tg_x": 1.223,
+      "nexus_vs_cpu_pp64_x": 0.558,
+      "nexus_vs_cpu_tg_x": 1.938,
+      "nexus_gpu_vs_vulkan_pp64_note": "exact_pp64",
+      "nexus_cpu_vs_cpu_pp64_note": "exact_pp64",
+      "verdict_vulkan": "mixed",
+      "verdict_cpu": "mixed",
+      "verdict": "mixed"
+    },
+    {
+      "id": "M3",
+      "structural_label": "9.2B DeltaNet Q4_K/Q6_K GGUF",
+      "nexus_gpu": {
+        "row_id": "6_92b_gpu",
+        "status": "ok",
+        "backend_mode": "gpu_v8_omnipotence",
+        "pp64_tok_s": 144.332,
+        "prefill_prompt_tok_s": 46.295,
+        "tg_tok_s": 18.474,
+        "tokens_generated": 32
+      },
+      "nexus_cpu": {
+        "row_id": "5_92b_cpu",
+        "status": "ok",
+        "backend_mode": "cpu_streaming",
+        "pp64_tok_s": 35.65,
+        "prefill_prompt_tok_s": 19.481,
+        "tg_tok_s": 4.82,
+        "tokens_generated": 32
+      },
+      "external_vulkan": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "99",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 101.4,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 63.929,
+            "stddev_ts": 4.148,
+            "avg_ns": 1003217450,
+            "stddev_ns": 65096886
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 15.639,
+            "stddev_ts": 0.045,
+            "avg_ns": 2046230950,
+            "stddev_ns": 5952637
+          }
+        ],
+        "metrics": {
+          "pp64": 63.929,
+          "tg32": 15.639,
+          "tg16": null,
+          "tg": 15.639
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "external_cpu": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "0",
+          "-t",
+          "6",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 125.67,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 28.209,
+            "stddev_ts": 2.139,
+            "avg_ns": 2275283650,
+            "stddev_ns": 172560853
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 0.952,
+            "stddev_ts": 0.792,
+            "avg_ns": 51425233800,
+            "stddev_ns": 2256955273
+          }
+        ],
+        "metrics": {
+          "pp64": 28.209,
+          "tg32": 0.952,
+          "tg16": null,
+          "tg": 0.952
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "nexus_vs_vulkan_pp64_x": 2.258,
+      "nexus_vs_vulkan_tg_x": 1.181,
+      "nexus_vs_cpu_pp64_x": 1.264,
+      "nexus_vs_cpu_tg_x": 5.063,
+      "nexus_gpu_vs_vulkan_pp64_note": "exact_pp64",
+      "nexus_cpu_vs_cpu_pp64_note": "exact_pp64",
+      "verdict_vulkan": "win",
+      "verdict_cpu": "win",
+      "verdict": "win"
+    },
+    {
+      "id": "M4",
+      "structural_label": "9.2B DeltaNet IQ3_S/IQ3_XXS GGUF",
+      "nexus_gpu": {
+        "row_id": "8_92b_iq3_gpu",
+        "status": "unsupported_arch_op",
+        "backend_mode": null,
+        "pp64_tok_s": null,
+        "prefill_prompt_tok_s": null,
+        "tg_tok_s": null,
+        "tokens_generated": null
+      },
+      "nexus_cpu": null,
+      "external_vulkan": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "99",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 50.68,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 116.96,
+            "stddev_ts": 1.254,
+            "avg_ns": 547227300,
+            "stddev_ns": 5868844
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 99,
+            "n_threads": 6,
+            "avg_ts": 16.769,
+            "stddev_ts": 0.355,
+            "avg_ns": 1908729500,
+            "stddev_ns": 40366604
+          }
+        ],
+        "metrics": {
+          "pp64": 116.96,
+          "tg32": 16.769,
+          "tg16": null,
+          "tg": 16.769
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "external_cpu": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "32",
+          "-r",
+          "2",
+          "-ngl",
+          "0",
+          "-t",
+          "6",
+          "-o",
+          "json"
+        ],
+        "status": "ok",
+        "exit_code": 0,
+        "elapsed_s": 56.01,
+        "rows": [
+          {
+            "test": "pp64",
+            "n_prompt": 64,
+            "n_gen": 0,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 23.263,
+            "stddev_ts": 13.192,
+            "avg_ns": 3278199650,
+            "stddev_ns": 1859010385
+          },
+          {
+            "test": "tg32",
+            "n_prompt": 0,
+            "n_gen": 32,
+            "n_gpu_layers": 0,
+            "n_threads": 6,
+            "avg_ts": 1.726,
+            "stddev_ts": 0.495,
+            "avg_ns": 19338351600,
+            "stddev_ns": 3509389903
+          }
+        ],
+        "metrics": {
+          "pp64": 23.263,
+          "tg32": 1.726,
+          "tg16": null,
+          "tg": 1.726
+        },
+        "stderr_tail": ":\nggml_vulkan: 0 = Radeon RX 590 Series (AMD proprietary driver) | uma: 0 | rebar: 0 | fp16: 0 | bf16: 0 | fp4: 0 | warp size: 64 | shared memory: 32768 | int dot: 0 | matrix cores: none\nload_backend: loaded Vulkan backend from <path>\nload_backend: loaded CPU backend from <path>"
+      },
+      "nexus_vs_vulkan_pp64_x": null,
+      "nexus_vs_vulkan_tg_x": null,
+      "nexus_vs_cpu_pp64_x": null,
+      "nexus_vs_cpu_tg_x": null,
+      "nexus_gpu_vs_vulkan_pp64_note": "unavailable",
+      "nexus_cpu_vs_cpu_pp64_note": "unavailable",
+      "verdict_vulkan": "unsupported",
+      "verdict_cpu": "not_run",
+      "verdict": "unsupported"
+    },
+    {
+      "id": "M5",
+      "structural_label": "27.3B oversize Q4_K/Q3_K/IQ4_XS GGUF",
+      "nexus_gpu": null,
+      "nexus_cpu": {
+        "row_id": "9_27b_oversize_stream",
+        "status": "timeout_hdd_streaming",
+        "backend_mode": "cpu_streaming",
+        "pp64_tok_s": null,
+        "prefill_prompt_tok_s": null,
+        "tg_tok_s": null,
+        "tokens_generated": null
+      },
+      "external_vulkan": null,
+      "external_cpu": {
+        "flags": [
+          "-p",
+          "64",
+          "-n",
+          "16",
+          "-r",
+          "1",
+          "-ngl",
+          "0",
+          "-t",
+          "6",
+          "-o",
+          "json"
+        ],
+        "status": "timeout",
+        "exit_code": -999,
+        "elapsed_s": 901.99,
+        "rows": [],
+        "metrics": {
+          "pp64": null,
+          "tg32": null,
+          "tg16": null,
+          "tg": null
+        },
+        "stderr_tail": "timeout after 900s"
+      },
+      "nexus_vs_vulkan_pp64_x": null,
+      "nexus_vs_vulkan_tg_x": null,
+      "nexus_vs_cpu_pp64_x": null,
+      "nexus_vs_cpu_tg_x": null,
+      "nexus_gpu_vs_vulkan_pp64_note": "unavailable",
+      "nexus_cpu_vs_cpu_pp64_note": "unavailable",
+      "verdict_vulkan": "not_run",
+      "verdict_cpu": "timeout",
+      "verdict": "timeout"
+    }
+  ],
+  "host_memory_load": {
+    "M2_vulkan": {
+      "before": {
+        "memory_load_pct": 71,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 4665
+      },
+      "after": {
+        "memory_load_pct": 64,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5849
+      }
+    },
+    "M2_cpu": {
+      "before": {
+        "memory_load_pct": 64,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5850
+      },
+      "after": {
+        "memory_load_pct": 65,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5662
+      }
+    },
+    "M3_vulkan": {
+      "before": {
+        "memory_load_pct": 65,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5662
+      },
+      "after": {
+        "memory_load_pct": 61,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 6300
+      }
+    },
+    "M3_cpu": {
+      "before": {
+        "memory_load_pct": 61,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 6302
+      },
+      "after": {
+        "memory_load_pct": 60,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 6445
+      }
+    },
+    "M4_vulkan": {
+      "before": {
+        "memory_load_pct": 60,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 6446
+      },
+      "after": {
+        "memory_load_pct": 64,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5724
+      }
+    },
+    "M4_cpu": {
+      "before": {
+        "memory_load_pct": 64,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5724
+      },
+      "after": {
+        "memory_load_pct": 65,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5696
+      }
+    },
+    "M5_cpu": {
+      "before": {
+        "memory_load_pct": 65,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 5697
+      },
+      "after": {
+        "memory_load_pct": 55,
+        "total_phys_mb": 16316,
+        "avail_phys_mb": 7276
+      }
+    }
+  },
+  "honest_note": "Ratios > 1.0x mean NEXUS is faster; < 1.0x mean external Vulkan/CPU CLI is faster. All wins, losses, OOMs, and unsupported ops are reported honestly without adjustment. For M5 oversize streaming, NEXUS uses --ram-mb 4096 (bounded RAM) while external CPU uses default mmap paging; pp64 vs prompt-length prefill distinctions are explicitly labeled."
+}

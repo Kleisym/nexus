@@ -80,21 +80,21 @@ void main() {
     uint e = tid & 31u;
     for (uint b0 = 0u; b0 < n_blk; b0 += 2u) {
         uint b = b0 + half_wg;
-        bool active = (b < n_blk);
+        bool is_active = (b < n_blk);
         uint blk_off = b << 5u;
         uint idx = blk_off + e;
-        for (uint step = 1u; step < 32u; step <<= 1u) {
+        for (uint st = 1u; st < 32u; st <<= 1u) {
             float vr = 0.0;
-            if (active) {
-                uint p = blk_off + (e ^ step);
-                float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+            if (is_active) {
+                uint p = blk_off + (e ^ st);
+                float sg = ((e & st) != 0u) ? -1.0 : 1.0;
                 vr = sg * q_sh[idx] + q_sh[p];
             }
             barrier();
-            if (active) q_sh[idx] = vr;
+            if (is_active) q_sh[idx] = vr;
             barrier();
         }
-        if (active) q_sh[idx] *= kInvSqrt32;
+        if (is_active) q_sh[idx] *= kInvSqrt32;
         barrier();
     }
 
@@ -127,17 +127,17 @@ void main() {
         uint slot = pp * pc.page_size + off;
         uint row_byte_base = slot * stride;
 
-        float dot = 0.0;
+        float acc_dot = 0.0;
         for (uint d = tid; d < pc.d_latent; d += 64u) {
-            dot += q_sh[d] * load_q4_rot(row_byte_base, d);
+            acc_dot += q_sh[d] * load_q4_rot(row_byte_base, d);
         }
         if (pc.d_rope > 0u) {
             uint kp_base = slot * pc.d_rope;
             for (uint d = tid; d < pc.d_rope; d += 64u) {
-                dot += q_pe[qp_base + d] * k_pe[kp_base + d];
+                acc_dot += q_pe[qp_base + d] * k_pe[kp_base + d];
             }
         }
-        s_red[tid] = dot;
+        s_red[tid] = acc_dot;
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) {
             if (tid < s) s_red[tid] += s_red[tid + s];
@@ -198,21 +198,21 @@ void main() {
 
     for (uint b0 = 0u; b0 < n_blk; b0 += 2u) {
         uint b = b0 + half_wg;
-        bool active = (b < n_blk);
+        bool is_active = (b < n_blk);
         uint blk_off = b << 5u;
         uint idx = blk_off + e;
-        for (uint step = 1u; step < 32u; step <<= 1u) {
+        for (uint st = 1u; st < 32u; st <<= 1u) {
             float vr = 0.0;
-            if (active) {
-                uint p = blk_off + (e ^ step);
-                float sg = ((e & step) != 0u) ? -1.0 : 1.0;
+            if (is_active) {
+                uint p = blk_off + (e ^ st);
+                float sg = ((e & st) != 0u) ? -1.0 : 1.0;
                 vr = sg * q_sh[idx] + q_sh[p];
             }
             barrier();
-            if (active) q_sh[idx] = vr;
+            if (is_active) q_sh[idx] = vr;
             barrier();
         }
-        if (active) {
+        if (is_active) {
             float ov = q_sh[idx] * kInvSqrt32;
             if (io_bf16) ov = round_bf16(ov);
             out_vals[q_base + idx] = ov;

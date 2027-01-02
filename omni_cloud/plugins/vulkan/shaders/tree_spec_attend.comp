@@ -65,11 +65,11 @@ void main() {
             }
         }
         uint kv_base = (t * pc.n_kv_heads + kvh) * pc.head_dim;
-        float dot = 0.0;
+        float acc_dot = 0.0;
         for (uint d = tid; d < pc.head_dim; d += 64u) {
-            dot += q_vals[q_base + d] * k_cache[kv_base + d];
+            acc_dot += q_vals[q_base + d] * k_cache[kv_base + d];
         }
-        s_red[tid] = dot;
+        s_red[tid] = acc_dot;
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) {
             if (tid < s) s_red[tid] += s_red[tid + s];

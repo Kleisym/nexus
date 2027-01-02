@@ -10630,9 +10630,10 @@ static void test_59_v61_step_batch_parity() {
         int32_t ok_tok[2] = {1, 2};
         std::vector<float> tmp_out(2u * V);
         check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 0u, tmp_out.data()) != 0, "t59 reject B=0");
-        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 17u, tmp_out.data()) != 0, "t59 reject B=17");
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 33u, tmp_out.data()) != 0, "t59 reject B=33");
         check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, ok_tok, 2u, tmp_out.data()) != 0, "t59 reject duplicate slot");
-        check_ok(nexus_streaming_runtime_step_batch(rt, bad_oob, ok_tok, 1u, tmp_out.data()) != 0, "t59 reject slot>=16");
+        bad_oob[0] = 32u;
+        check_ok(nexus_streaming_runtime_step_batch(rt, bad_oob, ok_tok, 1u, tmp_out.data()) != 0, "t59 reject slot>=32");
         check_ok(nexus_streaming_runtime_step_batch(rt, bad_dup, bad_tok, 1u, tmp_out.data()) != 0, "t59 reject OOB tok");
 
         // Compute sequential references for 8 distinct sequences of length 3
@@ -10718,7 +10719,7 @@ static void test_60_v61_reset_slot_isolation() {
     NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
     check_ok(rt != nullptr, "t60 open runtime");
     if (rt) {
-        check_ok(nexus_streaming_runtime_reset_slot(rt, 16u) != 0, "t60 reject slot>=16");
+        check_ok(nexus_streaming_runtime_reset_slot(rt, 32u) != 0, "t60 reject slot>=32");
         std::vector<float> ref_s0(V), ref_s1_fresh(V);
         const int32_t seq0[4] = {1, 4, 7, 10};
         const int32_t seq1[3] = {2, 5, 8};
@@ -11139,10 +11140,648 @@ static void test_64_v61_hooks_v8_dispatch_and_counters() {
     std::printf("[INFO] Test 64 (v61.0 HooksV8 all 6 callbacks & StatsV10 counters) complete\n");
 }
 
+static void build_v62_ple_shared_kv_swa_gguf(
+    const std::filesystem::path& path,
+    uint32_t seed,
+    uint32_t V,
+    uint32_t H,
+    uint32_t L,
+    uint32_t NH,
+    uint32_t NKV,
+    uint32_t FULL_HD,
+    uint32_t SWA_HD,
+    uint32_t PLE_DIM,
+    float softcap,
+    uint32_t swa_win
+) {
+    std::mt19937 rng(seed);
+    const std::vector<bool> swa_pat = {true, false, true, false};
+    const std::vector<uint32_t> ffn_lens = {64u, 96u, 80u, 112u};
+
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.1f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.3f));
+
+    std::vector<float> rfreqs(FULL_HD / 2u, 1.0f);
+    rfreqs.back() = 1e30f;
+    add_f32("rope_freqs.weight", {FULL_HD / 2u}, rfreqs);
+
+    const uint32_t total_ple = L * PLE_DIM;
+    add_f32("per_layer_token_embd.weight", {total_ple, V}, make_rand(rng, static_cast<size_t>(V) * total_ple, 0.1f));
+    add_f32("per_layer_model_proj.weight", {H, total_ple}, make_rand(rng, static_cast<size_t>(total_ple) * H, 0.08f));
+    add_f32("per_layer_proj_norm.weight",  {PLE_DIM},      std::vector<float>(PLE_DIM, 1.0f));
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        const uint32_t hd = swa_pat[l] ? SWA_HD : FULL_HD;
+        const uint32_t q_dim = NH * hd;
+        const uint32_t kv_dim = NKV * hd;
+        const uint32_t inter = ffn_lens[l];
+        const bool own_kv = (l < 2u);
+
+        add_f32(p + "attn_norm.weight",           {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "ffn_norm.weight",            {H}, std::vector<float>(H, 1.0f));
+        add_f32(p + "post_ffw_norm.weight",       {H}, std::vector<float>(H, 1.0f));
+
+        add_f32(p + "attn_q.weight",      {H, q_dim}, make_rand(rng, static_cast<size_t>(q_dim) * H, 0.08f));
+        if (own_kv) {
+            add_f32(p + "attn_k.weight",  {H, kv_dim}, make_rand(rng, static_cast<size_t>(kv_dim) * H, 0.08f));
+            add_f32(p + "attn_v.weight",  {H, kv_dim}, make_rand(rng, static_cast<size_t>(kv_dim) * H, 0.08f));
+        }
+        add_f32(p + "attn_q_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "attn_k_norm.weight", {hd}, std::vector<float>(hd, 1.0f));
+        add_f32(p + "attn_output.weight", {q_dim, H}, make_rand(rng, static_cast<size_t>(H) * q_dim, 0.08f));
+
+        add_f32(p + "ffn_gate.weight", {H, inter}, make_rand(rng, static_cast<size_t>(inter) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",   {H, inter}, make_rand(rng, static_cast<size_t>(inter) * H, 0.08f));
+        add_f32(p + "ffn_down.weight", {inter, H}, make_rand(rng, static_cast<size_t>(H) * inter, 0.08f));
+
+        add_f32(p + "inp_gate.weight",           {H, PLE_DIM}, make_rand(rng, static_cast<size_t>(PLE_DIM) * H, 0.08f));
+        add_f32(p + "proj.weight",               {PLE_DIM, H}, make_rand(rng, static_cast<size_t>(H) * PLE_DIM, 0.08f));
+        add_f32(p + "post_norm.weight",          {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "layer_output_scale.weight", {1},          std::vector<float>{0.95f});
+    }
+
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    g.u64(17u);
+    g.kv_str("general.architecture", "dual_geom");
+    g.kv_u32("dual_geom.block_count", L);
+    g.kv_u32("dual_geom.attention.head_count", NH);
+    g.kv_u32("dual_geom.attention.head_count_kv", NKV);
+    g.kv_u32("dual_geom.attention.key_length", FULL_HD);
+    g.kv_u32("dual_geom.attention.key_length_swa", SWA_HD);
+    g.kv_u32("dual_geom.attention.sliding_window", swa_win);
+    gguf_kv_bool_arr(g, "dual_geom.attention.sliding_window_pattern", swa_pat);
+    g.kv_u32("dual_geom.attention.shared_kv_layers", 2u);
+    gguf_kv_u32_arr(g, "dual_geom.feed_forward_length", ffn_lens);
+    g.kv_u32("dual_geom.embedding_length_per_layer_input", PLE_DIM);
+    g.kv_f32("dual_geom.final_logit_softcapping", softcap);
+    g.kv_f32("dual_geom.rope.freq_base", 100000.0f);
+    g.kv_f32("dual_geom.rope.freq_base_swa", 10000.0f);
+    g.kv_u32("dual_geom.rope.dimension_count", FULL_HD);
+    g.kv_u32("dual_geom.rope.dimension_count_swa", SWA_HD);
+    g.kv_f32("dual_geom.attention.layer_norm_rms_epsilon", 1e-5f);
+    write_gguf_tensors_v54(g, tensors, path);
+}
+
+static void build_v62_deltanet_ssm_hybrid_gguf(
+    const std::filesystem::path& path,
+    uint32_t seed,
+    uint32_t V,
+    uint32_t H,
+    uint32_t I,
+    uint32_t NH,
+    uint32_t NKV,
+    uint32_t HD,
+    uint32_t CW,
+    uint32_t NQK,
+    uint32_t NV,
+    uint32_t DK,
+    uint32_t DV
+) {
+    std::mt19937 rng(seed);
+    const uint32_t INNER = NV * DV;
+    const uint32_t CDIM = 2u * NQK * DK + INNER;
+
+    std::vector<StreamTestTensor> tensors;
+    auto add_f32 = [&](const std::string& name, std::vector<uint64_t> dims, const std::vector<float>& vals) {
+        std::vector<uint8_t> b(vals.size() * 4u);
+        std::memcpy(b.data(), vals.data(), b.size());
+        tensors.push_back({name, std::move(dims), 0u, std::move(b)});
+    };
+
+    add_f32("token_embd.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+    add_f32("output_norm.weight", {H}, std::vector<float>(H, 1.0f));
+    add_f32("output.weight", {H, V}, make_rand(rng, static_cast<size_t>(V) * H, 0.15f));
+
+    {
+        const std::string p = "blk.0.";
+        add_f32(p + "attn_norm.weight",           {H},         std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H},         std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_qkv.weight",            {H, CDIM},   make_rand(rng, static_cast<size_t>(CDIM) * H, 0.08f));
+        add_f32(p + "attn_gate.weight",           {H, INNER},  make_rand(rng, static_cast<size_t>(INNER) * H, 0.08f));
+        add_f32(p + "ssm_alpha.weight",           {H, NV},     make_rand(rng, static_cast<size_t>(NV) * H, 0.1f));
+        add_f32(p + "ssm_beta.weight",            {H, NV},     make_rand(rng, static_cast<size_t>(NV) * H, 0.1f));
+        add_f32(p + "ssm_a",                      {NV},        std::vector<float>{-0.2f, -0.5f, -0.8f, -1.2f});
+        add_f32(p + "ssm_dt.bias",                {NV},        std::vector<float>{0.1f, -0.1f, 0.2f, 0.0f});
+        add_f32(p + "ssm_conv1d.weight",          {CW, CDIM},  make_rand(rng, static_cast<size_t>(CDIM) * CW, 0.2f));
+        add_f32(p + "ssm_norm.weight",            {DV},        std::vector<float>(DV, 1.0f));
+        add_f32(p + "ssm_out.weight",             {INNER, H},  make_rand(rng, static_cast<size_t>(H) * INNER, 0.08f));
+        add_f32(p + "ffn_gate.weight",            {H, I},      make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",              {H, I},      make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_down.weight",            {I, H},      make_rand(rng, static_cast<size_t>(H) * I, 0.08f));
+    }
+    {
+        const std::string p = "blk.1.";
+        const uint32_t QDIM = NH * HD, KVDIM = NKV * HD;
+        add_f32(p + "attn_norm.weight",           {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "post_attention_norm.weight", {H},          std::vector<float>(H, 1.0f));
+        add_f32(p + "attn_q.weight",              {H, 2u * QDIM}, make_rand(rng, static_cast<size_t>(2u * QDIM) * H, 0.08f));
+        add_f32(p + "attn_k.weight",              {H, KVDIM},   make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f));
+        add_f32(p + "attn_v.weight",              {H, KVDIM},   make_rand(rng, static_cast<size_t>(KVDIM) * H, 0.08f));
+        add_f32(p + "attn_q_norm.weight",         {HD},         std::vector<float>(HD, 1.0f));
+        add_f32(p + "attn_k_norm.weight",         {HD},         std::vector<float>(HD, 1.0f));
+        add_f32(p + "attn_output.weight",         {QDIM, H},    make_rand(rng, static_cast<size_t>(H) * QDIM, 0.08f));
+        add_f32(p + "ffn_gate.weight",            {H, I},       make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_up.weight",              {H, I},       make_rand(rng, static_cast<size_t>(I) * H, 0.08f));
+        add_f32(p + "ffn_down.weight",            {I, H},       make_rand(rng, static_cast<size_t>(H) * I, 0.08f));
+    }
+    add_f32("blk.2.nextn.eh_proj.weight", {H, H}, make_rand(rng, static_cast<size_t>(H) * H, 0.05f));
+
+    GgufBuf g;
+    g.data.insert(g.data.end(), {'G', 'G', 'U', 'F'});
+    g.u32(3u);
+    g.u64(tensors.size());
+    g.u64(17u);
+    g.kv_str("general.architecture", "hybrid_ssm");
+    g.kv_u32("hybrid_ssm.block_count", 3u);
+    g.kv_u32("hybrid_ssm.nextn_predict_layers", 1u);
+    g.kv_u32("hybrid_ssm.full_attention_interval", 2u);
+    g.kv_u32("hybrid_ssm.attention.head_count", NH);
+    g.kv_u32("hybrid_ssm.attention.head_count_kv", NKV);
+    g.kv_u32("hybrid_ssm.attention.key_length", HD);
+    g.kv_u32("hybrid_ssm.attention.value_length", HD);
+    g.kv_u32("hybrid_ssm.feed_forward_length", I);
+    g.kv_u32("hybrid_ssm.rope.dimension_count", HD / 2u);
+    g.kv_f32("hybrid_ssm.rope.freq_base", 10000.0f);
+    g.kv_f32("hybrid_ssm.attention.layer_norm_rms_epsilon", 1e-5f);
+    g.kv_u32("hybrid_ssm.ssm.conv_kernel", CW);
+    g.kv_u32("hybrid_ssm.ssm.group_count", NQK);
+    g.kv_u32("hybrid_ssm.ssm.inner_size", INNER);
+    g.kv_u32("hybrid_ssm.ssm.state_size", DK);
+    g.kv_u32("hybrid_ssm.ssm.time_step_rank", NV);
+    write_gguf_tensors_v54(g, tensors, path);
+}
+
+static float run_batch_parity_check(
+    NexusStreamingRuntime* rt,
+    uint32_t V,
+    uint32_t B,
+    const std::vector<std::vector<int32_t>>& seqs,
+    const std::vector<std::vector<float>>& refs,
+    uint32_t seq_len,
+    const char* tag,
+    float softcap_limit = 0.0f
+) {
+    nexus_streaming_runtime_reset(rt);
+    std::vector<uint32_t> slots(B);
+    std::vector<int32_t> toks(B);
+    std::vector<float> out(static_cast<size_t>(B) * V);
+    for (uint32_t b = 0u; b < B; ++b) slots[b] = b;
+    for (uint32_t t = 0u; t < seq_len; ++t) {
+        for (uint32_t b = 0u; b < B; ++b) toks[b] = seqs[b][t];
+        check_ok(nexus_streaming_runtime_step_batch(rt, slots.data(), toks.data(), B, out.data()) == 0 &&
+                 all_finite(out), tag);
+    }
+    if (softcap_limit > 0.0f) {
+        bool cap_ok = true;
+        for (float v : out) {
+            if (std::fabs(v) > softcap_limit + 1e-5f) {
+                cap_ok = false;
+                break;
+            }
+        }
+        check_ok(cap_ok, tag);
+    }
+    float max_d = 0.0f;
+    for (uint32_t b = 0u; b < B; ++b) {
+        std::vector<float> row(out.begin() + static_cast<ptrdiff_t>(b * V),
+                               out.begin() + static_cast<ptrdiff_t>((b + 1u) * V));
+        max_d = (std::max)(max_d, max_abs_diff(refs[b], row));
+    }
+    return max_d;
+}
+
+static void test_65_v62_batch_caps_and_abi() {
+    static_assert(sizeof(NexusStreamGpuHooksV8) == 48u, "HooksV8 must stay 48 B");
+    static_assert(sizeof(NexusStreamGpuStatsV10) == 744u, "StatsV10 must stay 744 B");
+    check_ok(NEXUS_V62_SOVEREIGNTY_ABI_DEFINED == 1, "t65 NEXUS_V62_SOVEREIGNTY_ABI_DEFINED");
+    check_ok(NEXUS_BATCH_CAP_DENSE == 1 && NEXUS_BATCH_CAP_PLE == 2 &&
+             NEXUS_BATCH_CAP_SHARED_KV == 4 && NEXUS_BATCH_CAP_SSM == 8 &&
+             NEXUS_BATCH_CAP_MLA == 16, "t65 NEXUS_BATCH_CAP_* bitmask values");
+    uint32_t max_slots = 99u, feat_mask = 99u;
+    check_ok(nexus_streaming_runtime_get_batch_caps(nullptr, &max_slots, &feat_mask) != 0, "t65 null rt");
+
+    const uint32_t expect_mask =
+        static_cast<uint32_t>(NEXUS_BATCH_CAP_DENSE | NEXUS_BATCH_CAP_PLE |
+                              NEXUS_BATCH_CAP_SHARED_KV | NEXUS_BATCH_CAP_SSM |
+                              NEXUS_BATCH_CAP_MLA);
+
+    const auto dense_p = std::filesystem::temp_directory_path() / "nexus_v62_t65_dense.gguf";
+    build_v61_qtype_gguf(dense_p, 62065u, 0, 32u, 64u, 128u, 1u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(dense_p.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t65 open dense");
+    if (rt) {
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, nullptr, &feat_mask) != 0, "t65 null out_max_slots");
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, &max_slots, nullptr) != 0, "t65 null out_feature_mask");
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 32u && feat_mask == expect_mask,
+                 "t65 dense get_batch_caps max_slots=32 mask=0x1f");
+        nexus_streaming_runtime_destroy(rt);
+    }
+
+    NexusStreamingConfig dcfg = cfg;
+    dcfg.kv_mode = NEXUS_RT_KV_DISK_PAGED;
+    dcfg.kv_codec_mode = 0;
+    NexusStreamingRuntime* drt = nexus_streaming_runtime_open_gguf(dense_p.string().c_str(), &dcfg);
+    check_ok(drt != nullptr, "t65 open disk-kv");
+    if (drt) {
+        uint32_t s0[1] = {0u};
+        int32_t t0[1] = {1};
+        std::vector<float> out(32u);
+        check_ok(nexus_streaming_runtime_get_batch_caps(drt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 0u && feat_mask == 0u,
+                 "t65 disk-kv reports unsupported caps");
+        check_ok(nexus_streaming_runtime_step_batch(drt, s0, t0, 1u, out.data()) != 0,
+                 "t65 disk-kv rejects step_batch cleanly");
+        nexus_streaming_runtime_destroy(drt);
+    }
+
+    const auto idx_p = std::filesystem::temp_directory_path() / "nexus_v62_t65_idx.gguf";
+    build_mla_test_gguf(idx_p, 62066u, 32u, 64u, 64u, 2u, 2u, 16u, 32u, 16u, 16u, 16u, false, true, false);
+    NexusStreamingRuntime* irt = nexus_streaming_runtime_open_gguf(idx_p.string().c_str(), &cfg);
+    check_ok(irt != nullptr, "t65 open indexer-mla");
+    if (irt) {
+        uint32_t s0[1] = {0u};
+        int32_t t0[1] = {1};
+        std::vector<float> out(32u);
+        check_ok(nexus_streaming_runtime_get_batch_caps(irt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 0u && feat_mask == 0u,
+                 "t65 indexer-mla reports unsupported caps");
+        check_ok(nexus_streaming_runtime_step_batch(irt, s0, t0, 1u, out.data()) != 0,
+                 "t65 indexer-mla rejects step_batch cleanly");
+        nexus_streaming_runtime_destroy(irt);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(dense_p, ec);
+    std::filesystem::remove(idx_p, ec);
+    std::printf("[INFO] Test 65 (v62.0 get_batch_caps max_slots=32 & ABI): mask=0x%x\n", expect_mask);
+}
+
+static void test_66_v62_batch_dense_b32_parity() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v62_t66_dense32.gguf";
+    const uint32_t V = 32u;
+    const uint32_t BMAX = 32u;
+    const uint32_t SLEN = 3u;
+    build_v61_qtype_gguf(path, 62066u, 0, V, 64u, 128u, 2u, 4u, 2u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 8u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t66 open runtime");
+    if (rt) {
+        std::vector<std::vector<int32_t>> seqs(BMAX);
+        std::vector<std::vector<float>> refs(BMAX, std::vector<float>(V));
+        for (uint32_t b = 0u; b < BMAX; ++b) {
+            seqs[b] = {static_cast<int32_t>((b * 3u + 1u) % V),
+                       static_cast<int32_t>((b * 5u + 2u) % V),
+                       static_cast<int32_t>((b * 7u + 3u) % V)};
+            nexus_streaming_runtime_reset(rt);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[b][t], 1u, t, refs[b].data()) == 0, "t66 seq ref");
+            }
+        }
+        const float d32 = run_batch_parity_check(rt, V, 32u, seqs, refs, SLEN, "t66 B=32 step");
+        check_ok(d32 <= 1e-4f, "t66 dense B=32 parity vs sequential");
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(rt, &v10) == 0 &&
+                 v10.batch_step_calls == 3ull && v10.batch_step_tokens == 96ull &&
+                 v10.batch_weight_reads_saved == 186ull,
+                 "t66 dense B=32 stats (3*31*2=186)");
+
+        // Verify slot 31 reset isolation vs slot 0
+        std::vector<float> ref0_next(V), ref31_fresh(V);
+        const int32_t t0_next = 9;
+        const int32_t t31_fresh = 14;
+        nexus_streaming_runtime_reset(rt);
+        for (uint32_t t = 0u; t < SLEN; ++t) {
+            check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[0][t], 1u, t, ref0_next.data()) == 0, "t66 ref0");
+        }
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, &t0_next, 1u, SLEN, ref0_next.data()) == 0, "t66 ref0 next");
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(rt, &t31_fresh, 1u, 0u, ref31_fresh.data()) == 0, "t66 ref31 fresh");
+
+        nexus_streaming_runtime_reset(rt);
+        uint32_t pair_slots[2] = {0u, 31u};
+        std::vector<float> out2(2u * V);
+        for (uint32_t t = 0u; t < SLEN; ++t) {
+            int32_t tk[2] = {seqs[0][t], seqs[31][t]};
+            check_ok(nexus_streaming_runtime_step_batch(rt, pair_slots, tk, 2u, out2.data()) == 0, "t66 pre-reset 0/31");
+        }
+        check_ok(nexus_streaming_runtime_reset_slot(rt, 31u) == 0, "t66 reset slot 31");
+        int32_t next_tk[2] = {t0_next, t31_fresh};
+        check_ok(nexus_streaming_runtime_step_batch(rt, pair_slots, next_tk, 2u, out2.data()) == 0, "t66 post-reset 0/31");
+        std::vector<float> g0(out2.begin(), out2.begin() + static_cast<ptrdiff_t>(V));
+        std::vector<float> g31(out2.begin() + static_cast<ptrdiff_t>(V), out2.end());
+        check_ok(max_abs_diff(ref0_next, g0) <= 1e-4f && max_abs_diff(ref31_fresh, g31) <= 1e-4f,
+                 "t66 slot 31 reset isolation");
+        std::printf("[INFO] Test 66 (v62.0 dense B=32 parity): d32=%.2e saved=%llu\n",
+                    d32, static_cast<unsigned long long>(v10.batch_weight_reads_saved));
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_67_v62_batch_ple_shared_kv_swa_parity() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v62_t67_ple_skv_swa.gguf";
+    const uint32_t V = 32u, BMAX = 32u, SLEN = 5u;
+    const float softcap = 10.0f;
+    build_v62_ple_shared_kv_swa_gguf(path, 62067u, V, 64u, 4u, 2u, 1u, 32u, 16u, 16u, softcap, 3u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t67 open PLE+SharedKV+SWA runtime");
+    if (rt) {
+        uint32_t max_slots = 0u, feat_mask = 0u;
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 32u &&
+                 (feat_mask & static_cast<uint32_t>(NEXUS_BATCH_CAP_PLE | NEXUS_BATCH_CAP_SHARED_KV)) ==
+                 static_cast<uint32_t>(NEXUS_BATCH_CAP_PLE | NEXUS_BATCH_CAP_SHARED_KV),
+                 "t67 PLE+SharedKV caps");
+
+        std::vector<std::vector<int32_t>> seqs(BMAX);
+        std::vector<std::vector<float>> refs(BMAX, std::vector<float>(V));
+        for (uint32_t b = 0u; b < BMAX; ++b) {
+            seqs[b].resize(SLEN);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                seqs[b][t] = static_cast<int32_t>((b * (t + 3u) + t * 7u + 1u) % V);
+            }
+            nexus_streaming_runtime_reset(rt);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[b][t], 1u, t, refs[b].data()) == 0, "t67 seq ref");
+            }
+        }
+        const float d1 = run_batch_parity_check(rt, V, 1u, seqs, refs, SLEN, "t67 B=1 PLE+SKV+SWA", softcap);
+        const float d4 = run_batch_parity_check(rt, V, 4u, seqs, refs, SLEN, "t67 B=4 PLE+SKV+SWA", softcap);
+        const float d8 = run_batch_parity_check(rt, V, 8u, seqs, refs, SLEN, "t67 B=8 PLE+SKV+SWA", softcap);
+        const float d32 = run_batch_parity_check(rt, V, 32u, seqs, refs, SLEN, "t67 B=32 PLE+SKV+SWA", softcap);
+        check_ok(d1 <= 1e-4f && d4 <= 1e-4f && d8 <= 1e-4f && d32 <= 1e-4f,
+                 "t67 PLE+SharedKV+SWA B=1,4,8,32 parity");
+        std::printf("[INFO] Test 67 (v62.0 PLE+SharedKV+SWA parity): d1=%.2e d4=%.2e d8=%.2e d32=%.2e\n",
+                    d1, d4, d8, d32);
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_68_v62_batch_deltanet_ssm_hybrid_parity() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v62_t68_ssm.gguf";
+    const uint32_t V = 32u, BMAX = 32u, SLEN = 4u;
+    build_v62_deltanet_ssm_hybrid_gguf(path, 62068u, V, 64u, 96u, 2u, 1u, 32u, 4u, 2u, 4u, 16u, 16u);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+    cfg.enable_ngram_draft = 1u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t68 open DeltaNet-SSM hybrid runtime");
+    if (rt) {
+        uint32_t max_slots = 0u, feat_mask = 0u;
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 32u && (feat_mask & static_cast<uint32_t>(NEXUS_BATCH_CAP_SSM)) != 0u,
+                 "t68 SSM caps");
+
+        std::vector<std::vector<int32_t>> seqs(BMAX);
+        std::vector<std::vector<float>> refs(BMAX, std::vector<float>(V));
+        for (uint32_t b = 0u; b < BMAX; ++b) {
+            seqs[b].resize(SLEN);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                seqs[b][t] = static_cast<int32_t>((b * (t + 5u) + t * 3u + 2u) % V);
+            }
+            nexus_streaming_runtime_reset(rt);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[b][t], 1u, t, refs[b].data()) == 0, "t68 seq ref");
+            }
+        }
+        const float d1 = run_batch_parity_check(rt, V, 1u, seqs, refs, SLEN, "t68 B=1 SSM");
+        const float d4 = run_batch_parity_check(rt, V, 4u, seqs, refs, SLEN, "t68 B=4 SSM");
+        const float d8 = run_batch_parity_check(rt, V, 8u, seqs, refs, SLEN, "t68 B=8 SSM");
+        const float d32 = run_batch_parity_check(rt, V, 32u, seqs, refs, SLEN, "t68 B=32 SSM");
+        check_ok(d1 <= 1e-4f && d4 <= 1e-4f && d8 <= 1e-4f && d32 <= 1e-4f,
+                 "t68 DeltaNet-SSM hybrid B=1,4,8,32 parity");
+
+        // Verify v60/v61 conservative MTP/speculative guard on SSM remains intact
+        const int32_t rp[6] = {1, 2, 3, 1, 2, 3};
+        std::vector<int32_t> g_out(4, -1);
+        uint32_t ng = 0u;
+        NexusStreamingStats st{};
+        nexus_streaming_runtime_reset(rt);
+        check_ok(nexus_streaming_runtime_generate_wave(rt, rp, 6u, 4u, nullptr, 4u, g_out.data(), &ng) == 0 &&
+                 ng == 4u && nexus_streaming_runtime_get_stats(rt, &st) == 0 && st.draft_proposed == 0ull,
+                 "t68 SSM speculative guard intact");
+        std::printf("[INFO] Test 68 (v62.0 DeltaNet-SSM hybrid parity): d1=%.2e d4=%.2e d8=%.2e d32=%.2e\n",
+                    d1, d4, d8, d32);
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_69_v62_batch_mla_parity() {
+    const auto path = std::filesystem::temp_directory_path() / "nexus_v62_t69_mla.gguf";
+    const uint32_t V = 32u, BMAX = 32u, SLEN = 4u;
+    build_mla_test_gguf(path, 62069u, V, 64u, 64u, 2u, 2u, 16u, 32u, 16u, 16u, 16u, false, false, false);
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+    NexusStreamingRuntime* rt = nexus_streaming_runtime_open_gguf(path.string().c_str(), &cfg);
+    check_ok(rt != nullptr, "t69 open MLA runtime");
+    if (rt) {
+        uint32_t max_slots = 0u, feat_mask = 0u;
+        check_ok(nexus_streaming_runtime_get_batch_caps(rt, &max_slots, &feat_mask) == 0 &&
+                 max_slots == 32u && (feat_mask & static_cast<uint32_t>(NEXUS_BATCH_CAP_MLA)) != 0u,
+                 "t69 MLA caps");
+
+        std::vector<std::vector<int32_t>> seqs(BMAX);
+        std::vector<std::vector<float>> refs(BMAX, std::vector<float>(V));
+        for (uint32_t b = 0u; b < BMAX; ++b) {
+            seqs[b].resize(SLEN);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                seqs[b][t] = static_cast<int32_t>((b * (t + 2u) + t * 11u + 4u) % V);
+            }
+            nexus_streaming_runtime_reset(rt);
+            for (uint32_t t = 0u; t < SLEN; ++t) {
+                check_ok(nexus_streaming_runtime_forward_last_f32(rt, &seqs[b][t], 1u, t, refs[b].data()) == 0, "t69 seq ref");
+            }
+        }
+        const float d1 = run_batch_parity_check(rt, V, 1u, seqs, refs, SLEN, "t69 B=1 MLA");
+        const float d4 = run_batch_parity_check(rt, V, 4u, seqs, refs, SLEN, "t69 B=4 MLA");
+        const float d8 = run_batch_parity_check(rt, V, 8u, seqs, refs, SLEN, "t69 B=8 MLA");
+        const float d32 = run_batch_parity_check(rt, V, 32u, seqs, refs, SLEN, "t69 B=32 MLA");
+        check_ok(d1 <= 1e-4f && d4 <= 1e-4f && d8 <= 1e-4f && d32 <= 1e-4f,
+                 "t69 MLA B=1,4,8,32 parity");
+        std::printf("[INFO] Test 69 (v62.0 MLA parity): d1=%.2e d4=%.2e d8=%.2e d32=%.2e\n",
+                    d1, d4, d8, d32);
+        nexus_streaming_runtime_destroy(rt);
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+}
+
+static void test_70_v62_hybrid_reset_isolation_and_grammar_mask() {
+    const auto ssm_p = std::filesystem::temp_directory_path() / "nexus_v62_t70_ssm.gguf";
+    const auto mla_p = std::filesystem::temp_directory_path() / "nexus_v62_t70_mla.gguf";
+    const uint32_t V = 32u;
+    build_v62_deltanet_ssm_hybrid_gguf(ssm_p, 62070u, V, 64u, 96u, 2u, 1u, 32u, 4u, 2u, 4u, 16u, 16u);
+    build_mla_test_gguf(mla_p, 62071u, V, 64u, 64u, 2u, 2u, 16u, 32u, 16u, 16u, 16u, false, false, false);
+
+    NexusStreamingConfig cfg{};
+    cfg.max_seq_len = 32u;
+    cfg.ring_slots = 2u;
+    cfg.kv_mode = NEXUS_RT_KV_FP32;
+    cfg.ram_budget_bytes = 2u * 1024u * 1024u;
+
+    // 1) DeltaNet-SSM + GQA B=4 reset isolation & grammar mask parity
+    NexusStreamingRuntime* srt = nexus_streaming_runtime_open_gguf(ssm_p.string().c_str(), &cfg);
+    check_ok(srt != nullptr, "t70 open SSM hybrid");
+    if (srt) {
+        const int32_t seqs4[4][4] = {
+            {1, 5, 9, 13},
+            {2, 6, 10, 14},
+            {3, 7, 11, 15},
+            {4, 8, 12, 16},
+        };
+        std::vector<float> ref_keep0(V), ref_keep19(V), ref_fresh7(V), ref_fresh31(V);
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            check_ok(nexus_streaming_runtime_forward_last_f32(srt, &seqs4[0][t], 1u, t, ref_keep0.data()) == 0, "t70 ref0");
+        }
+        nexus_streaming_runtime_reset(srt);
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            check_ok(nexus_streaming_runtime_forward_last_f32(srt, &seqs4[2][t], 1u, t, ref_keep19.data()) == 0, "t70 ref19");
+        }
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, &seqs4[1][3], 1u, 0u, ref_fresh7.data()) == 0, "t70 ref7");
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(srt, &seqs4[3][3], 1u, 0u, ref_fresh31.data()) == 0, "t70 ref31");
+
+        nexus_streaming_runtime_reset(srt);
+        uint32_t slots[4] = {0u, 7u, 19u, 31u};
+        std::vector<float> out4(4u * V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t tk[4] = {seqs4[0][t], seqs4[1][t], seqs4[2][t], seqs4[3][t]};
+            check_ok(nexus_streaming_runtime_step_batch(srt, slots, tk, 4u, out4.data()) == 0, "t70 ssm pre-reset");
+        }
+        check_ok(nexus_streaming_runtime_reset_slot(srt, 7u) == 0 &&
+                 nexus_streaming_runtime_reset_slot(srt, 31u) == 0, "t70 reset slots 7 & 31");
+        int32_t tk_last[4] = {seqs4[0][3], seqs4[1][3], seqs4[2][3], seqs4[3][3]};
+        check_ok(nexus_streaming_runtime_step_batch(srt, slots, tk_last, 4u, out4.data()) == 0, "t70 ssm post-reset");
+        auto row_slice = [&](uint32_t b) {
+            return std::vector<float>(out4.begin() + static_cast<ptrdiff_t>(b * V),
+                                      out4.begin() + static_cast<ptrdiff_t>((b + 1u) * V));
+        };
+        const float d0 = max_abs_diff(ref_keep0, row_slice(0u));
+        const float d7 = max_abs_diff(ref_fresh7, row_slice(1u));
+        const float d19 = max_abs_diff(ref_keep19, row_slice(2u));
+        const float d31 = max_abs_diff(ref_fresh31, row_slice(3u));
+        check_ok(d0 <= 1e-4f && d7 <= 1e-4f && d19 <= 1e-4f && d31 <= 1e-4f,
+                 "t70 SSM B=4 reset isolation");
+
+        // Grammar mask parity under B=4 hybrid
+        const uint64_t allow_mask = (1ull << 2) | (1ull << 5) | (1ull << 11) | (1ull << 17);
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_set_grammar_mask(srt, 1, &allow_mask, 1u) == 0, "t70 enable grammar");
+        uint32_t gslots[4] = {1u, 2u, 3u, 4u};
+        int32_t gtoks[4] = {seqs4[0][0], seqs4[1][0], seqs4[2][0], seqs4[3][0]};
+        std::vector<float> unmasked_ref[4];
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            unmasked_ref[b].resize(V);
+            nexus_streaming_runtime_reset(srt);
+            check_ok(nexus_streaming_runtime_set_grammar_mask(srt, 0, nullptr, 0u) == 0, "t70 disable for ref");
+            check_ok(nexus_streaming_runtime_forward_last_f32(srt, &gtoks[b], 1u, 0u, unmasked_ref[b].data()) == 0, "t70 gm ref");
+        }
+        nexus_streaming_runtime_reset(srt);
+        check_ok(nexus_streaming_runtime_set_grammar_mask(srt, 1, &allow_mask, 1u) == 0, "t70 re-enable grammar");
+        check_ok(nexus_streaming_runtime_step_batch(srt, gslots, gtoks, 4u, out4.data()) == 0, "t70 masked hybrid B=4");
+        const float neg_inf = -std::numeric_limits<float>::infinity();
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            for (uint32_t v = 0u; v < V; ++v) {
+                const bool ok_tok = ((allow_mask & (1ull << v)) != 0ull);
+                const float val = out4[static_cast<size_t>(b) * V + v];
+                if (ok_tok) {
+                    check_ok(std::isfinite(val) && std::fabs(val - unmasked_ref[b][v]) <= 1e-4f, "t70 grammar allowed parity");
+                } else {
+                    check_ok(val == neg_inf, "t70 grammar disallowed == -inf");
+                }
+            }
+        }
+        NexusStreamGpuStatsV10 v10{};
+        check_ok(nexus_streaming_runtime_get_gpu_stats_v10(srt, &v10) == 0 &&
+                 v10.grammar_masked_steps == 4ull &&
+                 v10.grammar_masked_tokens_total == 112ull,
+                 "t70 grammar mask stats (4*(32-4)=112)");
+        check_ok(nexus_streaming_runtime_set_grammar_mask(srt, 0, nullptr, 0u) == 0, "t70 disable grammar");
+        std::printf("[INFO] Test 70 (v62.0 hybrid reset & grammar B=4): d0=%.2e d7=%.2e d19=%.2e d31=%.2e masked=%llu\n",
+                    d0, d7, d19, d31, static_cast<unsigned long long>(v10.grammar_masked_tokens_total));
+        nexus_streaming_runtime_destroy(srt);
+    }
+
+    // 2) MLA B=4 reset isolation
+    NexusStreamingRuntime* mrt = nexus_streaming_runtime_open_gguf(mla_p.string().c_str(), &cfg);
+    check_ok(mrt != nullptr, "t70 open MLA");
+    if (mrt) {
+        const int32_t mseq0[4] = {2, 6, 10, 14};
+        const int32_t mseq2[4] = {3, 8, 13, 18};
+        std::vector<float> mr0(V), mr2_fresh(V);
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            check_ok(nexus_streaming_runtime_forward_last_f32(mrt, &mseq0[t], 1u, t, mr0.data()) == 0, "t70 mla ref0");
+        }
+        nexus_streaming_runtime_reset(mrt);
+        check_ok(nexus_streaming_runtime_forward_last_f32(mrt, &mseq2[3], 1u, 0u, mr2_fresh.data()) == 0, "t70 mla ref2");
+
+        nexus_streaming_runtime_reset(mrt);
+        uint32_t mslots[4] = {0u, 1u, 2u, 3u};
+        std::vector<float> mout(4u * V);
+        for (uint32_t t = 0u; t < 3u; ++t) {
+            int32_t tk[4] = {mseq0[t], 1 + static_cast<int32_t>(t), mseq2[t], 5 + static_cast<int32_t>(t)};
+            check_ok(nexus_streaming_runtime_step_batch(mrt, mslots, tk, 4u, mout.data()) == 0, "t70 mla pre-reset");
+        }
+        check_ok(nexus_streaming_runtime_reset_slot(mrt, 2u) == 0, "t70 mla reset slot 2");
+        int32_t mtk_last[4] = {mseq0[3], 9, mseq2[3], 12};
+        check_ok(nexus_streaming_runtime_step_batch(mrt, mslots, mtk_last, 4u, mout.data()) == 0, "t70 mla post-reset");
+        std::vector<float> mg0(mout.begin(), mout.begin() + static_cast<ptrdiff_t>(V));
+        std::vector<float> mg2(mout.begin() + static_cast<ptrdiff_t>(2u * V),
+                               mout.begin() + static_cast<ptrdiff_t>(3u * V));
+        check_ok(max_abs_diff(mr0, mg0) <= 1e-4f && max_abs_diff(mr2_fresh, mg2) <= 1e-4f,
+                 "t70 MLA B=4 reset isolation");
+        nexus_streaming_runtime_destroy(mrt);
+    }
+
+    std::error_code ec;
+    std::filesystem::remove(ssm_p, ec);
+    std::filesystem::remove(mla_p, ec);
+}
+
 } // namespace
 
 int main() {
-    std::printf("=== NEXUS v61.0 OMNIPOTENCE Native Runtime Tests ===\n");
+    std::printf("=== NEXUS v62.0 SOVEREIGNTY Native Runtime Tests ===\n");
     test_tokenizers();
     test_dense_runtime_qtype(0,                   "Dense F32 / FP32 KV",       1e-4f, NEXUS_RT_KV_FP32);
     test_dense_runtime_qtype(NEXUS_QTYPE_Q4_0,    "Dense Q4_0 / FP32 KV",      1e-3f, NEXUS_RT_KV_FP32);
@@ -11214,6 +11853,12 @@ int main() {
     test_62_v61_grammar_mask_enforcement();
     test_63_v61_eagle_head_kl0();
     test_64_v61_hooks_v8_dispatch_and_counters();
+    test_65_v62_batch_caps_and_abi();
+    test_66_v62_batch_dense_b32_parity();
+    test_67_v62_batch_ple_shared_kv_swa_parity();
+    test_68_v62_batch_deltanet_ssm_hybrid_parity();
+    test_69_v62_batch_mla_parity();
+    test_70_v62_hybrid_reset_isolation_and_grammar_mask();
     std::printf("=== Summary: %d passed, %d failed ===\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

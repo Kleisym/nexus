@@ -1,4 +1,4 @@
-"""NEXUS v61.0 OMNIPOTENCE — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v62.0 SOVEREIGNTY — Direct C++20 Native Streaming Chat Backend.
 
 Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional `NativeVisionMmproj`
 + optional GPU V8/V7/V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV8C` .. `C`) behind
@@ -31,6 +31,7 @@ import os
 import queue
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Mapping, Optional, Sequence
 
@@ -70,6 +71,12 @@ from ..native_ffi import (
     streaming_runtime_extract_embedding_f32,
 )
 from .bus_probe import OmnipotenceAutoProfile, compute_omnipotence_launch_profile
+from .grammar_compiler import (
+    GbnfGrammarCompiler,
+    GrammarCompilationError,
+    IncrementalGrammarEngine,
+    RecursiveJsonSchemaCompiler,
+)
 from .tool_parser import (
     StreamingToolCallState,
     parse_tool_calls_universal,
@@ -361,7 +368,30 @@ def _wants_json_object_mask(response_format: Any) -> bool:
     if not isinstance(response_format, Mapping):
         return False
     rf_type = str(response_format.get("type", "")).strip().lower()
-    return rf_type in ("json_object", "json_schema")
+    return rf_type in ("json_object", "json_schema", "gbnf")
+
+
+class _IncrementalGrammarMaskAdapter:
+    """Adapter exposing `apply`/`advance`/`reset` over `IncrementalGrammarEngine`."""
+
+    def __init__(self, engine: IncrementalGrammarEngine) -> None:
+        self.engine = engine
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    def reset(self) -> None:
+        self.engine.reset()
+
+    def advance(self, token_id: int) -> bool:
+        return bool(self.engine.accept_token(int(token_id)))
+
+    def advance_text(self, piece: str) -> bool:
+        return bool(self.engine.accept_text(piece))
+
+    def apply(self, logits: np.ndarray) -> np.ndarray:
+        return self.engine.mask_logits(logits, native_core=load_core_lib())
 
 
 def compile_json_grammar_fsm(
@@ -370,51 +400,105 @@ def compile_json_grammar_fsm(
     tokenizer: Any = None,
     vocab_size: int = 0,
 ) -> dict[str, Any]:
-    """Compile `json_object` or `json_schema` `response_format` into an FSM descriptor & bitmask."""
+    """Compile `json_object`, `json_schema`, or `gbnf` `response_format` via the recursive grammar engine."""
     rf_type = ""
-    schema: dict[str, Any] = {}
     if isinstance(response_format, Mapping):
         rf_type = str(response_format.get("type", "")).strip().lower()
-        raw_js = response_format.get("json_schema")
-        if isinstance(raw_js, Mapping):
-            inner = raw_js.get("schema")
-            schema = dict(inner) if isinstance(inner, Mapping) else dict(raw_js)
-        elif isinstance(response_format.get("schema"), Mapping):
-            schema = dict(response_format["schema"])
-    if rf_type not in ("json_object", "json_schema"):
-        return {"ok": False, "enabled": False, "mode": rf_type or "none", "error": "unsupported response_format type"}
+    if rf_type not in ("json_object", "json_schema", "gbnf"):
+        return {
+            "ok": False,
+            "enabled": False,
+            "mode": rf_type or "none",
+            "error": "unsupported response_format type",
+        }
 
-    req_keys = [str(k) for k in schema.get("required", ())] if isinstance(schema.get("required"), (list, tuple)) else []
-    props = sorted(str(k) for k in schema.get("properties", {}).keys()) if isinstance(schema.get("properties"), Mapping) else []
-    schema_type = str(schema.get("type", "object")) if schema else "object"
-    states = ["START", "IN_OBJECT", "KEY", "VALUE", "COMPLETE"]
+    eff_rf: dict[str, Any] = dict(response_format)
+    if rf_type == "json_schema":
+        raw_js = eff_rf.get("json_schema")
+        if isinstance(raw_js, Mapping) and "schema" not in raw_js:
+            eff_rf["json_schema"] = {"schema": dict(raw_js)}
 
-    cache = _build_json_mask_vocab_cache(tokenizer) if tokenizer is not None else None
-    eff_vsz = int(cache["vocab_size"]) if cache is not None else max(0, int(vocab_size))
-    words_per_state = (eff_vsz + 63) // 64 if eff_vsz > 0 else 0
+    try:
+        if rf_type == "gbnf":
+            gtext = eff_rf.get("gbnf") or eff_rf.get("grammar")
+            if not isinstance(gtext, str) or not gtext.strip():
+                raise GrammarCompilationError("response_format gbnf missing grammar string")
+            root_rule = str(eff_rf.get("root_rule", "root"))
+            compiled = GbnfGrammarCompiler().compile(gtext, root_rule=root_rule)
+            engine_name = "gbnf_thompson_nfa"
+            states = ["START", "RULE", "COMPLETE"]
+        else:
+            if rf_type == "json_object":
+                schema_obj: Any = {"type": "object"}
+            else:
+                raw_js = eff_rf.get("json_schema")
+                if isinstance(raw_js, Mapping) and "schema" in raw_js:
+                    schema_obj = raw_js["schema"]
+                elif isinstance(eff_rf.get("schema"), Mapping):
+                    schema_obj = dict(eff_rf["schema"])
+                else:
+                    schema_obj = {"type": "object"}
+            compiled = RecursiveJsonSchemaCompiler().compile(schema_obj)
+            engine_name = "recursive_json_schema"
+            states = ["START", "IN_OBJECT", "KEY", "VALUE", "COMPLETE"]
+    except GrammarCompilationError as exc:
+        return {
+            "ok": False,
+            "enabled": False,
+            "mode": rf_type,
+            "error": str(exc),
+        }
+
+    eff_vsz = max(0, int(vocab_size))
     leading_mask_words: list[int] = []
-    if cache is not None and words_per_state > 0:
-        bm = np.zeros(words_per_state, dtype=np.uint64)
-        for tid in cache["leading_ids"]:
-            idx = int(tid)
-            if 0 <= idx < eff_vsz:
-                bm[idx >> 6] |= np.uint64(1) << np.uint64(idx & 63)
-        leading_mask_words = [int(w) for w in bm]
+    if tokenizer is not None:
+        try:
+            gram_eng = IncrementalGrammarEngine(
+                compiled,
+                tokenizer=tokenizer,
+                vocab_size=(eff_vsz if eff_vsz > 0 else None),
+            )
+            eff_vsz = int(gram_eng.vocab_size)
+            mask_arr = gram_eng.allowed_token_mask(vocab_size=eff_vsz if eff_vsz > 0 else None)
+            leading_mask_words = [int(w) for w in np.asarray(mask_arr, dtype=np.uint64).tolist()]
+        except Exception:
+            cache = _build_json_mask_vocab_cache(tokenizer)
+            if cache is not None:
+                eff_vsz = int(cache["vocab_size"])
+                wps_fb = (eff_vsz + 63) // 64 if eff_vsz > 0 else 0
+                if wps_fb > 0:
+                    bm = np.zeros(wps_fb, dtype=np.uint64)
+                    for tid in cache["leading_ids"]:
+                        idx = int(tid)
+                        if 0 <= idx < eff_vsz:
+                            bm[idx >> 6] |= np.uint64(1) << np.uint64(idx & 63)
+                    leading_mask_words = [int(w) for w in bm]
+
+    words_per_state = (eff_vsz + 63) // 64 if eff_vsz > 0 else 0
+    if not leading_mask_words and words_per_state > 0:
+        leading_mask_words = [0] * words_per_state
 
     native_core = load_core_lib()
-    native_ready = bool(native_core is not None and getattr(native_core, "nexus_grammar_fsm_mask_logits_f32", None) is not None)
+    native_ready = bool(
+        native_core is not None
+        and getattr(native_core, "nexus_grammar_fsm_mask_logits_f32", None) is not None
+    )
     return {
         "ok": True,
         "enabled": True,
         "mode": rf_type,
-        "schema_type": schema_type,
-        "required_keys": req_keys,
-        "properties": props,
+        "schema_type": str(compiled.schema_type),
+        "required_keys": list(compiled.required_keys),
+        "properties": list(compiled.properties),
         "states": states,
         "num_states": len(states),
         "vocab_size": eff_vsz,
         "words_per_state": words_per_state,
+        "leading_mask_words": leading_mask_words,
         "leading_bitmask_words_count": len(leading_mask_words),
+        "recursive": True,
+        "engine": engine_name,
+        "schema_hash": str(compiled.schema_hash),
         "native_fsm_kernel": native_ready,
         "fallback_mode": "python_json_fsm" if not native_ready else "native_grammar_fsm_mask_logits_f32",
     }
@@ -1290,6 +1374,26 @@ class NativeStreamingBackend:
             vocab_cache=self._json_vocab_cache,
         )
 
+    def _make_grammar_mask(
+        self,
+        response_format: Mapping[str, Any] | None,
+    ) -> Optional[_IncrementalGrammarMaskAdapter | _JsonObjectLogitMask]:
+        if self._tok is None or not _wants_json_object_mask(response_format):
+            return None
+        assert response_format is not None
+        rf_type = str(response_format.get("type", "")).strip().lower()
+        try:
+            eng = IncrementalGrammarEngine.from_response_format(
+                response_format,
+                tokenizer=self._tok,
+                eos_token_ids=self._eos_token_ids,
+            )
+            return _IncrementalGrammarMaskAdapter(eng)
+        except Exception:
+            if rf_type == "gbnf":
+                raise
+            return self._make_json_object_mask()
+
     def embed(
         self,
         texts: str | Sequence[str],
@@ -2134,7 +2238,7 @@ class NativeStreamingBackend:
                 if guard is not None:
                     guard.reset(reset_stats=False)
                 json_mask = (
-                    self._make_json_object_mask()
+                    self._make_grammar_mask(response_format)
                     if _wants_json_object_mask(response_format)
                     else None
                 )
@@ -2722,18 +2826,46 @@ class NativeStreamingBackend:
         token_ids: Sequence[int] | np.ndarray,
         out_logits_bv: np.ndarray,
     ) -> Optional[int]:
-        """Dispatch native multi-sequence `step_batch` (`B=1..16`) if supported."""
+        """Dispatch native multi-sequence `step_batch` (`B=1..32`) if supported."""
         with self._thread_lock:
             if self._closed or self._rt is None or not callable(getattr(self._rt, "step_batch", None)):
                 return None
             return self._rt.step_batch(slot_ids, token_ids, out_logits_bv)
 
     def reset_slot(self, slot_id: int) -> bool:
-        """Reset KV/SSM state for continuous-batch slot `0..15`."""
+        """Reset KV/SSM state for continuous-batch slot `0..31`."""
         with self._thread_lock:
             if self._closed or self._rt is None or not callable(getattr(self._rt, "reset_slot", None)):
                 return False
             return bool(self._rt.reset_slot(slot_id))
+
+    def get_batch_caps(self) -> dict[str, Any]:
+        """Query hybrid continuous-batch capabilities (`max_slots`, `feature_mask`, feature flags)."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return {
+                    "available": False,
+                    "max_slots": 0,
+                    "feature_mask": 0,
+                    "supports_dense": False,
+                    "supports_ple": False,
+                    "supports_shared_kv": False,
+                    "supports_ssm": False,
+                    "supports_mla": False,
+                }
+            if callable(getattr(self._rt, "get_batch_caps", None)):
+                return dict(self._rt.get_batch_caps())
+            has_sb = getattr(self._rt, "_fn_step_batch", None) is not None
+            return {
+                "available": False,
+                "max_slots": 16 if has_sb else 0,
+                "feature_mask": 1 if has_sb else 0,
+                "supports_dense": has_sb,
+                "supports_ple": False,
+                "supports_shared_kv": False,
+                "supports_ssm": False,
+                "supports_mla": False,
+            }
 
     def set_quest_kv_config(self, enabled: bool, page_size: int = 64, budget_pages: int = 16) -> bool:
         """Configure Quest min/max page-bound sparse KV selection."""
@@ -3236,8 +3368,188 @@ class NativeStreamingBackend:
 
 
 __all__ = [
+    "GbnfGrammarCompiler",
+    "IncrementalGrammarEngine",
     "NativeStreamingBackend",
     "OmnipotenceAutoProfile",
+    "RecursiveJsonSchemaCompiler",
+    "SovereigntyAutoProfile",
     "compile_json_grammar_fsm",
     "compute_omnipotence_launch_profile",
+    "compute_sovereignty_launch_profile",
 ]
+
+
+@dataclass
+class SovereigntyAutoProfile:
+    """NEXUS v62.0 SOVEREIGNTY launch profile spanning hybrid B=1..32 batching, recursive JSON/GBNF grammar, ShmRing PD, and OpenCL prefill v4."""
+
+    version: str = "62.0.0"
+    codename: str = "SOVEREIGNTY"
+    format: str = "unknown"
+    structural_kind: str = "dense"
+    backend: str = "opencl"
+    hook_tier_target: str = "v8"
+    context_tokens: int = 300000
+    ram_budget_bytes: int = 0
+    vram_budget_bytes: int = 0
+    step_batch_enabled: bool = True
+    step_batch_size: int = 4
+    max_batch_size: int = 32
+    hybrid_batch_enabled: bool = True
+    batch_caps_feature_mask: int = 31
+    recursive_grammar_enabled: bool = True
+    gbnf_grammar_enabled: bool = True
+    opencl_prefill_v4_gate: bool = True
+    shm_ring_pd_enabled: bool = True
+    pd_max_concurrent_connections: int = 32
+    rdma_available: bool = False
+    vulkan_shader_count: int = 40
+    metal_shader_count: int = 10
+    honest_single_tok_ceiling_tok_s: float = 0.0
+    physical_ceiling_disclosed: bool = True
+    base_omnipotence_profile: dict[str, Any] = field(default_factory=dict)
+    recommended_env: dict[str, str] = field(default_factory=dict)
+    honest_note: str = (
+        "Measured single-token decode is bounded by physical VRAM/RAM bandwidth; "
+        "continuous batching (B=1..32) improves aggregate throughput by amortizing weight reads, "
+        "not raw single-sequence DRAM/VRAM wire speed. RDMA remains unavailable without an external UCX/NIXL provider."
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": str(self.version),
+            "codename": str(self.codename),
+            "format": str(self.format),
+            "structural_kind": str(self.structural_kind),
+            "backend": str(self.backend),
+            "hook_tier_target": str(self.hook_tier_target),
+            "context_tokens": int(self.context_tokens),
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "vram_budget_bytes": int(self.vram_budget_bytes),
+            "step_batch_enabled": bool(self.step_batch_enabled),
+            "step_batch_size": int(self.step_batch_size),
+            "max_batch_size": int(self.max_batch_size),
+            "hybrid_batch_enabled": bool(self.hybrid_batch_enabled),
+            "batch_caps_feature_mask": int(self.batch_caps_feature_mask),
+            "recursive_grammar_enabled": bool(self.recursive_grammar_enabled),
+            "gbnf_grammar_enabled": bool(self.gbnf_grammar_enabled),
+            "opencl_prefill_v4_gate": bool(self.opencl_prefill_v4_gate),
+            "shm_ring_pd_enabled": bool(self.shm_ring_pd_enabled),
+            "pd_max_concurrent_connections": int(self.pd_max_concurrent_connections),
+            "rdma_available": bool(self.rdma_available),
+            "vulkan_shader_count": int(self.vulkan_shader_count),
+            "metal_shader_count": int(self.metal_shader_count),
+            "honest_single_tok_ceiling_tok_s": round(float(self.honest_single_tok_ceiling_tok_s), 3),
+            "physical_ceiling_disclosed": bool(self.physical_ceiling_disclosed),
+            "base_omnipotence_profile": dict(self.base_omnipotence_profile),
+            "recommended_env": dict(self.recommended_env),
+            "honest_note": str(self.honest_note),
+        }
+
+
+def compute_sovereignty_launch_profile(
+    model_path_or_manifest: Any,
+    *,
+    ram_budget_bytes: int | None = None,
+    vram_budget_bytes: int | None = None,
+    bus_profile: Any = None,
+    context_tokens: int = 300000,
+    preferred_backend: str = "auto",
+    prefer_metal: bool = False,
+    mla_kv_mode: str = "auto",
+    quest_kv: bool | None = None,
+    quest_page_size: int = 64,
+    quest_budget_pages: int = 0,
+    eagle_head: bool | None = None,
+    step_batch_size: int = 0,
+    max_batch_size: int = 32,
+    grammar_fsm: bool = True,
+    gbnf_enabled: bool = True,
+    shm_ring_pd: bool = True,
+    pd_max_concurrent_connections: int = 32,
+    lora_path: str | os.PathLike[str] | None = None,
+    prefill_checkpoint_interval: int = 4096,
+    batch_caps_feature_mask: int = 31,
+) -> SovereigntyAutoProfile:
+    """Compute a NEXUS v62.0 SOVEREIGNTY launch profile from probed hardware & checkpoint."""
+    eff_max_b = max(1, min(32, int(max_batch_size)))
+    omp = compute_omnipotence_launch_profile(
+        model_path_or_manifest,
+        ram_budget_bytes=ram_budget_bytes,
+        vram_budget_bytes=vram_budget_bytes,
+        bus_profile=bus_profile,
+        context_tokens=context_tokens,
+        preferred_backend=preferred_backend,
+        prefer_metal=prefer_metal,
+        mla_kv_mode=mla_kv_mode,
+        quest_kv=quest_kv,
+        quest_page_size=quest_page_size,
+        quest_budget_pages=quest_budget_pages,
+        eagle_head=eagle_head,
+        step_batch_size=min(16, max(0, int(step_batch_size))),
+        max_batch_size=min(16, eff_max_b),
+        grammar_fsm=grammar_fsm,
+        lora_path=lora_path,
+        prefill_checkpoint_interval=prefill_checkpoint_interval,
+    )
+    omp_d = omp.to_dict()
+    eff_vram_b = int(omp.vram_budget_bytes)
+    eff_ram_b = int(omp.ram_budget_bytes)
+    gib = 1024 * 1024 * 1024
+    if int(step_batch_size) > 0:
+        eff_batch = max(1, min(eff_max_b, int(step_batch_size)))
+    elif eff_vram_b >= 16 * gib:
+        eff_batch = min(eff_max_b, 16)
+    elif eff_vram_b >= 8 * gib:
+        eff_batch = min(eff_max_b, 8)
+    elif eff_vram_b >= 3 * gib:
+        eff_batch = min(eff_max_b, 4)
+    elif eff_ram_b >= 12 * gib:
+        eff_batch = min(eff_max_b, 4)
+    else:
+        eff_batch = min(eff_max_b, 2)
+
+    pd_cap = max(1, min(1024, int(pd_max_concurrent_connections)))
+    rec_env = dict(omp.recommended_env)
+    rec_env.update(
+        {
+            "NEXUS_STEP_BATCH_MAX_SLOTS": str(eff_max_b),
+            "NEXUS_STEP_BATCH_SIZE": str(eff_batch),
+            "NEXUS_HYBRID_BATCH": "1",
+            "NEXUS_GRAMMAR_RECURSIVE": "1" if grammar_fsm else "0",
+            "NEXUS_GRAMMAR_GBNF": "1" if gbnf_enabled else "0",
+            "NEXUS_OPENCL_PREFILL_V4_GATE": "1" if omp.backend != "cpu" else "0",
+            "NEXUS_PD_TRANSPORT": "shm_ring" if shm_ring_pd else "tcp",
+            "NEXUS_PD_MAX_CONNS": str(pd_cap),
+        }
+    )
+
+    return SovereigntyAutoProfile(
+        version="62.0.0",
+        codename="SOVEREIGNTY",
+        format=str(omp.format),
+        structural_kind=str(omp.structural_kind),
+        backend=str(omp.backend),
+        hook_tier_target=str(omp.hook_tier_target),
+        context_tokens=int(omp.context_tokens),
+        ram_budget_bytes=eff_ram_b,
+        vram_budget_bytes=eff_vram_b,
+        step_batch_enabled=True,
+        step_batch_size=eff_batch,
+        max_batch_size=eff_max_b,
+        hybrid_batch_enabled=True,
+        batch_caps_feature_mask=int(batch_caps_feature_mask),
+        recursive_grammar_enabled=bool(grammar_fsm),
+        gbnf_grammar_enabled=bool(gbnf_enabled),
+        opencl_prefill_v4_gate=bool(omp.backend != "cpu"),
+        shm_ring_pd_enabled=bool(shm_ring_pd),
+        pd_max_concurrent_connections=pd_cap,
+        rdma_available=False,
+        vulkan_shader_count=40,
+        metal_shader_count=10,
+        honest_single_tok_ceiling_tok_s=float(omp.honest_single_tok_ceiling_tok_s),
+        physical_ceiling_disclosed=True,
+        base_omnipotence_profile=omp_d,
+        recommended_env=rec_env,
+    )

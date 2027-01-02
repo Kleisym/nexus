@@ -57,6 +57,13 @@ NEXUS_QTYPE_I2_S = 45
 NEXUS_QTYPE_NVFP4 = 46
 NEXUS_QTYPE_Q4_0_4X4 = 100
 
+# v62.0 SOVEREIGNTY hybrid continuous-batch capability bitflags
+NEXUS_BATCH_CAP_DENSE = 1
+NEXUS_BATCH_CAP_PLE = 2
+NEXUS_BATCH_CAP_SHARED_KV = 4
+NEXUS_BATCH_CAP_SSM = 8
+NEXUS_BATCH_CAP_MLA = 16
+
 NEXUS_NXQ_OUTLIER_VAL_F32 = 0
 NEXUS_NXQ_OUTLIER_VAL_F16 = 1
 
@@ -23697,6 +23704,18 @@ class NativeStreamingRuntime:
             if getattr(lib, "nexus_streaming_runtime_reset_slot", None) is not None
             else None
         )
+        self._fn_get_batch_caps = (
+            _cfunc(
+                lib,
+                "nexus_streaming_runtime_get_batch_caps",
+                ctypes.c_int32,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            )
+            if getattr(lib, "nexus_streaming_runtime_get_batch_caps", None) is not None
+            else None
+        )
         self._fn_set_quest_kv_config = (
             _cfunc(
                 lib,
@@ -24677,16 +24696,16 @@ class NativeStreamingRuntime:
         token_ids: Sequence[int] | np.ndarray,
         out_logits_bv: np.ndarray,
     ) -> Optional[int]:
-        """Execute one native continuous-batch step sharing weight reads across B=1..16 slots."""
+        """Execute one native continuous-batch step sharing weight reads across B=1..32 slots."""
         if not self._handle or self._fn_step_batch is None:
             return None
         slots = np.ascontiguousarray(slot_ids, dtype=np.uint32).ravel()
         toks = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
         b = int(slots.size)
-        if b < 1 or b > 16 or int(toks.size) != b:
-            raise ValueError(f"step_batch requires matching slot_ids/token_ids with batch_size in [1, 16], got {b} and {toks.size}")
-        if int(np.max(slots)) >= 16:
-            raise ValueError(f"step_batch slot_ids must be in [0, 15], got max={int(np.max(slots))}")
+        if b < 1 or b > 32 or int(toks.size) != b:
+            raise ValueError(f"step_batch requires matching slot_ids/token_ids with batch_size in [1, 32], got {b} and {toks.size}")
+        if int(np.max(slots)) >= 32:
+            raise ValueError(f"step_batch slot_ids must be in [0, 31], got max={int(np.max(slots))}")
         v_dim = int(self._vocab_size or 0)
         min_out = b * v_dim if v_dim > 0 else b
         out_arr = _validate_out_buf(out_logits_bv, dtype=np.dtype(np.float32), min_elems=min_out, name="out_logits_bv")
@@ -24702,13 +24721,60 @@ class NativeStreamingRuntime:
         return rc
 
     def reset_slot(self, slot_id: int) -> bool:
-        """Reset KV/SSM state for continuous-batch slot `0..15`."""
+        """Reset KV/SSM state for continuous-batch slot `0..31`."""
         if not self._handle or self._fn_reset_slot is None:
             return False
         sid = int(slot_id)
-        if sid < 0 or sid >= 16:
-            raise ValueError(f"slot_id must be in [0, 15], got {slot_id}")
+        if sid < 0 or sid >= 32:
+            raise ValueError(f"slot_id must be in [0, 31], got {slot_id}")
         return int(self._fn_reset_slot(ctypes.c_void_p(self._handle), ctypes.c_uint32(sid))) == 0
+
+    def get_batch_caps(self) -> dict[str, Any]:
+        """Query native hybrid continuous-batch capabilities (graceful fallback on older DLLs)."""
+        if not self._handle or self._fn_get_batch_caps is None:
+            return {
+                "available": False,
+                "max_slots": 16 if self._fn_step_batch is not None else 0,
+                "feature_mask": NEXUS_BATCH_CAP_DENSE if self._fn_step_batch is not None else 0,
+                "supports_dense": bool(self._fn_step_batch is not None),
+                "supports_ple": False,
+                "supports_shared_kv": False,
+                "supports_ssm": False,
+                "supports_mla": False,
+            }
+        max_slots = ctypes.c_uint32(0)
+        feat_mask = ctypes.c_uint32(0)
+        rc = int(
+            self._fn_get_batch_caps(
+                ctypes.c_void_p(self._handle),
+                ctypes.byref(max_slots),
+                ctypes.byref(feat_mask),
+            )
+        )
+        if rc != 0:
+            return {
+                "available": False,
+                "rc": rc,
+                "max_slots": 0,
+                "feature_mask": 0,
+                "supports_dense": False,
+                "supports_ple": False,
+                "supports_shared_kv": False,
+                "supports_ssm": False,
+                "supports_mla": False,
+            }
+        fm = int(feat_mask.value)
+        return {
+            "available": True,
+            "rc": 0,
+            "max_slots": int(max_slots.value),
+            "feature_mask": fm,
+            "supports_dense": bool(fm & NEXUS_BATCH_CAP_DENSE),
+            "supports_ple": bool(fm & NEXUS_BATCH_CAP_PLE),
+            "supports_shared_kv": bool(fm & NEXUS_BATCH_CAP_SHARED_KV),
+            "supports_ssm": bool(fm & NEXUS_BATCH_CAP_SSM),
+            "supports_mla": bool(fm & NEXUS_BATCH_CAP_MLA),
+        }
 
     def set_quest_kv_config(self, enabled: bool, page_size: int = 64, budget_pages: int = 16) -> bool:
         """Configure native Quest min/max page-bound sparse KV selection."""
@@ -27316,7 +27382,7 @@ def streaming_runtime_step_batch(
     slots = np.ascontiguousarray(slot_ids, dtype=np.uint32).ravel()
     toks = np.ascontiguousarray(token_ids, dtype=np.int32).ravel()
     b = int(slots.size)
-    if b < 1 or b > 16 or int(toks.size) != b or int(np.max(slots)) >= 16:
+    if b < 1 or b > 32 or int(toks.size) != b or int(np.max(slots)) >= 32:
         raise ValueError(f"Invalid step_batch slots/tokens: batch_size={b}")
     out_arr = _validate_out_buf(out_logits_bv, dtype=np.dtype(np.float32), min_elems=b, name="out_logits_bv")
     return int(
@@ -27343,9 +27409,66 @@ def streaming_runtime_reset_slot(
     if fn is None or not raw_h:
         return False
     sid = int(slot_id)
-    if sid < 0 or sid >= 16:
-        raise ValueError(f"slot_id must be in [0, 15], got {slot_id}")
+    if sid < 0 or sid >= 32:
+        raise ValueError(f"slot_id must be in [0, 31], got {slot_id}")
     return int(fn(ctypes.c_void_p(raw_h), ctypes.c_uint32(sid))) == 0
+
+
+def streaming_runtime_get_batch_caps(
+    rt: NativeStreamingRuntime | int | ctypes.c_void_p,
+) -> dict[str, Any]:
+    """Thin wrapper over optional `nexus_streaming_runtime_get_batch_caps` (graceful on old DLLs)."""
+    if isinstance(rt, NativeStreamingRuntime):
+        return rt.get_batch_caps()
+    lib = _get_core_lib()
+    fn = _cfunc(
+        lib,
+        "nexus_streaming_runtime_get_batch_caps",
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+    )
+    raw_h = _extract_raw_ptr(rt)
+    if fn is None or not raw_h:
+        has_sb = getattr(lib, "nexus_streaming_runtime_step_batch", None) is not None if lib is not None else False
+        return {
+            "available": False,
+            "max_slots": 16 if (has_sb and raw_h) else 0,
+            "feature_mask": NEXUS_BATCH_CAP_DENSE if (has_sb and raw_h) else 0,
+            "supports_dense": bool(has_sb and raw_h),
+            "supports_ple": False,
+            "supports_shared_kv": False,
+            "supports_ssm": False,
+            "supports_mla": False,
+        }
+    max_slots = ctypes.c_uint32(0)
+    feat_mask = ctypes.c_uint32(0)
+    rc = int(fn(ctypes.c_void_p(raw_h), ctypes.byref(max_slots), ctypes.byref(feat_mask)))
+    if rc != 0:
+        return {
+            "available": False,
+            "rc": rc,
+            "max_slots": 0,
+            "feature_mask": 0,
+            "supports_dense": False,
+            "supports_ple": False,
+            "supports_shared_kv": False,
+            "supports_ssm": False,
+            "supports_mla": False,
+        }
+    fm = int(feat_mask.value)
+    return {
+        "available": True,
+        "rc": 0,
+        "max_slots": int(max_slots.value),
+        "feature_mask": fm,
+        "supports_dense": bool(fm & NEXUS_BATCH_CAP_DENSE),
+        "supports_ple": bool(fm & NEXUS_BATCH_CAP_PLE),
+        "supports_shared_kv": bool(fm & NEXUS_BATCH_CAP_SHARED_KV),
+        "supports_ssm": bool(fm & NEXUS_BATCH_CAP_SSM),
+        "supports_mla": bool(fm & NEXUS_BATCH_CAP_MLA),
+    }
 
 
 def streaming_runtime_set_quest_kv_config(

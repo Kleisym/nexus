@@ -1,10 +1,11 @@
-"""NEXUS v61.0 OMNIPOTENCE — Continuous Batching Scheduler & Resumable Prefill Checkpointer.
+"""NEXUS v62.0 SOVEREIGNTY — Continuous Batching Scheduler & Resumable Prefill Checkpointer.
 
 Provides:
 - `ContinuousBatchScheduler`: thread-safe continuous batching up to
-  `max_batch_size=16` with shared Radix KV page refcounting, fair
-  preemption/aging, and optional native `step_batch` weight-read amortization
-  (with seamless Python fallback when the native export is absent or disabled).
+  `max_batch_size=32` (driven by runtime `get_batch_caps()` when attached)
+  with shared Radix KV page refcounting, fair preemption/aging, and optional
+  native `step_batch` weight-read amortization (with seamless Python fallback
+  when the native export is absent or disabled).
 - `ResumablePrefillCheckpointer`: atomic (`.tmp` + `fsync` + `os.replace`)
   disk/vault prefix checkpointing at a 4,096-token default interval with
   CRC32 integrity verification and sub-50ms metadata-only resume lookup.
@@ -98,7 +99,7 @@ class ContinuousBatchScheduler:
     def __init__(
         self,
         *,
-        max_batch_size: int = 16,
+        max_batch_size: int = 32,
         total_kv_pages: int = 1024,
         page_size: int = _DEFAULT_PAGE_SIZE,
         aging_factor: float = 0.5,
@@ -106,7 +107,7 @@ class ContinuousBatchScheduler:
         native_runtime: Any = None,
         use_native_step_batch: bool = True,
     ) -> None:
-        self.max_batch_size = max(1, int(max_batch_size))
+        self.max_batch_size = max(1, min(32, int(max_batch_size)))
         self.total_kv_pages = max(1, int(total_kv_pages))
         self.page_size = max(1, int(page_size))
         self.aging_factor = max(0.0, float(aging_factor))
@@ -121,7 +122,7 @@ class ContinuousBatchScheduler:
         self._waiting: dict[str, ScheduledSequence] = {}
         # Radix KV page table: page_key -> refcount (>= 1 while allocated)
         self._page_refs: dict[str, int] = {}
-        # Native step_batch slot table: slot_id (0..15) <-> seq_id
+        # Native step_batch slot table: slot_id (0..31) <-> seq_id
         self._slot_to_seq: dict[int, str] = {}
         self._seq_to_slot: dict[str, int] = {}
 
@@ -181,10 +182,46 @@ class ContinuousBatchScheduler:
                 victim_score = eff
         return victim
 
+    def _query_batch_caps_locked(self) -> dict[str, Any]:
+        rt = self.native_runtime
+        caps: dict[str, Any] | None = None
+        if rt is not None and callable(getattr(rt, "get_batch_caps", None)):
+            try:
+                raw = rt.get_batch_caps()
+                if isinstance(raw, Mapping):
+                    caps = dict(raw)
+            except Exception:
+                caps = None
+        if caps is None:
+            return {
+                "max_slots": int(min(32, self.max_batch_size)),
+                "feature_mask": 0,
+                "supports_ple": False,
+                "supports_shared_kv": False,
+                "supports_ssm": False,
+                "supports_mla": False,
+            }
+        fm = int(caps.get("feature_mask", 0) or 0)
+        ms = max(1, min(32, int(caps.get("max_slots", self.max_batch_size) or self.max_batch_size)))
+        return {
+            "max_slots": ms,
+            "feature_mask": fm,
+            "supports_ple": bool(caps.get("supports_ple", bool(fm & 2))),
+            "supports_shared_kv": bool(caps.get("supports_shared_kv", bool(fm & 4))),
+            "supports_ssm": bool(caps.get("supports_ssm", bool(fm & 8))),
+            "supports_mla": bool(caps.get("supports_mla", bool(fm & 16))),
+        }
+
+    def get_batch_caps(self) -> dict[str, Any]:
+        """Return effective batch capability flags (driven by runtime `get_batch_caps` when attached)."""
+        with self._lock:
+            return self._query_batch_caps_locked()
+
     def _alloc_slot_locked(self, seq_id: str) -> Optional[int]:
         if seq_id in self._seq_to_slot:
             return self._seq_to_slot[seq_id]
-        cap = min(16, self.max_batch_size)
+        caps = self._query_batch_caps_locked()
+        cap = min(32, self.max_batch_size, int(caps["max_slots"]))
         for slot in range(cap):
             if slot not in self._slot_to_seq:
                 self._slot_to_seq[slot] = seq_id
@@ -324,7 +361,7 @@ class ContinuousBatchScheduler:
         vocab_size: int = 0,
         step_fn: Any = None,
     ) -> dict[str, Any]:
-        """Execute one continuous-batch decode step across active slots (B=1..16).
+        """Execute one continuous-batch decode step across active slots (B=1..32).
 
         Dispatches a single native `step_batch(slot_ids, token_ids, out_logits_bv)`
         call when `native_runtime` exposes it and `use_native_step_batch` is True,
@@ -345,7 +382,9 @@ class ContinuousBatchScheduler:
                     "weight_reads_saved": 0,
                     "logits": None,
                 }
-            batch = active[: min(16, self.max_batch_size)]
+            caps = self._query_batch_caps_locked()
+            eff_cap = min(32, self.max_batch_size, int(caps["max_slots"]))
+            batch = active[:eff_cap]
             slot_ids: list[int] = []
             seq_ids: list[str] = []
             token_ids: list[int] = []
@@ -525,6 +564,7 @@ class ContinuousBatchScheduler:
                 "batch_tokens_total": int(self._batch_tokens_total),
                 "batch_weight_reads_saved_total": int(self._batch_weight_reads_saved_total),
                 "active_slots": int(len(self._slot_to_seq)),
+                "batch_caps": self._query_batch_caps_locked(),
             }
 
 

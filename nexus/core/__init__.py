@@ -1,4 +1,4 @@
-"""NEXUS v25.0 Omni-Core — Core Primitives Package.
+"""NEXUS v62.0 SOVEREIGNTY — Core Primitives Package.
 
 Exports lossless speculative drafting, exact KL == 0 verification, online
 self-evolving drafters, spectral expert banks, and universal tier planning.
@@ -22,6 +22,10 @@ from .bus_probe import (
     compute_ro_bus_utilization_pct,
     probe_aggregate_buses,
     probe_hardware_buses,
+)
+from .native_backend import (
+    SovereigntyAutoProfile,
+    compute_sovereignty_launch_profile,
 )
 from .scheduler import (
     ContinuousBatchScheduler,
@@ -127,6 +131,7 @@ __all__ = [
     "SpecRouterConfig",
     "SpecStrategy",
     "SpecTree",
+    "SovereigntyAutoProfile",
     "SpectralBankStats",
     "SpectralExpertBank",
     "SsmSpecConfig",
@@ -145,6 +150,7 @@ __all__ = [
     "compute_frontier_launch_profile",
     "compute_omnipotence_launch_profile",
     "compute_ro_bus_utilization_pct",
+    "compute_sovereignty_launch_profile",
     "moe_spec_gate",
     "optimal_draft_horizon_dense",
     "optimal_moe_tree_budget",

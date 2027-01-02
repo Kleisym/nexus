@@ -69,8 +69,10 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -1007,17 +1009,28 @@ static uint64_t vk_create_any(VulkanCtx* c, std::unordered_map<uint64_t, VkBuf>&
     return id;
 }
 
-static uint64_t vk_create_f32(void* r, size_t n, const float* d, char* e, uint32_t ec) { return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->f32_bufs, n * sizeof(float), d, e, ec); }
+static uint64_t vk_create_f32(void* r, size_t n, const float* d, char* e, uint32_t ec) {
+    uint64_t bytes = 0ull;
+    if (!vk_mul_u64(static_cast<uint64_t>(n), sizeof(float), bytes) || bytes > SIZE_MAX) {
+        set_err(e, ec, "Vulkan buffer size overflow");
+        return 0ull;
+    }
+    return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->f32_bufs, static_cast<size_t>(bytes), d, e, ec);
+}
 static int32_t vk_write_f32(void* r, uint64_t id, size_t off, const float* src, size_t cnt) {
     auto* c = static_cast<VulkanCtx*>(r); if (!c || !src) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
     std::memcpy(static_cast<float*>(it->second.mapped) + off, src, cnt * sizeof(float)); return 1;
 }
 static int32_t vk_read_f32(void* r, uint64_t id, size_t off, float* dst, size_t cnt) {
     auto* c = static_cast<VulkanCtx*>(r); if (!c || !dst) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->f32_bufs.find(id);
-    if (!c->ready || it == c->f32_bufs.end() || (off + cnt) * sizeof(float) > it->second.bytes) return 0;
+    if (!c->ready || it == c->f32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(float);
+    if (off > cap || cnt > cap - off) return 0;
     std::memcpy(dst, static_cast<const float*>(it->second.mapped) + off, cnt * sizeof(float)); return 1;
 }
 static void vk_destroy_f32(void* r, uint64_t id) {
@@ -1027,17 +1040,28 @@ static void vk_destroy_f32(void* r, uint64_t id) {
     c->destroy_buf(it->second); c->f32_bufs.erase(it);
 }
 
-static uint64_t vk_create_bf16(void* r, size_t n, const uint16_t* d, char* e, uint32_t ec) { return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->bf16_bufs, n * sizeof(uint16_t), d, e, ec); }
+static uint64_t vk_create_bf16(void* r, size_t n, const uint16_t* d, char* e, uint32_t ec) {
+    uint64_t bytes = 0ull;
+    if (!vk_mul_u64(static_cast<uint64_t>(n), sizeof(uint16_t), bytes) || bytes > SIZE_MAX) {
+        set_err(e, ec, "Vulkan buffer size overflow");
+        return 0ull;
+    }
+    return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->bf16_bufs, static_cast<size_t>(bytes), d, e, ec);
+}
 static int32_t vk_write_bf16(void* r, uint64_t id, size_t off, const uint16_t* src, size_t cnt) {
     auto* c = static_cast<VulkanCtx*>(r); if (!c || !src) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
     std::memcpy(static_cast<uint16_t*>(it->second.mapped) + off, src, cnt * sizeof(uint16_t)); return 1;
 }
 static int32_t vk_read_bf16(void* r, uint64_t id, size_t off, uint16_t* dst, size_t cnt) {
     auto* c = static_cast<VulkanCtx*>(r); if (!c || !dst) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->bf16_bufs.find(id);
-    if (!c->ready || it == c->bf16_bufs.end() || (off + cnt) * sizeof(uint16_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->bf16_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint16_t);
+    if (off > cap || cnt > cap - off) return 0;
     std::memcpy(dst, static_cast<const uint16_t*>(it->second.mapped) + off, cnt * sizeof(uint16_t)); return 1;
 }
 static void vk_destroy_bf16(void* r, uint64_t id) {
@@ -1047,11 +1071,20 @@ static void vk_destroy_bf16(void* r, uint64_t id) {
     c->destroy_buf(it->second); c->bf16_bufs.erase(it);
 }
 
-static uint64_t vk_create_u32(void* r, size_t n, const uint32_t* d, char* e, uint32_t ec) { return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->u32_bufs, n * sizeof(uint32_t), d, e, ec); }
+static uint64_t vk_create_u32(void* r, size_t n, const uint32_t* d, char* e, uint32_t ec) {
+    uint64_t bytes = 0ull;
+    if (!vk_mul_u64(static_cast<uint64_t>(n), sizeof(uint32_t), bytes) || bytes > SIZE_MAX) {
+        set_err(e, ec, "Vulkan buffer size overflow");
+        return 0ull;
+    }
+    return vk_create_any(static_cast<VulkanCtx*>(r), static_cast<VulkanCtx*>(r)->u32_bufs, static_cast<size_t>(bytes), d, e, ec);
+}
 static int32_t vk_write_u32(void* r, uint64_t id, size_t off, const uint32_t* src, size_t cnt) {
     auto* c = static_cast<VulkanCtx*>(r); if (!c || !src) return 0;
     std::lock_guard<std::mutex> lk(c->mu); auto it = c->u32_bufs.find(id);
-    if (!c->ready || it == c->u32_bufs.end() || (off + cnt) * sizeof(uint32_t) > it->second.bytes) return 0;
+    if (!c->ready || it == c->u32_bufs.end()) return 0;
+    const size_t cap = it->second.bytes / sizeof(uint32_t);
+    if (off > cap || cnt > cap - off) return 0;
     std::memcpy(static_cast<uint32_t*>(it->second.mapped) + off, src, cnt * sizeof(uint32_t)); return 1;
 }
 static void vk_destroy_u32(void* r, uint64_t id) {

@@ -30,17 +30,18 @@ kernel void mxfp4_gemv(device const uint8_t* weights [[buffer(0)]],
                        uint simd_lane                [[thread_index_in_simdgroup]],
                        uint simd_id                  [[simdgroup_index_in_threadgroup]],
                        uint num_simds                [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[8];
     uint row = tg_id.x;
     uint m = tg_id.y;
     if (row >= pc.N || m >= pc.M || pc.K == 0u || (pc.K & 31u) != 0u) return;
 
     uint nb = pc.K >> 5u;
-    device const uint8_t* row_base = weights + ulong(row) * nb * 17ul;
+    device const uint8_t* row_base = weights + ulong(row) * nb * 17u;
     device const float* x_row = x_vals + ulong(m) * pc.K;
     float acc = 0.0f;
 
     for (uint b = lane; b < nb; b += 64u) {
-        device const uint8_t* bp = row_base + ulong(b) * 17ul;
+        device const uint8_t* bp = row_base + ulong(b) * 17u;
         float sc = ue8m0_to_f32(bp[0]);
         uint col0 = b << 5u;
         float blk = 0.0f;
@@ -52,7 +53,6 @@ kernel void mxfp4_gemv(device const uint8_t* weights [[buffer(0)]],
         acc += sc * blk;
     }
 
-    threadgroup float partial[8];
     float sg_sum = simd_sum(acc);
     if (simd_lane == 0u) partial[simd_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);

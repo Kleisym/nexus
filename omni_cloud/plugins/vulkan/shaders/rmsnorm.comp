@@ -1,4 +1,5 @@
 #version 450
+#extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,7 +18,7 @@ shared float partial[16];
 
 void main() {
     uint m = gl_WorkGroupID.x;
-    if (m >= pc.M) return;
+    if (m >= pc.M || pc.H == 0u) return;
     uint tid = gl_LocalInvocationID.x;
     uint base = m * pc.H;
     float ss = 0.0;

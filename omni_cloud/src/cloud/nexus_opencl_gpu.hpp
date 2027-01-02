@@ -962,6 +962,7 @@ public:
                            std::string* err_out = nullptr);
 
     // v61.0 OMNIPOTENCE: Part66-Part68 prefill v3 (benchmark-gated vs Part56/Part63),
+    // v62.0 SOVEREIGNTY: Part69 transposed float4-LDS prefill v4 (gated inside init() vs v1..v3).
     // pointer-array continuous-batch GQA, Quest page bounds, I2_S (45, 36 B/128),
     // NVFP4 (46, 9 B/16), block-scaled FP8_E4M3FN GEMM, EAGLE micro-drafter,
     // and grammar FSM logit masking. Persistent scratch pool eliminates per-call allocs.

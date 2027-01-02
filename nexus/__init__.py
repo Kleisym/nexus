@@ -1,4 +1,4 @@
-"""NEXUS v61.0 OMNIPOTENCE — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v62.0 SOVEREIGNTY — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -253,6 +253,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "unpack_i2s_weights": (".core.format_bridge", "unpack_i2s_weights"),
     "pack_nvfp4_weights": (".core.format_bridge", "pack_nvfp4_weights"),
     "unpack_nvfp4_weights": (".core.format_bridge", "unpack_nvfp4_weights"),
+    # v62.0 SOVEREIGNTY lazy exports
+    "SovereigntyAutoProfile": (".core.native_backend", "SovereigntyAutoProfile"),
+    "compute_sovereignty_launch_profile": (".core.native_backend", "compute_sovereignty_launch_profile"),
+    "NEXUS_BATCH_CAP_DENSE": (".native_ffi", "NEXUS_BATCH_CAP_DENSE"),
+    "NEXUS_BATCH_CAP_PLE": (".native_ffi", "NEXUS_BATCH_CAP_PLE"),
+    "NEXUS_BATCH_CAP_SHARED_KV": (".native_ffi", "NEXUS_BATCH_CAP_SHARED_KV"),
+    "NEXUS_BATCH_CAP_SSM": (".native_ffi", "NEXUS_BATCH_CAP_SSM"),
+    "NEXUS_BATCH_CAP_MLA": (".native_ffi", "NEXUS_BATCH_CAP_MLA"),
 }
 
 
@@ -524,4 +532,12 @@ __all__ = [
     "unpack_i2s_weights",
     "pack_nvfp4_weights",
     "unpack_nvfp4_weights",
+    # v62.0 SOVEREIGNTY exports
+    "SovereigntyAutoProfile",
+    "compute_sovereignty_launch_profile",
+    "NEXUS_BATCH_CAP_DENSE",
+    "NEXUS_BATCH_CAP_PLE",
+    "NEXUS_BATCH_CAP_SHARED_KV",
+    "NEXUS_BATCH_CAP_SSM",
+    "NEXUS_BATCH_CAP_MLA",
 ]

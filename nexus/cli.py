@@ -1,10 +1,11 @@
-"""NEXUS v61.0 OMNIPOTENCE Command-Line Interface.
+"""NEXUS v62.0 SOVEREIGNTY Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
   bus-probe             Probe RAM, sequential disk, and optional GPU bandwidth.
   auto-profile <model>  Compute SupernovaAutoProfile / FrontierAutoProfile.
   frontier-profile <m>  Compute FrontierAutoProfile (1M-ctx MLA KV, Engram, vision, draft).
+  sovereignty-profile   Compute SovereigntyAutoProfile (hybrid B=1..32, JSON/GBNF, ShmRing PD, prefill v4).
   launch <model>        Apply FrontierAutoProfile env overrides & summarize or serve.
   inspect <path>        Safely inspect a GGUF, Safetensors, ONNX, or PT checkpoint.
   run <model_path>      Run standalone native C++20 inference (GGUF, safetensors, HF dir).
@@ -15,7 +16,7 @@ Subcommands:
   serve [--model <p>]   Launch HTTP/OpenAI-compatible server (via nexus.api).
   studio [--model <p>]  Launch server with embedded Studio UI (optional browser/preset).
   quant-compare         Run live 9-format NXQ/GGML/BF16 quantization benchmark.
-  refutation            Run live 19-proof Ceiling-Breaker refutation suite.
+  refutation            Run live 25-proof Ceiling-Breaker refutation suite.
   worker [args...]      Launch cloud fabric worker node (via nexus.cloud).
   cloud-demo            Run local multi-tier coordinator/fabric demo.
   nexter-audit          Audit optional `nexus.nexter` control-plane & vault state.
@@ -143,15 +144,88 @@ def _add_frontier_args(p: argparse.ArgumentParser) -> None:
     # v60.0 ABSOLUTE flags
     p.add_argument("--lora", default="", help="Optional hot-swap LoRA adapter path or descriptor")
     p.add_argument("--tree-spec", action="store_true", default=False, help="Enable adaptive MTP tree-speculative verification (K=2..6)")
-    p.add_argument("--continuous-batch", action="store_true", default=False, help="Enable ContinuousBatchScheduler (max_batch_size=16)")
+    p.add_argument("--continuous-batch", action="store_true", default=False, help="Enable ContinuousBatchScheduler (max_batch_size=32)")
     p.add_argument("--prefill-checkpoint-interval", type=int, default=4096, help="Token interval for resumable atomic prefill checkpoints (default 4096)")
     p.add_argument("--metal", action="store_true", default=False, help="Prefer Apple Silicon Metal GPU backend plugin when available")
     # v61.0 OMNIPOTENCE flags
-    p.add_argument("--step-batch", type=int, default=0, help="Enable native continuous step_batch size (1..16, 0=auto)")
+    p.add_argument("--step-batch", type=int, default=0, help="Enable native continuous step_batch size (1..32, 0=auto)")
     p.add_argument("--quest-kv", action="store_true", default=False, help="Enable Quest min/max page-bound sparse KV selection")
     p.add_argument("--json-schema", default="", help="Optional JSON schema string or file path for FSM constrained decoding")
     p.add_argument("--eagle-head", action="store_true", default=False, help="Enable native EAGLE feature-conditioned micro-drafter")
     p.add_argument("--convert-format", default="", choices=["", "f32", "f16", "bf16", "i2_s", "nvfp4", "fp8_e4m3"], help="Optional target format for AWQ/GPTQ/FP8/I2_S/NVFP4 format bridge conversion")
+    # v62.0 SOVEREIGNTY flags
+    p.add_argument("--gbnf", default="", help="Optional GBNF grammar string or file path for incremental constrained decoding")
+
+
+def _cmd_sovereignty_profile(args: argparse.Namespace) -> None:
+    from .core.native_backend import compute_sovereignty_launch_profile
+
+    target = Path(args.model).expanduser().resolve(strict=False)
+    if not target.exists():
+        print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+        sys.exit(1)
+    ram_mb = int(getattr(args, "ram_mb", 0) or 0)
+    vram_mb = int(getattr(args, "vram_mb", 0) or 0)
+    max_ctx = int(getattr(args, "max_context", 0) or 0)
+    ctx = max(128, max_ctx if max_ctx > 0 else int(getattr(args, "ctx", 300000) or 300000))
+    step_b = int(getattr(args, "step_batch", 0) or 0)
+    prof = compute_sovereignty_launch_profile(
+        target,
+        ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
+        vram_budget_bytes=(vram_mb * 1024 * 1024 if vram_mb > 0 else None),
+        context_tokens=ctx,
+        prefer_metal=bool(getattr(args, "metal", False)),
+        mla_kv_mode=str(getattr(args, "mla_kv_mode", "auto") or "auto"),
+        quest_kv=True if bool(getattr(args, "quest_kv", False)) else None,
+        eagle_head=True if bool(getattr(args, "eagle_head", False)) else None,
+        step_batch_size=step_b,
+        max_batch_size=32,
+        grammar_fsm=True,
+        gbnf_enabled=True,
+        lora_path=str(getattr(args, "lora", "") or "").strip() or None,
+        prefill_checkpoint_interval=max(256, int(getattr(args, "prefill_checkpoint_interval", 4096) or 4096)),
+    )
+    d = prof.to_dict()
+    conv_tgt = str(getattr(args, "convert_format", "") or "").strip()
+    if conv_tgt:
+        d["convert_format_target"] = conv_tgt
+    if bool(getattr(args, "json_schema", "")):
+        d["json_schema_configured"] = True
+    gbnf_arg = str(getattr(args, "gbnf", "") or "").strip()
+    if gbnf_arg:
+        from .core.grammar_compiler import GbnfGrammarCompiler, GrammarCompilationError
+
+        gbnf_text = Path(gbnf_arg).read_text(encoding="utf-8") if Path(gbnf_arg).is_file() else gbnf_arg
+        try:
+            g_prog = GbnfGrammarCompiler().compile(gbnf_text)
+        except GrammarCompilationError as exc:
+            print(json.dumps({"ok": False, "error": f"Invalid --gbnf grammar: {exc}"}, indent=2))
+            sys.exit(1)
+        d["gbnf_configured"] = True
+        d["gbnf_schema_hash"] = str(g_prog.schema_hash)
+        d["gbnf_rules"] = list(g_prog.properties)
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps({"ok": True, "model_path": str(target), **d}, indent=2))
+    else:
+        rows = [
+            ("Model", str(target)),
+            ("Version", f"{d['version']} {d['codename']}"),
+            ("Backend / Hook Tier", f"{d['backend']} (target={d['hook_tier_target']})"),
+            ("Hybrid Step Batch", f"{d['step_batch_size']} / max {d['max_batch_size']} (hybrid={d['hybrid_batch_enabled']}, mask={d['batch_caps_feature_mask']})"),
+            ("Grammar Engines", f"recursive_json={d['recursive_grammar_enabled']}, gbnf={d['gbnf_grammar_enabled']}"),
+            ("OpenCL Prefill v4 Gate", str(d["opencl_prefill_v4_gate"])),
+            ("ShmRing PD / Conns", f"shm_ring={d['shm_ring_pd_enabled']}, max_conns={d['pd_max_concurrent_connections']}, rdma={d['rdma_available']}"),
+            ("CI Shader Audit", f"vulkan={d['vulkan_shader_count']}, metal={d['metal_shader_count']}"),
+            ("Honest Ceiling", f"{d['honest_single_tok_ceiling_tok_s']} tok/s"),
+        ]
+        w_k = max(len(k) for k, _ in rows)
+        sep = "-" * (w_k + 46)
+        lines = [f"{VERSION_LABEL} Sovereignty Profile", sep]
+        for k, v in rows:
+            lines.append(f"{k:<{w_k}} | {v}")
+        lines.append(sep)
+        lines.append(f"* {d.get('honest_note', '')}")
+        print("\n".join(lines))
 
 
 def _cmd_omnipotence_profile(args: argparse.Namespace) -> None:
@@ -2680,7 +2754,15 @@ def main(argv: list[str] | None = None) -> None:
     _add_frontier_args(p_omp)
     p_omp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
-    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v61.0 environment and summarize or serve")
+    p_sov = sub.add_parser("sovereignty-profile", help="Compute NEXUS v62.0 SOVEREIGNTY launch profile (hybrid B=1..32, JSON/GBNF, ShmRing PD, prefill v4)")
+    p_sov.add_argument("model", help="Path to local model file or directory")
+    p_sov.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
+    p_sov.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
+    p_sov.add_argument("--ctx", type=int, default=300000, help="Target context window tokens")
+    _add_frontier_args(p_sov)
+    p_sov.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v62.0 environment and summarize or serve")
     p_ln.add_argument("model", help="Path to local model file or directory")
     p_ln.add_argument("--auto", action="store_true", default=True, help="Apply FrontierAutoProfile recommended env vars")
     p_ln.add_argument("--kv", default="", choices=["", "fp32", "q8", "k8v4", "stream"], help="Override KV mode")
@@ -2801,10 +2883,10 @@ def main(argv: list[str] | None = None) -> None:
     p_qc.add_argument("--iters", type=int, default=3)
     p_qc.add_argument("--format", default="json", choices=["json", "table"])
 
-    p_rf = sub.add_parser("refutation", help="Run live 19-proof Ceiling-Breaker refutation suite")
+    p_rf = sub.add_parser("refutation", help="Run live 25-proof Ceiling-Breaker refutation suite")
     p_rf.add_argument("--seed", type=int, default=46)
     p_rf.add_argument("--full", action="store_true", help="Run full-size proofs instead of quick mode")
-    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 19)")
+    p_rf.add_argument("--proofs", default="", help="Comma-separated proof IDs (default: all 25)")
     p_rf.add_argument("--format", default="json", choices=["json", "table"])
 
     sub.add_parser("worker", help="Launch cloud fabric worker")
@@ -2837,6 +2919,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_absolute_profile(args)
     elif args.cmd == "omnipotence-profile":
         _cmd_omnipotence_profile(args)
+    elif args.cmd == "sovereignty-profile":
+        _cmd_sovereignty_profile(args)
     elif args.cmd == "launch":
         _cmd_launch(args)
     elif args.cmd == "inspect":

@@ -1,4 +1,4 @@
-"""NEXUS v61.0 OMNIPOTENCE — Production Universal FastAPI Server.
+"""NEXUS v62.0 SOVEREIGNTY — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -2843,7 +2843,7 @@ def create_app(
 
     _sched_native_rt = backend if (backend is not None and callable(getattr(backend, "step_batch", None))) else getattr(backend, "_rt", None)
     app.state.continuous_scheduler = ContinuousBatchScheduler(
-        max_batch_size=16,
+        max_batch_size=32,
         native_runtime=_sched_native_rt,
     )
 
@@ -3725,7 +3725,19 @@ def create_app(
         out["continuous_scheduler"] = (
             cs_obj.stats()
             if (cs_obj is not None and callable(getattr(cs_obj, "stats", None)))
-            else {"active_seqs": 0, "max_batch_size": 16}
+            else {"active_seqs": 0, "max_batch_size": 32}
+        )
+        out["batch_caps"] = (
+            cs_obj.get_batch_caps()
+            if (cs_obj is not None and callable(getattr(cs_obj, "get_batch_caps", None)))
+            else {
+                "max_slots": 32,
+                "feature_mask": 0,
+                "supports_ple": False,
+                "supports_shared_kv": False,
+                "supports_ssm": False,
+                "supports_mla": False,
+            }
         )
         out["dsml_tool_calls_parsed_total"] = int(counters["dsml_tool_calls_parsed_total"]) + int(be_stats.get("dsml_tool_calls_parsed_total", 0) or 0)
         out["reasoning_loop_recoveries_total"] = int(counters["reasoning_loop_recoveries_total"]) + int(be_stats.get("reasoning_loop_recoveries_total", 0) or 0)
@@ -4433,6 +4445,27 @@ def create_app(
             "gpu_hook_tier": gpu_hook_tier,
             "resident_graph": resident_graph,
             "spec_runner": spec_runner_info,
+            "grammar_engine": {
+                "recursive_json": True,
+                "gbnf": True,
+                "incremental_masking": True,
+                "modes": ["json_object", "json_schema", "gbnf"],
+            },
+            "batch_caps": (
+                app.state.continuous_scheduler.get_batch_caps()
+                if (
+                    getattr(app.state, "continuous_scheduler", None) is not None
+                    and callable(getattr(app.state.continuous_scheduler, "get_batch_caps", None))
+                )
+                else {
+                    "max_slots": 32,
+                    "feature_mask": 0,
+                    "supports_ple": False,
+                    "supports_shared_kv": False,
+                    "supports_ssm": False,
+                    "supports_mla": False,
+                }
+            ),
             "endpoints": [
                 "/health",
                 "/metrics",
@@ -4454,6 +4487,7 @@ def create_app(
                 "/v1/nexus/frontier-profile",
                 "/v1/nexus/absolute-profile",
                 "/v1/nexus/omnipotence-profile",
+                "/v1/nexus/sovereignty-profile",
                 "/v1/nexus/batch/step",
                 "/v1/nexus/grammar/compile",
                 "/v1/nexus/scheduler/stats",
@@ -4745,6 +4779,92 @@ def create_app(
         )
         return prof.to_dict()
 
+    @app.get("/v1/nexus/sovereignty-profile")
+    async def nexus_sovereignty_profile(
+        ctx: int = 300000,
+        ram_mb: int = 0,
+        vram_mb: int = 0,
+        backend: str = "auto",
+        metal: bool = False,
+        mla_kv_mode: str = "auto",
+        quest_kv: bool | None = None,
+        quest_page_size: int = 64,
+        quest_budget_pages: int = 0,
+        eagle_head: bool | None = None,
+        step_batch_size: int = 0,
+        max_batch_size: int = 32,
+        grammar_fsm: bool = True,
+        gbnf_enabled: bool = True,
+        shm_ring_pd: bool = True,
+        pd_max_concurrent_connections: int = 32,
+        prefill_checkpoint_interval: int = 4096,
+        lora_path: str | None = None,
+        model_path: str | None = None,
+    ) -> dict[str, Any]:
+        from ..core.native_backend import compute_sovereignty_launch_profile
+
+        if model_path is not None and "\x00" in model_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid model_path")
+        if lora_path is not None and "\x00" in lora_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid lora_path")
+        be = getattr(app.state, "backend", None)
+        target_manifest: Any = None
+        cand_path_raw = model_path or getattr(be, "model_path", None)
+        if cand_path_raw:
+            cand_p = Path(str(cand_path_raw))
+            if cand_p.exists():
+                target_manifest = cand_p
+        if target_manifest is None:
+            be_stats: dict[str, Any] = {}
+            if be is not None and callable(getattr(be, "stats", None)):
+                try:
+                    raw_bs = be.stats()
+                    if isinstance(raw_bs, Mapping):
+                        be_stats = dict(raw_bs)
+                except Exception:
+                    be_stats = {}
+            target_manifest = {
+                "format": str(be_stats.get("source_format") or be_stats.get("native_format") or "unknown"),
+                "structural_kind": "dense",
+                "total_model_bytes": int(be_stats.get("total_model_bytes") or 0),
+                "num_layers": int(be_stats.get("num_layers") or 0),
+                "hidden_dim": int(be_stats.get("hidden_dim") or 0),
+                "vocab_size": int(be_stats.get("vocab_size") or 0),
+            }
+        cs_obj = getattr(app.state, "continuous_scheduler", None)
+        caps = (
+            cs_obj.get_batch_caps()
+            if (cs_obj is not None and callable(getattr(cs_obj, "get_batch_caps", None)))
+            else {"feature_mask": 31}
+        )
+        prof = compute_sovereignty_launch_profile(
+            target_manifest,
+            ram_budget_bytes=(int(ram_mb) * 1024 * 1024 if int(ram_mb) > 0 else None),
+            vram_budget_bytes=(int(vram_mb) * 1024 * 1024 if int(vram_mb) > 0 else None),
+            context_tokens=max(128, int(ctx)),
+            preferred_backend=str(backend or "auto"),
+            prefer_metal=bool(metal),
+            mla_kv_mode=str(mla_kv_mode or "auto"),
+            quest_kv=quest_kv,
+            quest_page_size=max(8, int(quest_page_size)),
+            quest_budget_pages=max(0, int(quest_budget_pages)),
+            eagle_head=eagle_head,
+            step_batch_size=max(0, int(step_batch_size)),
+            max_batch_size=max(1, min(32, int(max_batch_size))),
+            grammar_fsm=bool(grammar_fsm),
+            gbnf_enabled=bool(gbnf_enabled),
+            shm_ring_pd=bool(shm_ring_pd),
+            pd_max_concurrent_connections=max(1, min(1024, int(pd_max_concurrent_connections))),
+            lora_path=lora_path,
+            prefill_checkpoint_interval=max(256, int(prefill_checkpoint_interval)),
+            batch_caps_feature_mask=int(caps.get("feature_mask", 31) or 31),
+        )
+        return prof.to_dict()
+
     @app.post("/v1/nexus/batch/step")
     async def nexus_batch_step(request: Request) -> JSONResponse:
         try:
@@ -4808,6 +4928,10 @@ def create_app(
             return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=400)
         if "response_format" in body and isinstance(body["response_format"], Mapping):
             rf = dict(body["response_format"])
+        elif "gbnf" in body and isinstance(body["gbnf"], str):
+            rf = {"type": "gbnf", "gbnf": str(body["gbnf"])}
+        elif "grammar" in body and isinstance(body["grammar"], str):
+            rf = {"type": "gbnf", "gbnf": str(body["grammar"])}
         elif "json_schema" in body and isinstance(body["json_schema"], Mapping):
             rf = {"type": "json_schema", "json_schema": dict(body["json_schema"])}
         elif "schema" in body and isinstance(body["schema"], Mapping):
@@ -4832,7 +4956,7 @@ def create_app(
         snap = (
             cs_obj.stats()
             if (cs_obj is not None and callable(getattr(cs_obj, "stats", None)))
-            else {"active_seqs": 0, "running_seqs": 0, "waiting_seqs": 0, "max_batch_size": 16}
+            else {"active_seqs": 0, "running_seqs": 0, "waiting_seqs": 0, "max_batch_size": 32}
         )
         return {"version": __version__, "codename": CODENAME, **snap}
 
@@ -5537,6 +5661,22 @@ def create_app(
         if req_think_budget is not None and eff_max_tok > 32:
             answer_room = min(max(16, eff_max_tok // 4), 256)
             req_think_budget = min(req_think_budget, max(16, eff_max_tok - answer_room))
+        if req.response_format is not None and isinstance(req.response_format, Mapping):
+            _rf_type = str(req.response_format.get("type", "")).strip().lower()
+            if _rf_type in ("json_object", "json_schema", "gbnf"):
+                from ..core.grammar_compiler import GrammarCompilationError, IncrementalGrammarEngine
+
+                _tok_obj = getattr(app.state.backend, "_tok", None) if app.state.backend is not None else None
+                try:
+                    IncrementalGrammarEngine.from_response_format(
+                        req.response_format,
+                        tokenizer=_tok_obj,
+                    )
+                except GrammarCompilationError as exc:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"error": {"type": "invalid_request_error", "message": f"Invalid response_format: {exc}"}},
+                    )
         options: dict[str, Any] = {
             "max_tokens": eff_max_tok,
             "temperature": req.temperature,

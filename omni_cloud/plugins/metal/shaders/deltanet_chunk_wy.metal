@@ -22,12 +22,12 @@ kernel void deltanet_chunk_wy(device const float* q_vals     [[buffer(0)]],
                               constant DeltaNetWyParams& pc  [[buffer(7)]],
                               uint hv                        [[threadgroup_position_in_grid]],
                               uint tid                       [[thread_index_in_threadgroup]]) {
-    if (hv >= pc.nv || pc.M == 0u || pc.nqk == 0u || pc.dk == 0u || pc.dv == 0u) return;
-
     threadgroup float s_G[32];
     threadgroup float s_P[1024];
     threadgroup float s_L[1024];
     threadgroup float s_qk[1024];
+
+    if (hv >= pc.nv || pc.M == 0u || pc.nqk == 0u || pc.dk == 0u || pc.dv == 0u) return;
 
     uint c_lim = (pc.chunk_size == 0u) ? 32u : min(pc.chunk_size, 32u);
     uint hq = hv % pc.nqk;

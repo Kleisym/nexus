@@ -18,6 +18,7 @@ kernel void bf16_gemv(device const uint16_t* weights [[buffer(0)]],
                       uint simd_lane                 [[thread_index_in_simdgroup]],
                       uint simd_id                   [[simdgroup_index_in_threadgroup]],
                       uint num_simds                 [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[8];
     uint row = tg_id.x;
     uint m = tg_id.y;
     if (row >= pc.N || m >= pc.M) return;
@@ -30,7 +31,6 @@ kernel void bf16_gemv(device const uint16_t* weights [[buffer(0)]],
         acc += wf * x_row[c];
     }
 
-    threadgroup float partial[8];
     float sg_sum = simd_sum(acc);
     if (simd_lane == 0u) partial[simd_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);

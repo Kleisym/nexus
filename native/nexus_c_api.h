@@ -5632,6 +5632,29 @@ NEXUS_API int32_t nexus_streaming_runtime_attach_eagle_head(
 
 #endif /* NEXUS_V61_OMNIPOTENCE_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v62.0 SOVEREIGNTY ABI — Hybrid Continuous Batching (B=1..32)
+ *   Dense, PLE, Shared-KV/SWA, DeltaNet-SSM, and MLA Capability Query
+ * ============================================================================ */
+#ifndef NEXUS_V62_SOVEREIGNTY_ABI_DEFINED
+#define NEXUS_V62_SOVEREIGNTY_ABI_DEFINED 1
+
+enum {
+    NEXUS_BATCH_CAP_DENSE     = 1,
+    NEXUS_BATCH_CAP_PLE       = 2,
+    NEXUS_BATCH_CAP_SHARED_KV = 4,
+    NEXUS_BATCH_CAP_SSM       = 8,
+    NEXUS_BATCH_CAP_MLA       = 16
+};
+
+/* v62.0 streaming runtime exports */
+NEXUS_API int32_t nexus_streaming_runtime_get_batch_caps(
+    const NexusStreamingRuntime* rt,
+    uint32_t* out_max_slots,
+    uint32_t* out_feature_mask);
+
+#endif /* NEXUS_V62_SOVEREIGNTY_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

@@ -107,17 +107,17 @@ void main() {
         uint slot = pp * pc.page_size + off;
         uint row_byte_base = slot * stride;
 
-        float dot = 0.0;
+        float acc_dot = 0.0;
         for (uint d = tid; d < pc.d_latent; d += 64u) {
-            dot += q_nope[q_base + d] * load_mxfp4(row_byte_base, d);
+            acc_dot += q_nope[q_base + d] * load_mxfp4(row_byte_base, d);
         }
         if (pc.d_rope > 0u) {
             uint kp_base = slot * pc.d_rope;
             for (uint d = tid; d < pc.d_rope; d += 64u) {
-                dot += q_pe[qp_base + d] * k_pe[kp_base + d];
+                acc_dot += q_pe[qp_base + d] * k_pe[kp_base + d];
             }
         }
-        s_red[tid] = dot;
+        s_red[tid] = acc_dot;
         barrier();
         for (uint s = 32u; s > 0u; s >>= 1u) {
             if (tid < s) s_red[tid] += s_red[tid + s];

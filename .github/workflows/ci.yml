@@ -1,4 +1,4 @@
-name: NEXUS v61.0 OMNIPOTENCE CI
+name: NEXUS v62.0 SOVEREIGNTY CI
 
 on:
   push:
@@ -111,7 +111,7 @@ jobs:
                   print("  -", item)
               sys.exit(1)
 
-          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part68+ invariants.
+          # Verify immutable OpenCL Part2 kernel checksum (LF-normalized) and all Part1..Part69+ invariants.
           import ast
           import hashlib
 
@@ -122,8 +122,8 @@ jobs:
               ocl_txt,
               re.S,
           )
-          if len(parts) < 68:
-              print(f"Hygiene audit failed: expected >= 68 OpenCL kernel parts, found {len(parts)}")
+          if len(parts) < 69:
+              print(f"Hygiene audit failed: expected >= 69 OpenCL kernel parts, found {len(parts)}")
               sys.exit(1)
           part2_sha = None
           for pname, pbody in parts:
@@ -340,6 +340,7 @@ jobs:
               ("bench/bench_universal_v59.py", ""),
               ("bench/bench_universal_v60.py", ""),
               ("bench/bench_universal_v61.py", ""),
+              ("bench/bench_universal_v62.py", ""),
               ("nexus/ui/refutation.py", ""),
           ):
               _zp = pathlib.Path(_zs_path)
@@ -354,7 +355,7 @@ jobs:
                   print(f"Hygiene audit failed: no entry functions found in {_zs_path}")
                   sys.exit(1)
               _check_zero_sleep(_zs_path, _z_entries)
-          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (68+ OpenCL parts, Part2 SHA-256, 5 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + bench_universal_v54.py + bench_universal_v55.py + bench_universal_v56.py + bench_universal_v57.py + bench_universal_v58.py + bench_universal_v59.py + bench_universal_v60.py + bench_universal_v61.py + refutation.py AST zero-sleep).")
+          print(f"Hygiene audit passed across {sum(1 for f in files if f)} tracked files (69+ OpenCL parts, Part2 SHA-256, 5 plugin defaults OFF, legacy wrapper eradicated, zero .py BOM, bench_13..24 + bench_universal_v53.py + bench_universal_v54.py + bench_universal_v55.py + bench_universal_v56.py + bench_universal_v57.py + bench_universal_v58.py + bench_universal_v59.py + bench_universal_v60.py + bench_universal_v61.py + bench_universal_v62.py + refutation.py AST zero-sleep).")
 
   build-linux:
     name: Build & Test (Linux x86-64, 17 base native TUs + ISA TUs)
@@ -365,7 +366,7 @@ jobs:
       - name: Install build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ glslang-tools libvulkan-dev clang
       - name: Configure CMake
         run: cmake -S . -B native/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
       - name: Build native library (17 base native TUs + ISA TUs), nexus_tests, and nexus_runtime_test
@@ -395,6 +396,30 @@ jobs:
           cmake -S omni_cloud -B omni_cloud/build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_ENABLE_MOCK_GPU_PLUGIN=ON
           cmake --build omni_cloud/build --parallel
           cp -f omni_cloud/build/plugins/mock/*.so* omni_cloud/build/
+      - name: Compile all 40 Vulkan compute shaders with glslangValidator
+        run: |
+          mkdir -p /tmp/nx_spv
+          COUNT=0
+          for sh in omni_cloud/plugins/vulkan/shaders/*.comp; do
+            name=$(basename "$sh" .comp)
+            glslangValidator -V --target-env vulkan1.2 "$sh" -o "/tmp/nx_spv/${name}.spv"
+            COUNT=$((COUNT + 1))
+          done
+          echo "Compiled $COUNT Vulkan SPIR-V shaders cleanly."
+          test "$COUNT" -eq 40
+          rm -rf /tmp/nx_spv
+      - name: Build omni_cloud Vulkan plugin in separate build_vk directory
+        run: |
+          cmake -S omni_cloud -B omni_cloud/build_vk -G Ninja -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_ENABLE_VULKAN_PLUGIN=ON
+          cmake --build omni_cloud/build_vk --parallel
+          test -n "$(find omni_cloud/build_vk/plugins/vulkan -maxdepth 2 -type f -name '*nexus_gpu_vulkan*.so*' | head -n 1)"
+          rm -rf omni_cloud/build_vk
+      - name: Syntax-check GPU ABI (C11/C++20), CUDA host ref, and Metal non-Apple stub
+        run: |
+          clang -x c-header -std=c11 -Wall -Wextra -Werror -fsyntax-only omni_cloud/src/cloud/nexus_gpu_plugin_abi.h
+          clang++ -x c++-header -std=c++20 -Wall -Wextra -Werror -fsyntax-only omni_cloud/src/cloud/nexus_gpu_plugin_abi.h
+          clang++ -x c++-header -std=c++20 -Wall -Wextra -Werror -fsyntax-only -Iomni_cloud/src omni_cloud/plugins/cuda/nexus_gpu_cuda_kernels.hpp
+          clang++ -x c++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only -DNEXUS_METAL_ENABLED=0 -DNEXUS_METAL_HAS_METALLIB=0 -Iomni_cloud/src omni_cloud/plugins/metal/nexus_gpu_metal_plugin.mm
       - name: Upload Linux native library artifact
         uses: actions/upload-artifact@v4
         with:
@@ -482,8 +507,46 @@ jobs:
           readelf -h "$TEST_PATH" | grep -q "AArch64"
           readelf -h "$RT_TEST_PATH" | grep -q "AArch64"
 
+  build-macos-arm64-metal:
+    name: Cross-Platform Build & Metal (macOS ARM64)
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure and build native CMake on Apple Silicon ARM64
+        run: |
+          cmake -S . -B native/build -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }}
+          cmake --build native/build --parallel
+          test -n "$(find native/build -maxdepth 3 -type f -name '*nexus_core*.dylib' | head -n 1)"
+      - name: Run native nexus_tests and nexus_runtime_test on ARM64 NEON
+        run: |
+          TEST_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_tests" -perm +111 | head -n 1)
+          test -n "$TEST_BIN"
+          "$TEST_BIN"
+          RT_BIN=$(find native/build -maxdepth 3 -type f -name "nexus_runtime_test" -perm +111 | head -n 1)
+          test -n "$RT_BIN"
+          "$RT_BIN"
+      - name: Compile all 10 Metal shaders with xcrun metal
+        run: |
+          mkdir -p /tmp/nx_air
+          COUNT=0
+          for sh in omni_cloud/plugins/metal/shaders/*.metal; do
+            name=$(basename "$sh" .metal)
+            xcrun -sdk macosx metal -O2 -c "$sh" -o "/tmp/nx_air/${name}.air"
+            COUNT=$((COUNT + 1))
+          done
+          echo "Compiled $COUNT Metal AIR shaders cleanly."
+          test "$COUNT" -eq 10
+          rm -rf /tmp/nx_air
+      - name: Build omni_cloud Metal plugin in separate build_metal directory
+        run: |
+          cmake -S omni_cloud -B omni_cloud/build_metal -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} -DNEXUS_ENABLE_METAL_PLUGIN=ON
+          cmake --build omni_cloud/build_metal --parallel
+          test -n "$(find omni_cloud/build_metal/plugins/metal -maxdepth 2 -type f -name '*nexus_gpu_metal*.dylib' | head -n 1)"
+          rm -rf omni_cloud/build_metal
+
   python-tests:
-    name: Python Universal Verification Suite (288 Tests)
+    name: Python Universal Verification Suite (300 Tests)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     needs: [build-linux]
@@ -511,7 +574,7 @@ jobs:
         run: python -m disk_context verify
       - name: Verify optional resource_limiter CLI
         run: python scripts/resource_limiter.py self-test
-      - name: Verify collected pytest count (>= 288 tests)
+      - name: Verify collected pytest count (>= 300 tests)
         shell: python3 {0}
         run: |
           import re, subprocess, sys
@@ -522,11 +585,11 @@ jobs:
           lines = [ln.strip() for ln in out.splitlines() if "::test_" in ln]
           count = len(lines)
           print(f"Collected {count} tests from bench/test_universal_suite.py")
-          if count < 288:
+          if count < 300:
               m = re.search(r"(\d+)\s+tests?\s+collected", out)
               alt = int(m.group(1)) if m else count
-              if alt < 288:
-                  print(f"Expected >= 288 collected tests, found {alt}")
+              if alt < 300:
+                  print(f"Expected >= 300 collected tests, found {alt}")
                   sys.exit(1)
-      - name: Run universal pytest suite and v60/v61 test suites
-        run: pytest -v bench/test_universal_suite.py bench/test_bandwidth_multipliers.py bench/test_cloud_v60.py bench/test_cloud_v61.py bench/test_edge_mobile_v60.py
+      - name: Run universal pytest suite and v60/v61/v62 test suites
+        run: pytest -v bench/test_universal_suite.py bench/test_bandwidth_multipliers.py bench/test_cloud_v60.py bench/test_cloud_v61.py bench/test_edge_mobile_v60.py bench/test_grammar_v62.py

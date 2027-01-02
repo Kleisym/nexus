@@ -45,7 +45,7 @@ void posix_sig_handler(int) {
 
 void print_usage() {
     std::cout
-        << "NEXUS v61.0 OMNIPOTENCE Worker Daemon (nexus-worker.exe)\n"
+        << "NEXUS v62.0 SOVEREIGNTY Worker Daemon (nexus-worker.exe)\n"
         << "Usage:\n"
         << "  nexus-worker.exe [options]\n\n"
         << "Options:\n"
@@ -148,8 +148,8 @@ int main(int argc, char** argv) {
         std::string rep_cpu, rep_gpu;
         const bool ok_cpu = nexus::cloud::run_nexus_cloud_fabric_cpu_tests(&rep_cpu);
         const bool ok_gpu = nexus::cloud::NexusOpenClGpu::run_self_test(&rep_gpu);
-        std::cout << "=== NEXUS v61.0 OMNIPOTENCE Self-Tests (CPU SHM+TCP) ===\n" << rep_cpu
-                  << "=== NEXUS v61.0 OMNIPOTENCE Self-Tests (OpenCL GPU Part1-68: SoA/PrefillV3/MLA/MoE/WY/TreeSpec/MXFP4/Quest/I2_S/NVFP4/FP8/EAGLE/Grammar) ===\n" << rep_gpu
+        std::cout << "=== NEXUS v62.0 SOVEREIGNTY Self-Tests (CPU SHM+TCP) ===\n" << rep_cpu
+                  << "=== NEXUS v62.0 SOVEREIGNTY Self-Tests (OpenCL GPU Part1-69: SoA/PrefillV4/MLA/MoE/WY/TreeSpec/MXFP4/Quest/I2_S/NVFP4/FP8/EAGLE/Grammar) ===\n" << rep_gpu
                   << "Result: " << ((ok_cpu && ok_gpu) ? "PASS" : "FAIL") << "\n";
         return (ok_cpu && ok_gpu) ? 0 : 1;
     }
@@ -168,7 +168,7 @@ int main(int argc, char** argv) {
         std::cout << "NEXUS_PORT=" << st0.bound_tcp_port << "\n" << std::flush;
     }
     const char* simd_str = (st0.simd_level >= 2u) ? "AVX-512_BF16" : (st0.simd_level == 1u ? "AVX2+FMA" : "Scalar");
-    std::cout << "[nexus-worker] NEXUS v61.0 OMNIPOTENCE Worker READY\n"
+    std::cout << "[nexus-worker] NEXUS v62.0 SOVEREIGNTY Worker READY\n"
               << "  TCP:      " << (st0.bound_tcp_port > 0 ? (cfg.bind_host + ":" + std::to_string(st0.bound_tcp_port)) : "disabled") << "\n"
               << "  SHM:      " << (cfg.shm_name.empty() ? "disabled" : ("shm://" + cfg.shm_name)) << "\n"
               << "  SIMD:     " << simd_str << "\n"

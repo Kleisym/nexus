@@ -37,6 +37,7 @@ kernel void fp8_block_gemm(device const uint8_t* weights     [[buffer(0)]],
                            uint simd_lane                    [[thread_index_in_simdgroup]],
                            uint simd_id                      [[simdgroup_index_in_threadgroup]],
                            uint num_simds                    [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[8];
     uint row = tg_id.x;
     uint m = tg_id.y;
     if (row >= pc.N || m >= pc.M || pc.K == 0u) return;
@@ -55,7 +56,6 @@ kernel void fp8_block_gemm(device const uint8_t* weights     [[buffer(0)]],
         acc += (fp8_e4m3_to_f32(w_row[k]) * sc) * x_row[k];
     }
 
-    threadgroup float partial[8];
     float sg_sum = simd_sum(acc);
     if (simd_lane == 0u) partial[simd_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);

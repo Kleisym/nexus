@@ -52,20 +52,21 @@ kernel void q4_k_gemv(device const uint8_t* weights [[buffer(0)]],
                       uint simd_lane                [[thread_index_in_simdgroup]],
                       uint simd_id                  [[simdgroup_index_in_threadgroup]],
                       uint num_simds                [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[8];
     uint row = tg_id.x;
     uint m = tg_id.y;
     if (row >= pc.N || m >= pc.M) return;
 
     uint nb256 = pc.K >> 8u;
     uint nb32 = pc.K >> 5u;
-    device const uint8_t* row_base = weights + ulong(row) * nb256 * 144ul;
+    device const uint8_t* row_base = weights + ulong(row) * nb256 * 144u;
     device const float* x_row = x_vals + ulong(m) * pc.K;
     float acc = 0.0f;
 
     for (uint sb32 = lane; sb32 < nb32; sb32 += 64u) {
         uint b = sb32 >> 3u;
         uint ib = sb32 & 7u;
-        device const uint8_t* bp = row_base + ulong(b) * 144ul;
+        device const uint8_t* bp = row_base + ulong(b) * 144u;
         uint d_bits = uint(bp[0]) | (uint(bp[1]) << 8u);
         uint dm_bits = uint(bp[2]) | (uint(bp[3]) << 8u);
         float d = f16_bits_to_f32(d_bits);
@@ -90,7 +91,6 @@ kernel void q4_k_gemv(device const uint8_t* weights [[buffer(0)]],
         acc += dl * sum_q - ml * sum_x;
     }
 
-    threadgroup float partial[8];
     float sg_sum = simd_sum(acc);
     if (simd_lane == 0u) partial[simd_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);

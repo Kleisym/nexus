@@ -9085,13 +9085,16 @@ struct NexusStreamingRuntime {
     std::atomic<uint64_t> stat_opencl_prefill_v2_calls{0ull};
     std::atomic<uint64_t> stat_self_draft_pauses{0ull};
 
-    // v61.0 OMNIPOTENCE: Continuous batching slots, Quest KV, grammar mask, EAGLE head & reusable scratch
-    static constexpr uint32_t kMaxBatchSlots = 16u;
+    // v61.0 OMNIPOTENCE / v62.0 SOVEREIGNTY: Continuous batching slots (B=1..32), Quest KV, grammar mask, EAGLE head & scratch
+    static constexpr uint32_t kMaxBatchSlots = 32u;
     struct BatchSlotState {
         bool initialized = false;
         uint32_t pos = 0u;
         std::vector<std::vector<float>> k_cache_f32;
         std::vector<std::vector<float>> v_cache_f32;
+        std::vector<std::vector<float>> ssm_conv_state;
+        std::vector<std::vector<float>> ssm_s_state;
+        std::vector<PagedCompressedLatentCache> mla_latent_cache;
     };
     struct BatchStepCtx {
         const uint32_t* slot_ids = nullptr;
@@ -13204,6 +13207,26 @@ struct NexusStreamingRuntime {
         return true;
     }
 
+    bool batch_runtime_supported() const noexcept {
+        return eff_kv_mode == NEXUS_RT_KV_FP32 &&
+               !has_indexer_layers &&
+               !disk_kv_active &&
+               !has_conv_ple &&
+               !has_engram_v59 &&
+               hc_streams <= 1u &&
+               loop_count <= 1u &&
+               !has_output_hc;
+    }
+
+    uint32_t batch_feature_mask() const noexcept {
+        if (!batch_runtime_supported()) return 0u;
+        return static_cast<uint32_t>(NEXUS_BATCH_CAP_DENSE) |
+               static_cast<uint32_t>(NEXUS_BATCH_CAP_PLE) |
+               static_cast<uint32_t>(NEXUS_BATCH_CAP_SHARED_KV) |
+               static_cast<uint32_t>(NEXUS_BATCH_CAP_SSM) |
+               static_cast<uint32_t>(NEXUS_BATCH_CAP_MLA);
+    }
+
     bool ensure_batch_slot(uint32_t slot_id) {
         if (slot_id >= kMaxBatchSlots) return false;
         auto& bs = batch_slots[slot_id];
@@ -13212,9 +13235,33 @@ struct NexusStreamingRuntime {
             const uint32_t total_slots = eff_kv_slots();
             bs.k_cache_f32.assign(total_slots, {});
             bs.v_cache_f32.assign(total_slots, {});
+            bs.ssm_conv_state.clear();
+            bs.ssm_s_state.clear();
+            bs.mla_latent_cache.clear();
+            if (has_ssm_layers) {
+                bs.ssm_conv_state.assign(total_slots, {});
+                bs.ssm_s_state.assign(total_slots, {});
+            }
+            if (has_mla_layers) {
+                bs.mla_latent_cache.resize(total_slots);
+            }
+            const size_t cs_sz = static_cast<size_t>(ssm_conv_dim) * ssm_conv_w;
+            const size_t ss_sz = static_cast<size_t>(ssm_n_v_heads) * ssm_d_k * ssm_d_v;
             for (uint32_t s = 0u; s < total_slots; ++s) {
                 const auto& lay = kv_slot_layout(s);
-                if (!lay.is_ssm && !lay.has_mla && lay.kv_src_layer < 0) {
+                if (lay.is_ssm) {
+                    if (has_ssm_layers) {
+                        bs.ssm_conv_state[s].assign(cs_sz, 0.0f);
+                        bs.ssm_s_state[s].assign(ss_sz, 0.0f);
+                    }
+                } else if (lay.has_mla) {
+                    if (has_mla_layers) {
+                        const uint32_t lat_dim = lay.mla_kv_lora_rank + lay.mla_rope_dim;
+                        if (!bs.mla_latent_cache[s].init(max_seq_len, lat_dim, mla_kv_mode)) {
+                            throw std::runtime_error("mla_latent_cache init failed");
+                        }
+                    }
+                } else if (lay.kv_src_layer < 0) {
                     const size_t sz = static_cast<size_t>(num_kv_heads) * max_seq_len * lay.layer_hd;
                     bs.k_cache_f32[s].assign(sz, 0.0f);
                     bs.v_cache_f32[s].assign(sz, 0.0f);
@@ -13226,6 +13273,9 @@ struct NexusStreamingRuntime {
         } catch (...) {
             bs.k_cache_f32.clear();
             bs.v_cache_f32.clear();
+            bs.ssm_conv_state.clear();
+            bs.ssm_s_state.clear();
+            bs.mla_latent_cache.clear();
             bs.pos = 0u;
             bs.initialized = false;
             return false;
@@ -13239,6 +13289,9 @@ struct NexusStreamingRuntime {
         if (bs.initialized) {
             for (auto& kc : bs.k_cache_f32) std::fill(kc.begin(), kc.end(), 0.0f);
             for (auto& vc : bs.v_cache_f32) std::fill(vc.begin(), vc.end(), 0.0f);
+            for (auto& sc : bs.ssm_conv_state) std::fill(sc.begin(), sc.end(), 0.0f);
+            for (auto& ss : bs.ssm_s_state) std::fill(ss.begin(), ss.end(), 0.0f);
+            for (auto& mc : bs.mla_latent_cache) mc.clear();
         }
     }
 
@@ -13777,7 +13830,7 @@ struct NexusStreamingRuntime {
             }
 
             bool dn_wy_gpu_ok = false;
-            if (M > 1u && gpu_attached && gpu_has_v7 && gpu_hooks_v7.deltanet_chunk_wy_gpu &&
+            if (batch_ctx == nullptr && M > 1u && gpu_attached && gpu_has_v7 && gpu_hooks_v7.deltanet_chunk_wy_gpu &&
                 !should_route_uma_cpu(M)) {
                 const uint32_t gpu_qkv_s = nv * (2u * dk + dv);
                 const float q_scale = 1.0f / std::sqrt(static_cast<float>(dk));
@@ -13871,15 +13924,34 @@ struct NexusStreamingRuntime {
                 }
             }
             if (!dn_wy_gpu_ok) {
-                deltanet_step_from_projections_f32(
-                    ws_ssm_qkv.data(), ws_ssm_z.data(), ws_ssm_alpha.data(), ws_ssm_beta.data(),
-                    ws_ssm_conv_w.data(), ws_ssm_a.data(), ws_ssm_dt_bias.data(), ws_ssm_norm.data(),
-                    lay.ssm_a_is_log, M, cw, nqk, nv, dk, dv, rms_eps, update_kv,
-                    ssm_conv_state[kv_slot].data(), ssm_s_state[kv_slot].data(),
-                    ssm_conv_snap.data(), ssm_s_snap.data(),
-                    ws_ssm_qkv_t.data(), ws_ssm_q_tmp.data(), ws_ssm_k_tmp.data(),
-                    ws_ssm_u_tmp.data(), ws_ssm_delta_tmp.data(), ws_ssm_y_tmp.data(),
-                    ws_ssm_y.data());
+                if (batch_ctx != nullptr) {
+                    for (uint32_t b = 0u; b < M; ++b) {
+                        const uint32_t sid_b = batch_ctx->slot_ids[b];
+                        deltanet_step_from_projections_f32(
+                            ws_ssm_qkv.data() + static_cast<size_t>(b) * cdim,
+                            ws_ssm_z.data() + static_cast<size_t>(b) * inner,
+                            ws_ssm_alpha.data() + static_cast<size_t>(b) * nv,
+                            ws_ssm_beta.data() + static_cast<size_t>(b) * nv,
+                            ws_ssm_conv_w.data(), ws_ssm_a.data(), ws_ssm_dt_bias.data(), ws_ssm_norm.data(),
+                            lay.ssm_a_is_log, 1u, cw, nqk, nv, dk, dv, rms_eps, update_kv,
+                            batch_slots[sid_b].ssm_conv_state[kv_slot].data(),
+                            batch_slots[sid_b].ssm_s_state[kv_slot].data(),
+                            ssm_conv_snap.data(), ssm_s_snap.data(),
+                            ws_ssm_qkv_t.data(), ws_ssm_q_tmp.data(), ws_ssm_k_tmp.data(),
+                            ws_ssm_u_tmp.data(), ws_ssm_delta_tmp.data(), ws_ssm_y_tmp.data(),
+                            ws_ssm_y.data() + static_cast<size_t>(b) * inner);
+                    }
+                } else {
+                    deltanet_step_from_projections_f32(
+                        ws_ssm_qkv.data(), ws_ssm_z.data(), ws_ssm_alpha.data(), ws_ssm_beta.data(),
+                        ws_ssm_conv_w.data(), ws_ssm_a.data(), ws_ssm_dt_bias.data(), ws_ssm_norm.data(),
+                        lay.ssm_a_is_log, M, cw, nqk, nv, dk, dv, rms_eps, update_kv,
+                        ssm_conv_state[kv_slot].data(), ssm_s_state[kv_slot].data(),
+                        ssm_conv_snap.data(), ssm_s_snap.data(),
+                        ws_ssm_qkv_t.data(), ws_ssm_q_tmp.data(), ws_ssm_k_tmp.data(),
+                        ws_ssm_u_tmp.data(), ws_ssm_delta_tmp.data(), ws_ssm_y_tmp.data(),
+                        ws_ssm_y.data());
+                }
             }
 
             if (exec_weight(ST_SSM_OUT, H, inner, ws_ssm_y.data(), M, ws_ffn_out.data()) != 0) {
@@ -13948,8 +14020,19 @@ struct NexusStreamingRuntime {
                                 kv_a.data() + static_cast<size_t>(m) * lat_dim + r,
                                 static_cast<size_t>(rd) * sizeof(float));
                 }
-                apply_rope_mhd_inplace(q_pe_tmp.data(), M, NH, rd, pos_offset, ctbl, stbl, rd, rope_interleaved);
-                apply_rope_mhd_inplace(k_pe_cur.data(), M, 1u, rd, pos_offset, ctbl, stbl, rd, rope_interleaved);
+                if (batch_ctx != nullptr) {
+                    for (uint32_t b = 0u; b < M; ++b) {
+                        apply_rope_mhd_inplace(
+                            q_pe_tmp.data() + static_cast<size_t>(b) * NH * rd, 1u, NH, rd,
+                            batch_ctx->slot_positions[b], ctbl, stbl, rd, rope_interleaved);
+                        apply_rope_mhd_inplace(
+                            k_pe_cur.data() + static_cast<size_t>(b) * rd, 1u, 1u, rd,
+                            batch_ctx->slot_positions[b], ctbl, stbl, rd, rope_interleaved);
+                    }
+                } else {
+                    apply_rope_mhd_inplace(q_pe_tmp.data(), M, NH, rd, pos_offset, ctbl, stbl, rd, rope_interleaved);
+                    apply_rope_mhd_inplace(k_pe_cur.data(), M, 1u, rd, pos_offset, ctbl, stbl, rd, rope_interleaved);
+                }
                 for (uint32_t m = 0u; m < M; ++m) {
                     for (uint32_t h = 0u; h < NH; ++h) {
                         std::memcpy(q_pe_hm.data() + (static_cast<size_t>(h) * M + m) * rd,
@@ -13970,16 +14053,27 @@ struct NexusStreamingRuntime {
             }
 
             if (update_kv != 0) {
-                auto gpu_pack = [&](const float* s_ptr, uint32_t chunk, uint32_t abs_pos, uint8_t* dst_page) -> bool {
-                    if (gpu_attached && gpu_has_v6 && gpu_hooks_v6.mla_kv_pack_gpu) {
-                        return gpu_hooks_v6.mla_kv_pack_gpu(
-                            gpu_hooks.user_ctx, v6_sid(), kv_slot, mla_latent_cache[kv_slot].kv_mode,
-                            s_ptr, chunk, abs_pos, lat_dim, dst_page) == 1;
+                if (batch_ctx != nullptr) {
+                    for (uint32_t b = 0u; b < M; ++b) {
+                        const uint32_t sid_b = batch_ctx->slot_ids[b];
+                        const uint32_t spos = batch_ctx->slot_positions[b];
+                        if (!batch_slots[sid_b].mla_latent_cache[kv_slot].write_tokens_cpu(
+                                kv_a.data() + static_cast<size_t>(b) * lat_dim, spos, 1u)) {
+                            return -1;
+                        }
                     }
-                    return false;
-                };
-                if (!mla_latent_cache[kv_slot].write_tokens(kv_a.data(), pos_offset, M, gpu_pack)) {
-                    return -1;
+                } else {
+                    auto gpu_pack = [&](const float* s_ptr, uint32_t chunk, uint32_t abs_pos, uint8_t* dst_page) -> bool {
+                        if (gpu_attached && gpu_has_v6 && gpu_hooks_v6.mla_kv_pack_gpu) {
+                            return gpu_hooks_v6.mla_kv_pack_gpu(
+                                gpu_hooks.user_ctx, v6_sid(), kv_slot, mla_latent_cache[kv_slot].kv_mode,
+                                s_ptr, chunk, abs_pos, lat_dim, dst_page) == 1;
+                        }
+                        return false;
+                    };
+                    if (!mla_latent_cache[kv_slot].write_tokens(kv_a.data(), pos_offset, M, gpu_pack)) {
+                        return -1;
+                    }
                 }
             }
 
@@ -14136,13 +14230,13 @@ struct NexusStreamingRuntime {
                     for (uint32_t d = 0u; d < dn; ++d) {
                         axpy_f32(qa_dst, qn[d], kh + static_cast<size_t>(d) * r, r);
                     }
-                    ws_qpos[m] = static_cast<int64_t>(pos_offset + m);
+                    ws_qpos[m] = static_cast<int64_t>((batch_ctx != nullptr) ? batch_ctx->slot_positions[m] : (pos_offset + m));
                 }
             }
 
             std::vector<float> out_lat(static_cast<size_t>(NH) * M * r, 0.0f);
             bool mla_gpu_ok = false;
-            if (update_kv != 0 && mla_sel_mask.empty() && gpu_attached && M == 1u &&
+            if (batch_ctx == nullptr && update_kv != 0 && mla_sel_mask.empty() && gpu_attached && M == 1u &&
                 ((gpu_has_v7 && gpu_hooks_v7.flash_mla_decode_fp4_gpu) ||
                  (gpu_has_v6 && gpu_hooks_v6.mla_attend_paged_gpu))) {
                 const auto& mc = mla_latent_cache[kv_slot];
@@ -14177,7 +14271,57 @@ struct NexusStreamingRuntime {
                     }
                 }
             }
-            if (!mla_gpu_ok) {
+            if (batch_ctx != nullptr) {
+                std::vector<float> row_buf(lat_dim);
+                std::vector<double> m_st(NH);
+                std::vector<double> l_st(NH);
+                for (uint32_t b = 0u; b < M; ++b) {
+                    const uint32_t sid_b = batch_ctx->slot_ids[b];
+                    const uint32_t spos = batch_ctx->slot_positions[b];
+                    const uint32_t seq_len_b = spos + 1u;
+                    const auto& mc_b = batch_slots[sid_b].mla_latent_cache[kv_slot];
+                    std::fill(m_st.begin(), m_st.end(), -1e300);
+                    std::fill(l_st.begin(), l_st.end(), 0.0);
+                    for (uint32_t t = 0u; t < seq_len_b; ++t) {
+                        const float* tok_row = nullptr;
+                        if (t < spos || update_kv != 0) {
+                            if (!mc_b.read_row(t, row_buf.data())) return -1;
+                            tok_row = row_buf.data();
+                        } else {
+                            tok_row = kv_a.data() + static_cast<size_t>(b) * lat_dim;
+                        }
+                        for (uint32_t h = 0u; h < NH; ++h) {
+                            const uint32_t job = h * M + b;
+                            double dot_val = static_cast<double>(dot_f32(
+                                q_abs.data() + static_cast<size_t>(job) * r, tok_row, r));
+                            if (rd > 0u) {
+                                dot_val += static_cast<double>(dot_f32(
+                                    q_pe_hm.data() + static_cast<size_t>(job) * rd, tok_row + r, rd));
+                            }
+                            const double s = dot_val * static_cast<double>(inv_sqrt_d);
+                            float* acc = out_lat.data() + static_cast<size_t>(job) * r;
+                            if (s > m_st[h]) {
+                                const double sc = (l_st[h] > 0.0) ? std::exp((std::max)(-80.0, m_st[h] - s)) : 0.0;
+                                if (sc != 0.0) scale_vec_f32(acc, static_cast<float>(sc), r);
+                                l_st[h] = l_st[h] * sc + 1.0;
+                                m_st[h] = s;
+                                axpy_f32(acc, 1.0f, tok_row, r);
+                            } else {
+                                const double wt = std::exp((std::max)(-80.0, s - m_st[h]));
+                                l_st[h] += wt;
+                                axpy_f32(acc, static_cast<float>(wt), tok_row, r);
+                            }
+                        }
+                    }
+                    for (uint32_t h = 0u; h < NH; ++h) {
+                        if (l_st[h] > 0.0) {
+                            const uint32_t job = h * M + b;
+                            scale_vec_f32(out_lat.data() + static_cast<size_t>(job) * r,
+                                          static_cast<float>(1.0 / l_st[h]), r);
+                        }
+                    }
+                }
+            } else if (!mla_gpu_ok) {
                 // Page-by-page online-softmax absorbed MLA attention (zero full seq_len FP32 copies!).
                 const auto& mc = mla_latent_cache[kv_slot];
                 const uint32_t jobs = NH * M;
@@ -14412,6 +14556,11 @@ struct NexusStreamingRuntime {
                             ws_k.data() + static_cast<size_t>(b) * KVDIM, 1u, NKV, HD,
                             batch_ctx->slot_positions[b], ctbl, stbl, lay.layer_rope_dim, rope_interleaved);
                     }
+                }
+                if (own_kv && has_shared_kv && kv_is_shared_src[l]) {
+                    const size_t n_copy = static_cast<size_t>(M) * KVDIM;
+                    std::memcpy(shared_k_new[l].data(), ws_k.data(), n_copy * sizeof(float));
+                    std::memcpy(shared_v_new[l].data(), ws_v.data(), n_copy * sizeof(float));
                 }
             } else {
                 apply_rope_mhd_inplace(ws_q.data(), M, NH, HD, pos_offset, ctbl, stbl, lay.layer_rope_dim, rope_interleaved);
@@ -17837,9 +17986,7 @@ struct NexusStreamingRuntime {
             batch_size == 0u || batch_size > kMaxBatchSlots) {
             return -1;
         }
-        if (eff_kv_mode != NEXUS_RT_KV_FP32 || has_ssm_layers || has_mla_layers ||
-            has_indexer_layers || disk_kv_active || has_conv_ple || has_engram_v59 ||
-            has_ple || has_shared_kv || hc_streams > 1u || loop_count > 1u || has_output_hc) {
+        if (!batch_runtime_supported()) {
             return -1;
         }
         const uint32_t H = hidden_dim;
@@ -17860,6 +18007,12 @@ struct NexusStreamingRuntime {
         }
         if (!ensure_workspace(batch_size)) return -1;
         if (!gather_embeddings_f32(token_ids, batch_size, ws_x.data())) return -1;
+        if (has_ple && final_logit_softcapping > 0.0f) {
+            scale_vec_f32(ws_x.data(), std::sqrt(static_cast<float>(H)), batch_size * H);
+        }
+        if (has_ple && ple_dim > 0u) {
+            if (!compute_streamed_ple_inputs(token_ids, batch_size)) return -1;
+        }
 
         BatchStepCtx bctx{};
         bctx.slot_ids = slot_ids;
@@ -21766,6 +21919,18 @@ NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v10(
     st.fp8_block_gemm_calls = rt->stat_fp8_block_gemm_calls.load(std::memory_order_relaxed);
     st.opencl_prefill_v3_calls = rt->stat_opencl_prefill_v3_calls.load(std::memory_order_relaxed);
     *out_stats = st;
+    return 0;
+}
+
+NEXUS_API int32_t nexus_streaming_runtime_get_batch_caps(
+    const NexusStreamingRuntime* rt,
+    uint32_t* out_max_slots,
+    uint32_t* out_feature_mask
+) {
+    if (!rt || !out_max_slots || !out_feature_mask) return -1;
+    const bool ok = rt->batch_runtime_supported();
+    *out_max_slots = ok ? NexusStreamingRuntime::kMaxBatchSlots : 0u;
+    *out_feature_mask = ok ? rt->batch_feature_mask() : 0u;
     return 0;
 }
 

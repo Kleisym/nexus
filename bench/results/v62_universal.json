@@ -1,0 +1,125 @@
+{
+  "version": "62.0.0",
+  "codename": "SOVEREIGNTY",
+  "anonymized": true,
+  "quick": false,
+  "zero_sleep": true,
+  "num_proofs": 25,
+  "all_passed": true,
+  "summary": {
+    "ok": 6,
+    "total": 6
+  },
+  "elapsed_s": 290.034,
+  "benchmarks": {
+    "b83_sovereignty_profile_batch_caps_and_runtime_tests": {
+      "status": "ok",
+      "ok": true,
+      "caps_ok": true,
+      "profile_ok": true,
+      "scheduler_batch_caps_ok": true,
+      "abi_ok": true,
+      "export_ok": true,
+      "runtime_test_present": true,
+      "tests_65_70": {
+        "65": true,
+        "66": true,
+        "67": true,
+        "68": true,
+        "69": true,
+        "70": true
+      },
+      "runtime_test_ok": true,
+      "elapsed_ms": 6918.94
+    },
+    "b84_opencl_v62_part69_prefill_v4_and_zero_spill": {
+      "status": "ok",
+      "ok": true,
+      "worker_present": true,
+      "opencl_parts_static": 69,
+      "part2_sha_ok": true,
+      "part69_markers": {
+        "nx_q4_k_soa_gemm_prefill_v4_w64": true,
+        "nx_q6_k_soa_gemm_prefill_v4_w64": true,
+        "nx_iq4_xs_soa_gemm_prefill_v4_w64": true
+      },
+      "returncode": 0,
+      "result_pass": true,
+      "fail_count": 0,
+      "all_spill_zero": true,
+      "vram_after_zero": true,
+      "elapsed_ms": 58302.57
+    },
+    "b85_recursive_json_schema_and_gbnf_incremental_masking": {
+      "status": "ok",
+      "ok": true,
+      "json_schema_ok": true,
+      "gbnf_ok": true,
+      "elapsed_ms": 5.39
+    },
+    "b86_shmring_pd_transport_conn_cap_and_rdma_probe": {
+      "status": "ok",
+      "ok": true,
+      "shmring_ok": true,
+      "max_concurrent_connections": 8,
+      "rdma_available": false,
+      "elapsed_ms": 11.83
+    },
+    "b87_api_v62_cli_studio_card25_and_ci_6jobs": {
+      "status": "ok",
+      "ok": true,
+      "sovereignty_profile_status": 200,
+      "stats_has_batch_caps": true,
+      "capabilities_has_batch_caps": true,
+      "studio_inner_html_present": false,
+      "studio_external_cdn_count": 0,
+      "studio_card25_present": true,
+      "ci_6jobs_ok": true,
+      "elapsed_ms": 643.63
+    },
+    "b88_refutation_25_proofs_and_zero_sleep": {
+      "status": "ok",
+      "ok": true,
+      "all_passed": true,
+      "num_proofs": 25,
+      "total_ms": 214210.934,
+      "proofs_passed": {
+        "e8_vs_panter_dite": true,
+        "parseval_nxq_kv": true,
+        "fused_nxq_speedup": true,
+        "tree_spec_kl0": true,
+        "supercluster_fwht_e8": true,
+        "nxar_q_lossless_quant": true,
+        "hybrid_engine_sub1ms": true,
+        "multimodal_simd_accel": true,
+        "sovereign_native_runtime": true,
+        "gpu_resident_zero_pcie": true,
+        "universal_hybrid_q5k_iq2s_3dmoe_ple": true,
+        "disk_kv_1m_and_zero_oom_gpu_stream": true,
+        "oversize_direct_gguf_streaming_wave_kl0": true,
+        "demand_paged_3d_moe_and_opencl_part41_zero_oom": true,
+        "omniversal_native_st_gpu_kquants": true,
+        "hyperion_coalesced_fused_gpu_and_native_server": true,
+        "aether_gpu_resident_superblock_and_spec_pair": true,
+        "titan_multibus_saturation_and_mtp_parity": true,
+        "olympus_wave64_multibus_aggregation_and_gpu_mtp": true,
+        "hyperbus_soa_kquants_bus_partitioning_and_gpu_mtp": true,
+        "supernova_full_block_mtp_bus_multiplier_k8v4_and_dual_bus_moe": true,
+        "frontier_1m_mla_fp4_engram_nvme_moe_gpu_draft_and_dsml": true,
+        "absolute_q8k_mxfp4_wy_treespec_batch_lora_and_metal": true,
+        "omnipotence_batch_quest_shadowkv_eagle_i2s_nvfp4_fp8_grammar": true,
+        "sovereignty_hybrid_batch32_grammar_shmring_part69": true
+      },
+      "zero_sleep_bench": {
+        "verified": true,
+        "functions_checked": 11,
+        "hits": []
+      },
+      "zero_sleep_refutation": {
+        "verified": true,
+        "functions_checked": 75,
+        "hits": []
+      }
+    }
+  }
+}

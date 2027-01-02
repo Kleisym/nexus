@@ -41,31 +41,32 @@ kernel void q6_k_gemv(device const uint8_t* weights [[buffer(0)]],
                       uint simd_lane                [[thread_index_in_simdgroup]],
                       uint simd_id                  [[simdgroup_index_in_threadgroup]],
                       uint num_simds                [[simdgroups_per_threadgroup]]) {
+    threadgroup float partial[8];
     uint row = tg_id.x;
     uint m = tg_id.y;
     if (row >= pc.N || m >= pc.M) return;
 
     uint nb256 = pc.K >> 8u;
     uint nb32 = pc.K >> 5u;
-    device const uint8_t* row_base = weights + ulong(row) * nb256 * 210ul;
+    device const uint8_t* row_base = weights + ulong(row) * nb256 * 210u;
     device const float* x_row = x_vals + ulong(m) * pc.K;
     float acc = 0.0f;
 
     for (uint sb32 = lane; sb32 < nb32; sb32 += 64u) {
         uint b = sb32 >> 3u;
         uint ib = sb32 & 7u;
-        device const uint8_t* bp = row_base + ulong(b) * 210ul;
+        device const uint8_t* bp = row_base + ulong(b) * 210u;
         uint d_bits = uint(bp[208]) | (uint(bp[209]) << 8u);
         float d = f16_bits_to_f32(d_bits);
         uint half_i = ib >> 2u;
         uint part = ib & 3u;
         device const uint8_t* ql = bp + half_i * 64u + (((part & 1u) != 0u) ? 32u : 0u);
         device const uint8_t* qh = bp + 128u + half_i * 32u;
-        device const int8_t* sc = reinterpret_cast<device const int8_t*>(bp + 192u + half_i * 8u + part * 2u);
+        uint sc_off = 192u + half_i * 8u + part * 2u;
         bool hi_nib = (part >= 2u);
         uint qh_sh = part * 2u;
-        float s0 = float(sc[0]);
-        float s1 = float(sc[1]);
+        float s0 = float(as_type<int8_t>(bp[sc_off]));
+        float s1 = float(as_type<int8_t>(bp[sc_off + 1u]));
         uint col0 = sb32 << 5u;
         float sum0 = 0.0f;
         float sum1 = 0.0f;
@@ -86,7 +87,6 @@ kernel void q6_k_gemv(device const uint8_t* weights [[buffer(0)]],
         acc += d * (s0 * sum0 + s1 * sum1);
     }
 
-    threadgroup float partial[8];
     float sg_sum = simd_sum(acc);
     if (simd_lane == 0u) partial[simd_id] = sg_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
