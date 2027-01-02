@@ -1643,6 +1643,7 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
         }
         kernels::nexus_x12_expert_gate_up_swiglu_batch_scalar(ptrs.gate, ptrs.up, xp.data(), ip_sc.data(), M, H, 0, F);
         kernels::nexus_x12_expert_down_batch_scalar(ptrs.down, ip_sc.data(), ws.data(), yp_sc.data(), M, F, 0, H, true);
+#if defined(NEXUS_ENABLE_AVX2_KERNELS)
         if (kernels::cpu_supports_avx2_fma()) {
             kernels::nexus_x12_expert_gate_up_swiglu_batch_avx2(ptrs.gate, ptrs.up, xp.data(), ip_av.data(), M, H, 0, F);
             kernels::nexus_x12_expert_down_batch_avx2(ptrs.down, ip_av.data(), ws.data(), yp_av.data(), M, F, 0, H, true);
@@ -1651,7 +1652,9 @@ bool run_nexus_cloud_fabric_cpu_tests(std::string* report_out) {
                 max_diff = std::max(max_diff, std::fabs(y_sc[i] - y_av[i]));
             }
             check("nexus_x12_avx2_vs_scalar_parity", max_diff < 1e-5f, "max_diff=" + std::to_string(max_diff));
-        } else {
+        } else
+#endif
+        {
             check("nexus_x12_avx2_vs_scalar_parity", true, "no AVX2 on host, skipped");
         }
     }

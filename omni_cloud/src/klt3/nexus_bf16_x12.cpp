@@ -468,7 +468,7 @@ bool run_nexus_x12_cpu_tests(std::string* report_out) {
         }
         ck(max_err == 0.0f, "NX12.7 GEMM exact bit-identical parity vs raw BF16 (max_err == 0.0)");
 
-#ifndef NEXUS_PACK_DLL
+#if !defined(NEXUS_PACK_DLL) && defined(NEXUS_ENABLE_AVX512_KERNELS)
         // T4: AVX-512 vs Scalar MoE parity (2-row/4-row register-blocked + n_toks=1,2,4) on AVX-512 hosts
         if (kernels::cpu_supports_avx512_nexus()) {
             const int H = 256, F = 128;
@@ -557,7 +557,7 @@ bool cpu_supports_avx2_fma() noexcept {
         const bool avx2 = (r7[1] & (1 << 5)) != 0;
         has = os_avx && fma && avx2;
     }
-#elif defined(__GNUC__) || defined(__clang__)
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     has = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #endif
     cached.store(has ? 2 : 1, std::memory_order_relaxed);
@@ -583,7 +583,7 @@ bool cpu_supports_avx512_nexus() noexcept {
         const bool avx512vl = (r7[1] & (1 << 31)) != 0;
         has = os_avx512 && avx512f && avx512bw && avx512vl;
     }
-#elif defined(__GNUC__) || defined(__clang__)
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     has = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512vl");
 #endif
     cached.store(has ? 2 : 1, std::memory_order_relaxed);
@@ -605,7 +605,7 @@ bool cpu_supports_avx512_bf16() noexcept {
             // CPUID.(EAX=7, ECX=1):EAX[bit 5] == AVX512_BF16
             has = ((r7_1[0] & (1 << 5)) != 0);
         }
-#elif defined(__GNUC__) || defined(__clang__)
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
         has = __builtin_cpu_supports("avx512bf16");
 #endif
     }

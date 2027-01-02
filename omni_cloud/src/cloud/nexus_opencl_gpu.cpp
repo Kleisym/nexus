@@ -27000,6 +27000,7 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
                 // Also verify AVX2+FMA CPU fallback parity on 512x512 M=1 (2-row unroll) and M=8
                 std::string cpu_note;
                 bool cpu_ok = true;
+#if defined(NEXUS_ENABLE_AVX2_KERNELS)
                 if (qN == 512u && (M == 1u || M == 8u) && kernels::cpu_supports_avx2_fma()) {
                     kernels::ActQ8 xq;
                     std::vector<float> y_cpu(y_ref.size(), 0.0f);
@@ -27014,6 +27015,7 @@ bool NexusOpenClGpu::run_self_test(std::string* report_out) {
                     cs << ", avx2_cos=" << cpu_cos << ", avx2_ms=" << cpu_ms;
                     cpu_note = cs.str();
                 }
+#endif
 
                 std::ostringstream ns;
                 ns << "max_abs_err=" << max_err << ", cos=" << cos_sim << ", host_med=" << ms << " ms, " << gbs << " GB/s";

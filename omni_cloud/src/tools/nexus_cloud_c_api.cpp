@@ -2443,7 +2443,7 @@ struct NexusCloudHandle {
     bool wait_fab_job(std::string& err_out) {
         for (int sp = 0; sp < 4000; ++sp) {
             if (fab_done_flag.load(std::memory_order_acquire)) break;
-            _mm_pause();
+            nexus_cpu_pause();
         }
         std::unique_lock<std::mutex> lk(fab_mu);
         if (!fab_done_flag.load(std::memory_order_acquire)) {
