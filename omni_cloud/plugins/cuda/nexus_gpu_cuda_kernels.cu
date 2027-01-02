@@ -1,5 +1,5 @@
-// NEXUS v54.0 AETHER Portable CUDA / AMD HIP-ROCm compute kernels.
-// Full 19/19 weight format parity:
+// NEXUS v60.0 ABSOLUTE Portable CUDA / AMD HIP-ROCm compute kernels.
+// Full 20/20 weight format parity (including OCP MXFP4 qtype 39):
 //   F16 (1), Q4_0 (2), Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14),
 //   IQ2_XXS (16), IQ1_S (19), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29),
 //   BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43).
@@ -57,6 +57,7 @@ static inline bool cu_quant_valid_host(int32_t qtype, uint32_t cols) noexcept {
         case 2:
         case 8:
         case 20:
+        case 39:
         case 40:
         case 41:
         case 43:
@@ -202,7 +203,7 @@ __device__ __forceinline__ float cu_nxq2_val(uint32_t c) {
 
 __device__ __forceinline__ float cu_warp_reduce_sum(float v) {
     for (int delta = 16; delta > 0; delta >>= 1) {
-        v += NEXUS_SHFL_DOWN(0xFFFFFFFFu, v, delta);
+        v += NEXUS_SHFL_DOWN_W32(0xFFFFFFFFu, v, delta);
     }
     return v;
 }
@@ -1920,6 +1921,599 @@ int launch_native_iq_gemv_m1(int32_t qtype, const void* d_w, const float* d_x, f
     } else {
         return -1;
     }
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+// ===== V4.0 ABSOLUTE device kernels (sm_80/86/89/90, optional sm_120, HIP wave32/64) =====
+
+__constant__ float kCuMxfp4E2m1Lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+__device__ __forceinline__ float cu_ue8m0_to_f32(uint8_t e) {
+    if (e == 0xFFu) return 0.0f;
+    const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23u);
+    return __uint_as_float(bits);
+}
+
+__device__ __forceinline__ float cu_dot_mxfp4_block32(const uint8_t* bp, const float* x32) {
+    const float sc = cu_ue8m0_to_f32(bp[0]);
+    float blk = 0.0f;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const uint8_t q = bp[1u + j];
+        blk += kCuMxfp4E2m1Lut[q & 0x0Fu] * x32[j * 2u];
+        blk += kCuMxfp4E2m1Lut[q >> 4u] * x32[j * 2u + 1u];
+    }
+    return sc * blk;
+}
+
+__device__ __forceinline__ float cu_dot_moe_block32(int32_t qtype, const uint8_t* bp, const float* x32) {
+    if (qtype == 39) return cu_dot_mxfp4_block32(bp, x32);
+    return cu_dot_block32(qtype, bp, x32, nullptr, nullptr);
+}
+
+__global__ void k_mxfp4_gemv_m1(const uint8_t* __restrict__ W,
+                                const float* __restrict__ X,
+                                float* __restrict__ Y,
+                                uint32_t N,
+                                uint32_t K,
+                                const float* __restrict__ bias,
+                                int add_to_y) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t r = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    if (r >= N) return;
+
+    const uint32_t nb = K >> 5u;
+    const uint8_t* rp = W + static_cast<size_t>(r) * nb * 17u;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < nb; b += 32u) {
+        acc += cu_dot_mxfp4_block32(rp + static_cast<size_t>(b) * 17u, X + (b << 5u));
+    }
+    acc = cu_warp_reduce_sum(acc);
+    if (lane == 0u) {
+        if (bias) acc += bias[r];
+        if (add_to_y) Y[r] += acc; else Y[r] = acc;
+    }
+}
+
+__global__ void k_flash_mla_decode_fp4(const float* __restrict__ q_nope,
+                                       const float* __restrict__ q_pe,
+                                       const uint8_t* __restrict__ ckv_fp4,
+                                       const float* __restrict__ kpe,
+                                       const uint32_t* __restrict__ block_table,
+                                       const uint32_t* __restrict__ seq_lens,
+                                       float* __restrict__ out,
+                                       uint32_t M,
+                                       uint32_t n_heads,
+                                       uint32_t d_latent,
+                                       uint32_t d_rope,
+                                       uint32_t page_size,
+                                       uint32_t max_blocks_per_seq,
+                                       uint32_t slab_stride_bytes,
+                                       float eff_scale,
+                                       const uint32_t* __restrict__ tree_mask,
+                                       int io_bf16) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t m = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (h >= n_heads || m >= M || page_size == 0u || d_latent == 0u || d_latent > 1024u) return;
+
+    __shared__ float s_red[64];
+
+    const float* qn = q_nope + (static_cast<size_t>(m) * n_heads + h) * d_latent;
+    const float* qp = (d_rope > 0u && q_pe) ? (q_pe + (static_cast<size_t>(m) * n_heads + h) * d_rope) : nullptr;
+    float* dst = out + (static_cast<size_t>(m) * n_heads + h) * d_latent;
+
+    const uint32_t seq_len = seq_lens ? seq_lens[m] : (m + 1u);
+    const uint32_t mask = tree_mask ? tree_mask[m] : 0u;
+    const uint32_t mask_base = (seq_len > M) ? (seq_len - M) : 0u;
+
+    float m_cur = -3.402823466e+38f;
+    float l_cur = 0.0f;
+    float acc[16]{};
+    bool first = true;
+
+    for (uint32_t t = 0u; t < seq_len; ++t) {
+        if (tree_mask && t >= mask_base) {
+            const uint32_t bit = t - mask_base;
+            if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+        }
+        const uint32_t lp = t / page_size;
+        const uint32_t off = t - lp * page_size;
+        if (block_table && lp >= max_blocks_per_seq) continue;
+        const uint32_t pp = block_table ? block_table[static_cast<size_t>(m) * max_blocks_per_seq + lp] : lp;
+        const uint32_t slot = pp * page_size + off;
+        const uint8_t* rp = ckv_fp4 + static_cast<size_t>(slot) * slab_stride_bytes;
+
+        float dot = 0.0f;
+        for (uint32_t d = tid; d < d_latent; d += 64u) {
+            const uint32_t blk = d >> 5u;
+            const uint32_t e = d & 31u;
+            const uint8_t* bp = rp + static_cast<size_t>(blk) * 17u;
+            const float sc = cu_ue8m0_to_f32(bp[0]);
+            const uint8_t qb = bp[1u + (e >> 1u)];
+            const uint32_t nib = ((e & 1u) != 0u) ? (qb >> 4u) : (qb & 0x0Fu);
+            dot += qn[d] * (sc * kCuMxfp4E2m1Lut[nib]);
+        }
+        if (d_rope > 0u && qp && kpe) {
+            const float* kp = kpe + static_cast<size_t>(slot) * d_rope;
+            for (uint32_t d = tid; d < d_rope; d += 64u) dot += qp[d] * kp[d];
+        }
+        s_red[tid] = dot;
+        __syncthreads();
+        for (uint32_t s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            __syncthreads();
+        }
+        const float sc_att = s_red[0] * eff_scale;
+        float alpha = 0.0f;
+        float p = 1.0f;
+        if (first) {
+            m_cur = sc_att;
+            l_cur = 1.0f;
+            first = false;
+        } else {
+            const float new_m = fmaxf(m_cur, sc_att);
+            const float dm = m_cur - new_m;
+            const float ds = sc_att - new_m;
+            alpha = (dm < -88.0f) ? 0.0f : expf(dm);
+            p = (ds < -88.0f) ? 0.0f : expf(ds);
+            l_cur = l_cur * alpha + p;
+            m_cur = new_m;
+        }
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            const uint32_t d = tid + k * 64u;
+            if (d < d_latent) {
+                const uint32_t blk = d >> 5u;
+                const uint32_t e = d & 31u;
+                const uint8_t* bp = rp + static_cast<size_t>(blk) * 17u;
+                const float sc = cu_ue8m0_to_f32(bp[0]);
+                const uint8_t qb = bp[1u + (e >> 1u)];
+                const uint32_t nib = ((e & 1u) != 0u) ? (qb >> 4u) : (qb & 0x0Fu);
+                acc[k] = acc[k] * alpha + p * (sc * kCuMxfp4E2m1Lut[nib]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+    for (uint32_t k = 0u; k < 16u; ++k) {
+        const uint32_t d = tid + k * 64u;
+        if (d < d_latent) {
+            float ov = acc[k] * inv_l;
+            if (io_bf16) ov = cu_bf16_to_f32(cu_f32_to_bf16(ov));
+            dst[d] = ov;
+        }
+    }
+}
+
+__global__ void k_fused_moe_group_gateup(int32_t qtype_gu,
+                                         const uint8_t* __restrict__ gate_stack,
+                                         const uint8_t* __restrict__ up_stack,
+                                         const float* __restrict__ d_x,
+                                         float* __restrict__ d_act,
+                                         const uint32_t* __restrict__ expert_ids,
+                                         const uint32_t* __restrict__ expert_offsets,
+                                         const uint32_t* __restrict__ token_idx,
+                                         uint32_t M,
+                                         uint32_t H,
+                                         uint32_t F,
+                                         uint32_t total_assignments,
+                                         int32_t act_kind) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t f = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint32_t e = blockIdx.y;
+    if (f >= F) return;
+
+    const uint32_t eid = expert_ids[e];
+    const uint32_t beg = expert_offsets[e];
+    const uint32_t end = expert_offsets[e + 1u];
+    if (beg > end || end > total_assignments) return;
+
+    const uint32_t nb = H >> 5u;
+    const size_t blk_b = (qtype_gu == 2) ? 18u : ((qtype_gu == 8) ? 34u : 17u);
+    const size_t row_b = static_cast<size_t>(nb) * blk_b;
+    const size_t exp_b = row_b * F;
+    const uint8_t* gp = gate_stack + static_cast<size_t>(eid) * exp_b + static_cast<size_t>(f) * row_b;
+    const uint8_t* up = up_stack + static_cast<size_t>(eid) * exp_b + static_cast<size_t>(f) * row_b;
+
+    for (uint32_t a = beg; a < end; ++a) {
+        const uint32_t tok = token_idx[a];
+        if (tok >= M) continue;
+        const float* xr = d_x + static_cast<size_t>(tok) * H;
+        float g_acc = 0.0f;
+        float u_acc = 0.0f;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            g_acc += cu_dot_moe_block32(qtype_gu, gp + static_cast<size_t>(b) * blk_b, xr + (b << 5u));
+            u_acc += cu_dot_moe_block32(qtype_gu, up + static_cast<size_t>(b) * blk_b, xr + (b << 5u));
+        }
+        g_acc = cu_warp_reduce_sum(g_acc);
+        u_acc = cu_warp_reduce_sum(u_acc);
+        if (lane == 0u) {
+            d_act[static_cast<size_t>(a) * F + f] = cu_act_mul(g_acc, u_acc, act_kind);
+        }
+    }
+}
+
+__global__ void k_fused_moe_group_down(int32_t qtype_down,
+                                       const uint8_t* __restrict__ down_stack,
+                                       const float* __restrict__ d_act,
+                                       float* __restrict__ d_y,
+                                       const uint32_t* __restrict__ expert_ids,
+                                       const uint32_t* __restrict__ expert_offsets,
+                                       const uint32_t* __restrict__ token_idx,
+                                       const float* __restrict__ routing_weights,
+                                       uint32_t M,
+                                       uint32_t H,
+                                       uint32_t F,
+                                       uint32_t total_assignments) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t h = blockIdx.x * (blockDim.x >> 5u) + (threadIdx.x >> 5u);
+    const uint32_t e = blockIdx.y;
+    if (h >= H) return;
+
+    const uint32_t eid = expert_ids[e];
+    const uint32_t beg = expert_offsets[e];
+    const uint32_t end = expert_offsets[e + 1u];
+    if (beg > end || end > total_assignments) return;
+
+    const uint32_t nb = F >> 5u;
+    const size_t blk_b = (qtype_down == 2) ? 18u : ((qtype_down == 8) ? 34u : 17u);
+    const size_t row_b = static_cast<size_t>(nb) * blk_b;
+    const size_t exp_b = row_b * H;
+    const uint8_t* dp = down_stack + static_cast<size_t>(eid) * exp_b + static_cast<size_t>(h) * row_b;
+
+    for (uint32_t a = beg; a < end; ++a) {
+        const uint32_t tok = token_idx[a];
+        if (tok >= M) continue;
+        const float* ar = d_act + static_cast<size_t>(a) * F;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            acc += cu_dot_moe_block32(qtype_down, dp + static_cast<size_t>(b) * blk_b, ar + (b << 5u));
+        }
+        acc = cu_warp_reduce_sum(acc);
+        if (lane == 0u) {
+            atomicAdd(&d_y[static_cast<size_t>(tok) * H + h], acc * routing_weights[a]);
+        }
+    }
+}
+
+__global__ void k_deltanet_chunk_wy(const float* __restrict__ Q,
+                                    const float* __restrict__ K,
+                                    const float* __restrict__ V,
+                                    const float* __restrict__ Beta,
+                                    const float* __restrict__ Decay,
+                                    float* __restrict__ StateIO,
+                                    float* __restrict__ Out,
+                                    uint32_t M,
+                                    uint32_t nqk,
+                                    uint32_t nv,
+                                    uint32_t dk,
+                                    uint32_t dv,
+                                    uint32_t c_lim) {
+    const uint32_t hv = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (hv >= nv || nqk == 0u || dk == 0u || dv == 0u) return;
+
+    __shared__ float s_G[32];
+    __shared__ float s_P[1024];
+    __shared__ float s_L[1024];
+    __shared__ float s_qk[1024];
+
+    const uint32_t hq = hv % nqk;
+    float* S = StateIO + static_cast<size_t>(hv) * dk * dv;
+
+    for (uint32_t c0 = 0u; c0 < M; c0 += c_lim) {
+        const uint32_t C = (M - c0 < c_lim) ? (M - c0) : c_lim;
+        if (tid == 0u) {
+            for (uint32_t i = 0u; i < C; ++i) {
+                const float di = Decay[static_cast<size_t>(c0 + i) * nv + hv];
+                s_G[i] = (i == 0u) ? di : (s_G[i - 1u] * di);
+                s_P[i * 32u + i] = 1.0f;
+                for (uint32_t j = 0u; j < i; ++j) {
+                    s_P[i * 32u + j] = s_P[(i - 1u) * 32u + j] * di;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t idx = tid; idx < C * C; idx += blockDim.x) {
+            const uint32_t i = idx / C;
+            const uint32_t j = idx - i * C;
+            if (j <= i) {
+                const float* qi = Q + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                const float* kj = K + (static_cast<size_t>(c0 + j) * nqk + hq) * dk;
+                float qkd = 0.0f;
+                for (uint32_t d = 0u; d < dk; ++d) qkd += qi[d] * kj[d];
+                s_qk[i * 32u + j] = qkd;
+                if (j < i) {
+                    const float* ki = K + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                    const float bi = Beta[static_cast<size_t>(c0 + i) * nv + hv];
+                    float kkd = 0.0f;
+                    for (uint32_t d = 0u; d < dk; ++d) kkd += ki[d] * kj[d];
+                    s_L[i * 32u + j] = bi * s_P[i * 32u + j] * kkd;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t col = tid; col < dv; col += blockDim.x) {
+            float w_loc[32];
+            for (uint32_t i = 0u; i < C; ++i) {
+                const float* ki = K + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                const float bi = Beta[static_cast<size_t>(c0 + i) * nv + hv];
+                float sk = 0.0f;
+                for (uint32_t d = 0u; d < dk; ++d) sk += S[static_cast<size_t>(d) * dv + col] * ki[d];
+                float rhs = bi * (V[(static_cast<size_t>(c0 + i) * nv + hv) * dv + col] - s_G[i] * sk);
+                for (uint32_t j = 0u; j < i; ++j) rhs -= s_L[i * 32u + j] * w_loc[j];
+                w_loc[i] = rhs;
+            }
+            for (uint32_t i = 0u; i < C; ++i) {
+                const float* qi = Q + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                float sq = 0.0f;
+                for (uint32_t d = 0u; d < dk; ++d) sq += S[static_cast<size_t>(d) * dv + col] * qi[d];
+                float yv = s_G[i] * sq;
+                for (uint32_t j = 0u; j <= i; ++j) {
+                    yv += s_P[i * 32u + j] * s_qk[i * 32u + j] * w_loc[j];
+                }
+                Out[(static_cast<size_t>(c0 + i) * nv + hv) * dv + col] = yv;
+            }
+            const float g_end = s_G[C - 1u];
+            for (uint32_t d = 0u; d < dk; ++d) {
+                float sv = g_end * S[static_cast<size_t>(d) * dv + col];
+                for (uint32_t j = 0u; j < C; ++j) {
+                    const float* kj = K + (static_cast<size_t>(c0 + j) * nqk + hq) * dk;
+                    sv += s_P[(C - 1u) * 32u + j] * kj[d] * w_loc[j];
+                }
+                S[static_cast<size_t>(d) * dv + col] = sv;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_tree_spec_attend(const float* __restrict__ Q,
+                                   const float* __restrict__ KC,
+                                   const float* __restrict__ VC,
+                                   const uint32_t* __restrict__ tree_mask,
+                                   const uint32_t* __restrict__ pos_ids,
+                                   float* __restrict__ Out,
+                                   uint32_t M,
+                                   uint32_t prefix_len,
+                                   uint32_t n_heads,
+                                   uint32_t n_kv_heads,
+                                   uint32_t head_dim,
+                                   uint32_t max_seq,
+                                   float eff_scale) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t m = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    if (h >= n_heads || m >= M || head_dim == 0u || n_kv_heads == 0u) return;
+
+    __shared__ float s_red[64];
+
+    const uint32_t kvh = h / (n_heads / n_kv_heads);
+    const uint32_t kv_total = (prefix_len + M < max_seq) ? (prefix_len + M) : max_seq;
+    const uint32_t mask = tree_mask ? tree_mask[m] : 0u;
+    const uint32_t causal_lim = pos_ids ? pos_ids[m] : (prefix_len + m);
+    const float* qr = Q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+    float* dst = Out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+
+    float m_cur = -3.402823466e+38f;
+    float l_cur = 0.0f;
+    float acc[8]{};
+    const uint32_t max_k = (head_dim + 63u) / 64u;
+    const bool use_regs = (max_k <= 8u);
+    if (!use_regs) {
+        for (uint32_t d = tid; d < head_dim; d += 64u) dst[d] = 0.0f;
+    }
+    bool first = true;
+
+    for (uint32_t t = 0u; t < kv_total; ++t) {
+        if (t >= prefix_len) {
+            if (tree_mask) {
+                const uint32_t bit = t - prefix_len;
+                if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+            } else if (t > causal_lim) {
+                continue;
+            }
+        }
+        const float* kr = KC + (static_cast<size_t>(t) * n_kv_heads + kvh) * head_dim;
+        const float* vr = VC + (static_cast<size_t>(t) * n_kv_heads + kvh) * head_dim;
+        float dot = 0.0f;
+        for (uint32_t d = tid; d < head_dim; d += 64u) dot += qr[d] * kr[d];
+        s_red[tid] = dot;
+        __syncthreads();
+        for (uint32_t s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            __syncthreads();
+        }
+        const float sc = s_red[0] * eff_scale;
+        float alpha = 0.0f;
+        float p = 1.0f;
+        if (first) {
+            m_cur = sc;
+            l_cur = 1.0f;
+            first = false;
+        } else {
+            const float new_m = fmaxf(m_cur, sc);
+            const float dm = m_cur - new_m;
+            const float ds = sc - new_m;
+            alpha = (dm < -88.0f) ? 0.0f : expf(dm);
+            p = (ds < -88.0f) ? 0.0f : expf(ds);
+            l_cur = l_cur * alpha + p;
+            m_cur = new_m;
+        }
+        if (use_regs) {
+            for (uint32_t k = 0u; k < max_k; ++k) {
+                const uint32_t d = tid + k * 64u;
+                if (d < head_dim) acc[k] = acc[k] * alpha + p * vr[d];
+            }
+        } else {
+            for (uint32_t d = tid; d < head_dim; d += 64u) dst[d] = dst[d] * alpha + p * vr[d];
+        }
+        __syncthreads();
+    }
+
+    const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+    if (use_regs) {
+        for (uint32_t k = 0u; k < max_k; ++k) {
+            const uint32_t d = tid + k * 64u;
+            if (d < head_dim) dst[d] = acc[k] * inv_l;
+        }
+    } else {
+        for (uint32_t d = tid; d < head_dim; d += 64u) dst[d] *= inv_l;
+    }
+}
+
+__global__ void k_lora_delta_add(const float* __restrict__ X,
+                                 const float* __restrict__ A,
+                                 const float* __restrict__ B,
+                                 float* __restrict__ Y,
+                                 uint32_t M,
+                                 uint32_t K,
+                                 uint32_t N,
+                                 uint32_t rank,
+                                 float scale) {
+    const uint32_t m = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    if (m >= M) return;
+
+    __shared__ float s_h[64];
+    const float* xr = X + static_cast<size_t>(m) * K;
+    float* yr = Y + static_cast<size_t>(m) * N;
+
+    for (uint32_t r0 = 0u; r0 < rank; r0 += 64u) {
+        const uint32_t rc = (rank - r0 < 64u) ? (rank - r0) : 64u;
+        if (tid < rc) {
+            const float* ar = A + static_cast<size_t>(r0 + tid) * K;
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) sum += xr[k] * ar[k];
+            s_h[tid] = sum;
+        }
+        __syncthreads();
+        for (uint32_t n = tid; n < N; n += blockDim.x) {
+            const float* br = B + static_cast<size_t>(n) * rank + r0;
+            float sum = 0.0f;
+            for (uint32_t r = 0u; r < rc; ++r) sum += s_h[r] * br[r];
+            yr[n] += scale * sum;
+        }
+        __syncthreads();
+    }
+}
+
+int launch_flash_mla_decode_fp4(const float* d_q_nope, const float* d_q_pe,
+                                const uint8_t* d_ckv_fp4, const float* d_kpe,
+                                const uint32_t* d_block_table, const uint32_t* d_seq_lens,
+                                float* d_out, uint32_t M, uint32_t n_heads,
+                                uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                float scale, const uint32_t* d_tree_mask, bool io_bf16,
+                                void* stream_raw) noexcept {
+    if (!d_q_nope || !d_ckv_fp4 || !d_out || M == 0u || n_heads == 0u ||
+        d_latent == 0u || (d_latent & 31u) != 0u || d_latent > 1024u || page_size == 0u) {
+        return -1;
+    }
+    if (d_rope > 0u && (!d_q_pe || !d_kpe)) return -1;
+    const uint32_t min_stride = (d_latent >> 5u) * 17u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) return -1;
+    const float eff_scale = (scale != 0.0f) ? scale : (1.0f / sqrtf(static_cast<float>(d_latent + d_rope)));
+    dim3 grid(n_heads, M, 1u);
+    k_flash_mla_decode_fp4<<<grid, 64u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_q_nope, d_q_pe, d_ckv_fp4, d_kpe, d_block_table, d_seq_lens, d_out,
+        M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, stride,
+        eff_scale, d_tree_mask, io_bf16 ? 1 : 0);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_fused_moe_group_gemm(int32_t qtype_gu, int32_t qtype_down,
+                                const void* d_gate_stack, const void* d_up_stack,
+                                const void* d_down_stack, const float* d_x, float* d_y,
+                                const uint32_t* d_expert_ids, const uint32_t* d_expert_offsets,
+                                const uint32_t* d_token_idx, const float* d_routing_weights,
+                                float* d_act_scratch, uint32_t M, uint32_t H, uint32_t F,
+                                uint32_t n_active_experts, uint32_t total_assignments,
+                                int32_t act_kind, bool add_to_y, void* stream_raw) noexcept {
+    if ((qtype_gu != 2 && qtype_gu != 8 && qtype_gu != 39) ||
+        (qtype_down != 2 && qtype_down != 8 && qtype_down != 39) ||
+        !d_gate_stack || !d_up_stack || !d_down_stack || !d_x || !d_y ||
+        !d_expert_ids || !d_expert_offsets || !d_token_idx || !d_routing_weights ||
+        !d_act_scratch || M == 0u || H == 0u || F == 0u || (H & 31u) != 0u || (F & 31u) != 0u ||
+        n_active_experts == 0u || total_assignments == 0u || (act_kind != 0 && act_kind != 1)) {
+        return -1;
+    }
+    auto st = static_cast<nexus_gpu_stream_t>(stream_raw);
+    if (!add_to_y) {
+        if (nexus_memset_async(d_y, 0, static_cast<size_t>(M) * H * sizeof(float), st) != nexus_gpu_success) {
+            return -1;
+        }
+    }
+    dim3 g_gu((F + 3u) / 4u, n_active_experts, 1u);
+    k_fused_moe_group_gateup<<<g_gu, 128u, 0, st>>>(
+        qtype_gu, static_cast<const uint8_t*>(d_gate_stack), static_cast<const uint8_t*>(d_up_stack),
+        d_x, d_act_scratch, d_expert_ids, d_expert_offsets, d_token_idx,
+        M, H, F, total_assignments, act_kind);
+    if (nexus_get_last_error() != nexus_gpu_success) return -1;
+    dim3 g_dn((H + 3u) / 4u, n_active_experts, 1u);
+    k_fused_moe_group_down<<<g_dn, 128u, 0, st>>>(
+        qtype_down, static_cast<const uint8_t*>(d_down_stack),
+        d_act_scratch, d_y, d_expert_ids, d_expert_offsets, d_token_idx, d_routing_weights,
+        M, H, F, total_assignments);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_deltanet_chunk_wy(const float* d_q, const float* d_k, const float* d_v,
+                             const float* d_beta, const float* d_decay,
+                             float* d_state_io, float* d_out,
+                             uint32_t M, uint32_t nqk, uint32_t nv,
+                             uint32_t dk, uint32_t dv, uint32_t chunk_size,
+                             void* stream_raw) noexcept {
+    if (!d_q || !d_k || !d_v || !d_beta || !d_decay || !d_state_io || !d_out ||
+        M == 0u || nqk == 0u || nv == 0u || dk == 0u || dv == 0u) {
+        return -1;
+    }
+    const uint32_t c_lim = (chunk_size == 0u) ? 32u : ((chunk_size > 32u) ? 32u : chunk_size);
+    k_deltanet_chunk_wy<<<nv, 64u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_q, d_k, d_v, d_beta, d_decay, d_state_io, d_out,
+        M, nqk, nv, dk, dv, c_lim);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_tree_spec_attend(const float* d_q, const float* d_kc, const float* d_vc,
+                            const uint32_t* d_tree_mask, const uint32_t* d_pos_ids,
+                            float* d_out, uint32_t M, uint32_t prefix_len,
+                            uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                            uint32_t max_seq, float scale, void* stream_raw) noexcept {
+    if (!d_q || !d_kc || !d_vc || !d_out || M == 0u || n_heads == 0u || n_kv_heads == 0u ||
+        (n_heads % n_kv_heads) != 0u || head_dim == 0u || max_seq == 0u) {
+        return -1;
+    }
+    const float eff_scale = (scale != 0.0f) ? scale : (1.0f / sqrtf(static_cast<float>(head_dim)));
+    dim3 grid(n_heads, M, 1u);
+    k_tree_spec_attend<<<grid, 64u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_q, d_kc, d_vc, d_tree_mask, d_pos_ids, d_out,
+        M, prefix_len, n_heads, n_kv_heads, head_dim, max_seq, eff_scale);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_mxfp4_gemv_m1(const void* d_w_mxfp4, const float* d_x, float* d_y,
+                         uint32_t N, uint32_t K, const float* d_bias,
+                         bool add_to_y, void* stream_raw) noexcept {
+    if (!d_w_mxfp4 || !d_x || !d_y || N == 0u || K == 0u || (K & 31u) != 0u) return -1;
+    dim3 grid((N + 3u) / 4u, 1u, 1u);
+    k_mxfp4_gemv_m1<<<grid, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        static_cast<const uint8_t*>(d_w_mxfp4), d_x, d_y, N, K, d_bias, add_to_y ? 1 : 0);
+    return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
+}
+
+int launch_lora_delta_add(const float* d_x, const float* d_a, const float* d_b,
+                          float* d_y, uint32_t M, uint32_t K, uint32_t N,
+                          uint32_t rank, float scale, void* stream_raw) noexcept {
+    if (!d_x || !d_a || !d_b || !d_y || M == 0u || K == 0u || N == 0u || rank == 0u) return -1;
+    k_lora_delta_add<<<M, 128u, 0, static_cast<nexus_gpu_stream_t>(stream_raw)>>>(
+        d_x, d_a, d_b, d_y, M, K, N, rank, scale);
     return (nexus_get_last_error() == nexus_gpu_success) ? 0 : -1;
 }
 

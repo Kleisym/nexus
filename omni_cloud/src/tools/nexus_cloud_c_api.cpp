@@ -7740,3 +7740,168 @@ NEXUS_CLOUD_API int32_t nexus_cloud_moe_expert_exec_gpu(
     h->stat_gpu_calls++;
     return 1;
 }
+
+// v60.0 ABSOLUTE V7 GPU hook exports (exact match to NexusStreamGpuHooksV7)
+NEXUS_CLOUD_API int32_t nexus_cloud_q4_k_gemv_m1_v2_gpu(
+    void* ctx,
+    uint64_t tid,
+    const float* x_f32,
+    uint32_t rows,
+    uint32_t cols,
+    float* y_f32
+) {
+    if (!ctx || tid == 0ull || !x_f32 || !y_f32 || rows == 0u || cols == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->q4_k_gemv_m1_v2_gpu(tid, x_f32, rows, cols, y_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_soa_gemm_prefill_v2_gpu(
+    void* ctx,
+    uint64_t tid,
+    int32_t qtype,
+    const float* x_f32,
+    uint32_t M,
+    uint32_t rows,
+    uint32_t cols,
+    float* y_f32
+) {
+    if (!ctx || tid == 0ull || !x_f32 || !y_f32 || M == 0u || rows == 0u || cols == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->soa_gemm_prefill_v2_gpu(tid, qtype, x_f32, M, rows, cols, y_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_deltanet_chunk_wy_gpu(
+    void* ctx,
+    uint64_t sid,
+    uint32_t layer_idx,
+    const float* qkv_f32,
+    const float* gate_f32,
+    const float* beta_f32,
+    const float* decay_f32,
+    float* state_f32,
+    uint32_t M,
+    uint32_t n_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    uint32_t chunk_size,
+    float* out_f32
+) {
+    (void)sid;
+    (void)layer_idx;
+    if (!ctx || !qkv_f32 || !beta_f32 || !state_f32 || !out_f32 ||
+        M == 0u || n_heads == 0u || d_k == 0u || d_v == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->deltanet_chunk_wy_gpu(qkv_f32, gate_f32, beta_f32, decay_f32, state_f32,
+                                    M, n_heads, d_k, d_v, chunk_size, out_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_tree_spec_attend_gpu(
+    void* ctx,
+    uint64_t sid,
+    uint32_t layer_idx,
+    const float* q_f32,
+    const float* k_cache_f32,
+    const float* v_cache_f32,
+    const uint64_t* ancestor_masks,
+    uint32_t prefix_len,
+    uint32_t num_nodes,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint32_t head_dim,
+    float inv_sqrt_d,
+    float* out_f32
+) {
+    (void)sid;
+    (void)layer_idx;
+    if (!ctx || !q_f32 || !k_cache_f32 || !v_cache_f32 || !ancestor_masks || !out_f32 ||
+        num_nodes == 0u || n_q_heads == 0u || n_kv_heads == 0u || head_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->tree_spec_attend_gpu(q_f32, k_cache_f32, v_cache_f32, ancestor_masks,
+                                   prefix_len, num_nodes, n_q_heads, n_kv_heads, head_dim,
+                                   inv_sqrt_d, out_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_flash_mla_decode_fp4_gpu(
+    void* ctx,
+    uint64_t sid,
+    uint32_t layer_idx,
+    const float* q_abs_f32,
+    const float* q_pe_f32,
+    const void* const* page_ptrs,
+    uint32_t num_pages,
+    uint32_t page_tokens,
+    uint32_t seq_len,
+    uint32_t n_heads,
+    uint32_t r_dim,
+    uint32_t rope_dim,
+    float inv_sqrt_d,
+    float* out_latent_f32
+) {
+    (void)sid;
+    (void)layer_idx;
+    if (!ctx || !q_abs_f32 || !page_ptrs || !out_latent_f32 ||
+        num_pages == 0u || page_tokens == 0u || n_heads == 0u || r_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->flash_mla_decode_fp4_gpu(q_abs_f32, q_pe_f32, page_ptrs, num_pages, page_tokens,
+                                       seq_len, n_heads, r_dim, rope_dim, inv_sqrt_d,
+                                       out_latent_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}
+
+NEXUS_CLOUD_API int32_t nexus_cloud_lora_delta_add_gpu(
+    void* ctx,
+    uint64_t sid,
+    uint32_t layer_idx,
+    const float* x_f32,
+    const float* lora_a_f32,
+    const float* lora_b_f32,
+    uint32_t M,
+    uint32_t in_dim,
+    uint32_t rank,
+    uint32_t out_dim,
+    float scale,
+    float* y_in_out_f32
+) {
+    (void)sid;
+    (void)layer_idx;
+    if (!ctx || !x_f32 || !lora_a_f32 || !lora_b_f32 || !y_in_out_f32 ||
+        M == 0u || in_dim == 0u || rank == 0u || out_dim == 0u) return 0;
+    auto* h = static_cast<NexusCloudHandle*>(ctx);
+    std::lock_guard<std::recursive_mutex> tlk(h->tensor_mu);
+    auto* ocl = dynamic_cast<nexus::cloud::NexusOpenClGpu*>(h->primary_gpu());
+    if (!ocl || !ocl->is_ready()) return 0;
+    if (!ocl->lora_delta_add_gpu(x_f32, lora_a_f32, lora_b_f32, M, in_dim, rank, out_dim,
+                                 scale, y_in_out_f32, &h->last_error)) return 0;
+    h->note_pure_gpu_call();
+    h->stat_gpu_calls++;
+    return 1;
+}

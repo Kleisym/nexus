@@ -1,4 +1,4 @@
-"""NEXUS v59.0 FRONTIER Command-Line Interface.
+"""NEXUS v60.0 ABSOLUTE Command-Line Interface.
 
 Subcommands:
   info                  Print runtime, ISA, and native library status.
@@ -140,6 +140,65 @@ def _add_frontier_args(p: argparse.ArgumentParser) -> None:
         choices=["recover", "stop", "raise"],
         help="DegenerationGuard policy for reasoning loops",
     )
+    # v60.0 ABSOLUTE flags
+    p.add_argument("--lora", default="", help="Optional hot-swap LoRA adapter path or descriptor")
+    p.add_argument("--tree-spec", action="store_true", default=False, help="Enable adaptive MTP tree-speculative verification (K=2..6)")
+    p.add_argument("--continuous-batch", action="store_true", default=False, help="Enable ContinuousBatchScheduler (max_batch_size=16)")
+    p.add_argument("--prefill-checkpoint-interval", type=int, default=4096, help="Token interval for resumable atomic prefill checkpoints (default 4096)")
+    p.add_argument("--metal", action="store_true", default=False, help="Prefer Apple Silicon Metal GPU backend plugin when available")
+
+
+def _cmd_absolute_profile(args: argparse.Namespace) -> None:
+    from .core.bus_probe import compute_absolute_launch_profile
+
+    target = Path(args.model).expanduser().resolve(strict=False)
+    if not target.exists():
+        print(json.dumps({"ok": False, "error": f"Model path not found: {target}"}, indent=2))
+        sys.exit(1)
+    ram_mb = int(getattr(args, "ram_mb", 0) or 0)
+    vram_mb = int(getattr(args, "vram_mb", 0) or 0)
+    max_ctx = int(getattr(args, "max_context", 0) or 0)
+    ctx = max(128, max_ctx if max_ctx > 0 else int(getattr(args, "ctx", 300000) or 300000))
+    prof = compute_absolute_launch_profile(
+        target,
+        ram_budget_bytes=(ram_mb * 1024 * 1024 if ram_mb > 0 else None),
+        vram_budget_bytes=(vram_mb * 1024 * 1024 if vram_mb > 0 else None),
+        context_tokens=ctx,
+        prefer_metal=bool(getattr(args, "metal", False)),
+        mla_kv_mode=str(getattr(args, "mla_kv_mode", "auto") or "auto"),
+        mmproj_path=str(getattr(args, "mmproj", "") or "").strip() or None,
+        vision_mode=str(getattr(args, "vision_mode", "cpu") or "cpu"),
+        draft_path=str(getattr(args, "draft_gguf", "") or "").strip() or None,
+        expert_profile_path=str(getattr(args, "expert_profile", "") or "").strip() or None,
+        lora_path=str(getattr(args, "lora", "") or "").strip() or None,
+        tree_spec=bool(getattr(args, "tree_spec", False) or True),
+        continuous_batch=bool(getattr(args, "continuous_batch", False) or True),
+        prefill_checkpoint_interval=max(256, int(getattr(args, "prefill_checkpoint_interval", 4096) or 4096)),
+    )
+    d = prof.to_dict()
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps({"ok": True, "model_path": str(target), **d}, indent=2))
+    else:
+        rows = [
+            ("Model", str(target)),
+            ("Version", f"{d['version']} {d['codename']}"),
+            ("Backend / Metal", f"{d['backend']} (metal={d['metal_enabled']})"),
+            ("Adaptive MTP K", f"{d['adaptive_mtp_k']} (range {d['mtp_k_min']}..{d['mtp_k_max']}, tree_spec={d['tree_spec_enabled']})"),
+            ("Q8_K CPU Prefill", f"{d['q8k_cpu_prefill']} (min_m={d['q8k_prefill_min_m']})"),
+            ("MXFP4", f"{d['mxfp4_enabled']} (qtype={d['mxfp4_qtype']})"),
+            ("Continuous Batching", f"{d['continuous_batching']} (max_batch_size={d['max_batch_size']})"),
+            ("Prefill Checkpoint", f"every {d['prefill_checkpoint_interval']} tok (est {d['estimated_checkpoints_300k']} @ {d['resumable_context_tokens']} tok)"),
+            ("LoRA", str(d["lora_path"] or "none")),
+            ("Honest Ceiling", f"{d['honest_single_tok_ceiling_tok_s']} tok/s"),
+        ]
+        w_k = max(len(k) for k, _ in rows)
+        sep = "-" * (w_k + 46)
+        lines = [f"{VERSION_LABEL} Absolute Profile", sep]
+        for k, v in rows:
+            lines.append(f"{k:<{w_k}} | {v}")
+        lines.append(sep)
+        lines.append(f"* {d.get('honest_note', '')}")
+        print("\n".join(lines))
 
 
 def _cmd_frontier_profile(args: argparse.Namespace) -> None:
@@ -2543,7 +2602,15 @@ def main(argv: list[str] | None = None) -> None:
     _add_frontier_args(p_fp)
     p_fp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
-    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v59.0 environment and summarize or serve")
+    p_abp = sub.add_parser("absolute-profile", help="Compute NEXUS v60.0 ABSOLUTE launch profile (multi-backend GPU, adaptive MTP, Q8_K, MXFP4, batching)")
+    p_abp.add_argument("model", help="Path to local model file or directory")
+    p_abp.add_argument("--ram-mb", type=int, default=0, help="Override host RAM budget in MiB (0 = auto)")
+    p_abp.add_argument("--vram-mb", type=int, default=0, help="Override device VRAM budget in MiB (0 = auto)")
+    p_abp.add_argument("--ctx", type=int, default=300000, help="Target context window tokens")
+    _add_frontier_args(p_abp)
+    p_abp.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+
+    p_ln = sub.add_parser("launch", help="Auto-configure NEXUS v60.0 environment and summarize or serve")
     p_ln.add_argument("model", help="Path to local model file or directory")
     p_ln.add_argument("--auto", action="store_true", default=True, help="Apply FrontierAutoProfile recommended env vars")
     p_ln.add_argument("--kv", default="", choices=["", "fp32", "q8", "k8v4", "stream"], help="Override KV mode")
@@ -2696,6 +2763,8 @@ def main(argv: list[str] | None = None) -> None:
         _cmd_auto_profile(args)
     elif args.cmd == "frontier-profile":
         _cmd_frontier_profile(args)
+    elif args.cmd == "absolute-profile":
+        _cmd_absolute_profile(args)
     elif args.cmd == "launch":
         _cmd_launch(args)
     elif args.cmd == "inspect":

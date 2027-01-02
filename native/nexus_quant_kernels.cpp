@@ -33,6 +33,9 @@
 #ifndef NEXUS_QTYPE_FP8_E4M3
   #define NEXUS_QTYPE_FP8_E4M3 38
 #endif
+#ifndef NEXUS_QTYPE_MXFP4
+  #define NEXUS_QTYPE_MXFP4 39
+#endif
 
 #if defined(__AVX2__)
   #define NEXUS_Q_AVX2 1
@@ -600,6 +603,23 @@ struct BlockTmacQ2Tile32 {
     uint16_t m[32];        // fp16 offset: w ~= d * q - m
     uint8_t  b01[16][32];  // interleaved bit-planes 0 & 1: 16 groups of g=4
 };
+
+// Canonical GGML Q8_K activation block (292 B / 256 elements)
+struct BlockQ8_K {
+    static constexpr uint32_t kElems = 256;
+    static constexpr uint32_t kBytes = 292;
+    float   d;
+    int8_t  qs[256];
+    int16_t bsums[16];
+};
+
+// OCP Microscaling FP4 (MXFP4, E2M1 + UE8M0 shared exponent, 17 B / 32 elements = 4.25 bpw)
+struct BlockMXFP4 {
+    static constexpr uint32_t kElems = 32;
+    static constexpr uint32_t kBytes = 17;
+    uint8_t e;       // UE8M0 scale exponent (bias 127; 255 = NaN)
+    uint8_t qs[16];  // byte j: low nibble = elem 2*j, high nibble = elem 2*j+1
+};
 #pragma pack(pop)
 
 static_assert(sizeof(BlockQ4_0) == 18, "BlockQ4_0 size mismatch");
@@ -622,11 +642,85 @@ static_assert(sizeof(BlockIq1M) == 56, "BlockIq1M must be 56 bytes");
 static_assert(sizeof(BlockIq3S) == 110, "BlockIq3S size mismatch");
 static_assert(sizeof(BlockIq2S) == 82, "BlockIq2S size mismatch");
 static_assert(sizeof(BlockTmacQ2Tile32) == 640, "BlockTmacQ2Tile32 size mismatch");
+static_assert(sizeof(BlockQ8_K) == 292, "BlockQ8_K size mismatch");
+static_assert(sizeof(BlockMXFP4) == 17, "BlockMXFP4 size mismatch");
 
 alignas(16) constexpr int8_t kValuesIq4Nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
        1,   13,  25,  38,  53,  69,  89, 113
 };
+
+// Exact 2x-scaled integer LUT for OCP FP4 E2M1 (multiply block scale by 0.5).
+alignas(16) constexpr int8_t kValuesMxfp4Int2[16] = {
+     0,  1,  2,  3,  4,  6,  8,  12,
+     0, -1, -2, -3, -4, -6, -8, -12
+};
+
+alignas(16) constexpr float kValuesMxfp4F32[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
+inline float ue8m0_to_f32(uint8_t e) noexcept {
+    if (e == 255u) return 0.0f;
+    if (e == 0u) return bits_to_f32(0x00400000u); // 2^-127 exact FP32 subnormal
+    return bits_to_f32(static_cast<uint32_t>(e) << 23u);
+}
+
+inline uint8_t quant_e2m1_rnte(float sv) noexcept {
+    const uint8_t sign = std::signbit(sv) ? 8u : 0u;
+    const float a = std::fabs(sv);
+    uint8_t code = 0u;
+    if      (a <= 0.25f) code = 0u;
+    else if (a <  0.75f) code = 1u;
+    else if (a <= 1.25f) code = 2u;
+    else if (a <  1.75f) code = 3u;
+    else if (a <= 2.50f) code = 4u;
+    else if (a <  3.50f) code = 5u;
+    else if (a <= 5.00f) code = 6u;
+    else                 code = 7u;
+    return static_cast<uint8_t>(sign | code);
+}
+
+inline void quant_blk_mxfp4(const float* src, BlockMXFP4& blk) noexcept {
+    float amax = 0.0f;
+    for (uint32_t k = 0u; k < 32u; ++k) {
+        const float v = src[k];
+        if (std::isfinite(v)) {
+            const float a = std::fabs(v);
+            if (a > amax) amax = a;
+        }
+    }
+    if (amax == 0.0f) {
+        blk.e = 0u;
+        std::memset(blk.qs, 0, sizeof(blk.qs));
+        return;
+    }
+    int32_t e_int = static_cast<int32_t>(std::ceil(std::log2(static_cast<double>(amax) / 6.0))) + 127;
+    e_int = (e_int < 0) ? 0 : ((e_int > 254) ? 254 : e_int);
+    blk.e = static_cast<uint8_t>(e_int);
+    const int32_t inv_shift = 127 - e_int;
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const float v0 = std::isfinite(src[2u * j])      ? std::ldexp(src[2u * j],      inv_shift) : 0.0f;
+        const float v1 = std::isfinite(src[2u * j + 1u]) ? std::ldexp(src[2u * j + 1u], inv_shift) : 0.0f;
+        const uint8_t q0 = quant_e2m1_rnte(v0);
+        const uint8_t q1 = quant_e2m1_rnte(v1);
+        blk.qs[j] = static_cast<uint8_t>(q0 | (q1 << 4u));
+    }
+}
+
+inline void dequant_blk_mxfp4(const BlockMXFP4& blk, float* dst) noexcept {
+    if (blk.e == 255u) {
+        std::memset(dst, 0, 32u * sizeof(float));
+        return;
+    }
+    const float sc = ue8m0_to_f32(blk.e);
+    for (uint32_t j = 0u; j < 16u; ++j) {
+        const uint8_t by = blk.qs[j];
+        dst[2u * j]      = sc * kValuesMxfp4F32[by & 0x0Fu];
+        dst[2u * j + 1u] = sc * kValuesMxfp4F32[by >> 4u];
+    }
+}
 
 inline int clamp_int(int v, int lo, int hi) noexcept {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
@@ -689,6 +783,7 @@ inline bool qtype_info(int32_t qtype, uint32_t& block_elems, uint32_t& block_byt
         case NEXUS_QTYPE_IQ3_S:    block_elems = 256; block_bytes = 110; return true;
         case NEXUS_QTYPE_IQ2_S:    block_elems = 256; block_bytes = 82;  return true;
         case NEXUS_QTYPE_IQ4_XS:   block_elems = 256; block_bytes = 136; return true;
+        case NEXUS_QTYPE_MXFP4:    block_elems = 32;  block_bytes = 17;  return true;
         case NEXUS_QTYPE_NXQ4_H:   block_elems = 32;  block_bytes = 18;  return true;
         case NEXUS_QTYPE_NXQ2_H:   block_elems = 32;  block_bytes = 10;  return true;
         case NEXUS_QTYPE_NXQ2_E8:  block_elems = 32;  block_bytes = 10;  return true;
@@ -8943,6 +9038,7 @@ struct QuantGemmTls {
     AlignedScratch<int8_t> i8mm_k_b;
     AlignedScratch<float> i8mm_k_d;
     AlignedScratch<int16_t> i8mm_k_bs;
+    AlignedScratch<BlockQ8_K> q8k_blocks;
 };
 static QuantGemmTls& tls_quant_gemm() {
     thread_local QuantGemmTls s;
@@ -9300,6 +9396,9 @@ NEXUS_API int32_t nexus_quant_pack_f32(
             } else if (qtype == NEXUS_QTYPE_IQ2_S) {
                 auto* blks = reinterpret_cast<BlockIq2S*>(dst);
                 for (uint32_t b = 0u; b < nb; ++b) quant_blk_iq2_s(src + b * 256u, blks[b]);
+            } else if (qtype == NEXUS_QTYPE_MXFP4) {
+                auto* blks = reinterpret_cast<BlockMXFP4*>(dst);
+                for (uint32_t b = 0u; b < nb; ++b) quant_blk_mxfp4(src + b * 32u, blks[b]);
             } else {
                 auto* blks = reinterpret_cast<BlockIq4Xs*>(dst);
                 for (uint32_t b = 0u; b < nb; ++b) quant_blk_iq4_xs(src + b * 256u, blks[b]);
@@ -9406,6 +9505,9 @@ NEXUS_API int32_t nexus_quant_dequant_f32(
             } else if (qtype == NEXUS_QTYPE_IQ2_S) {
                 const auto* blks = reinterpret_cast<const BlockIq2S*>(src);
                 for (uint32_t b = 0u; b < nb; ++b) dequant_blk_iq2_s(blks[b], dst + b * 256u);
+            } else if (qtype == NEXUS_QTYPE_MXFP4) {
+                const auto* blks = reinterpret_cast<const BlockMXFP4*>(src);
+                for (uint32_t b = 0u; b < nb; ++b) dequant_blk_mxfp4(blks[b], dst + b * 32u);
             } else {
                 const auto* blks = reinterpret_cast<const BlockIq4Xs*>(src);
                 for (uint32_t b = 0u; b < nb; ++b) dequant_blk_iq4_xs(blks[b], dst + b * 256u);
@@ -9889,6 +9991,9 @@ NEXUS_API int32_t nexus_quant_gemm_f32(
     }
     if (qtype == NEXUS_QTYPE_NXQ2_E8) {
         return nexus_nxq2_e8_gemm_f32(w_q, rows, cols, x_f32, M, 0, nullptr, nullptr, y_f32);
+    }
+    if (qtype == NEXUS_QTYPE_MXFP4) {
+        return nexus_mxfp4_gemm_f32(w_q, rows, cols, x_f32, y_f32, M);
     }
     // Bounded <= 8 MiB per-panel scratch repack for unmodified raw Q4_0 ONLY when M >= 32
     // (at M <= 8, single-read tile_q4_0_4r_kmaj avoids 3x repack bandwidth penalty).
@@ -20340,6 +20445,585 @@ NEXUS_API int32_t nexus_sparse_ffn_prefill_q4_0_f32(
     if (out_active_neurons_or_null) *out_active_neurons_or_null = active_neurons;
     if (out_total_neurons_or_null) *out_total_neurons_or_null = total_neurons;
     return 0;
+}
+
+/* ============================================================================
+ * NEXUS v60.0 ABSOLUTE — Pre-Quantized Q8_K GEMM (Q4_K / Q6_K) & OCP MXFP4
+ * ============================================================================ */
+
+#if !defined(NEXUS_Q_AVX2) && !defined(NEXUS_Q_NEON)
+static void quantize_f32_to_q8k_blocks(
+    const float* x_f32,
+    uint32_t M,
+    uint32_t cols,
+    BlockQ8_K* out_blocks
+) noexcept {
+    const uint32_t nb = cols / 256u;
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    auto quant_rows = [x_f32, cols, nb, out_blocks](uint32_t m_beg, uint32_t m_end) noexcept {
+        for (uint32_t m = m_beg; m < m_end; ++m) {
+            const float* xr = x_f32 + static_cast<size_t>(m) * cols;
+            BlockQ8_K* dst_row = out_blocks + static_cast<size_t>(m) * nb;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                const float* src = xr + static_cast<size_t>(b) * 256u;
+                BlockQ8_K& blk = dst_row[b];
+                float amax = 0.0f;
+                for (uint32_t k = 0u; k < 256u; ++k) {
+                    const float a = std::fabs(src[k]);
+                    if (a > amax) amax = a;
+                }
+                const float d = amax / 127.0f;
+                const float inv_d = (d != 0.0f) ? (1.0f / d) : 0.0f;
+                blk.d = d;
+                for (int g = 0; g < 16; ++g) {
+                    int32_t s = 0;
+                    for (int l = 0; l < 16; ++l) {
+                        const int idx = g * 16 + l;
+                        const int8_t qv = static_cast<int8_t>(clamp_int(static_cast<int>(std::lrintf(src[idx] * inv_d)), -127, 127));
+                        blk.qs[idx] = qv;
+                        s += qv;
+                    }
+                    blk.bsums[g] = static_cast<int16_t>(s);
+                }
+            }
+        }
+    };
+    if (M >= 2u && static_cast<size_t>(M) * cols >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(M, 1u, quant_rows);
+    } else {
+        quant_rows(0u, M);
+    }
+}
+
+static inline float dot_q4_k_q8k_block_scalar(const BlockQ4_K& w, const BlockQ8_K& x) noexcept {
+    uint8_t sc[8], mn[8];
+    unpack_k4_scales_mins_fast(w.scales, sc, mn);
+    const float wd = fp16_to_f32(w.d);
+    const float wdm = fp16_to_f32(w.dmin);
+    int32_t isum = 0;
+    int32_t msum = 0;
+    for (int g = 0; g < 8; ++g) {
+        const uint8_t* qp = w.qs + (g >> 1) * 32;
+        const int shift = (g & 1) * 4;
+        const int8_t* xp = x.qs + g * 32;
+        int32_t gs = 0;
+        for (int k = 0; k < 32; ++k) {
+            gs += static_cast<int32_t>((qp[k] >> shift) & 0x0Fu) * static_cast<int32_t>(xp[k]);
+        }
+        isum += gs * static_cast<int32_t>(sc[g]);
+        msum += static_cast<int32_t>(mn[g]) * (static_cast<int32_t>(x.bsums[2 * g]) + static_cast<int32_t>(x.bsums[2 * g + 1]));
+    }
+    return x.d * (wd * static_cast<float>(isum) - wdm * static_cast<float>(msum));
+}
+
+static inline float dot_q6_k_q8k_block_scalar(const BlockQ6_K& w, const BlockQ8_K& x) noexcept {
+    const float wd = fp16_to_f32(w.d);
+    int32_t isum = 0;
+    for (int g = 0; g < 8; ++g) {
+        const int half = g >> 2;
+        const int sub = g & 3;
+        const uint8_t* ql = w.ql + half * 64 + ((sub & 1) ? 32 : 0);
+        const uint8_t* qh = w.qh + half * 32;
+        const int ql_sh = (sub >= 2) ? 4 : 0;
+        const int qh_sh = sub * 2;
+        const int8_t* xp = x.qs + g * 32;
+        int32_t s0 = 0, s1 = 0;
+        for (int l = 0; l < 16; ++l) {
+            const int32_t q0 = static_cast<int32_t>(((ql[l]      >> ql_sh) & 0x0Fu) | (((qh[l]      >> qh_sh) & 3u) << 4)) - 32;
+            const int32_t q1 = static_cast<int32_t>(((ql[l + 16] >> ql_sh) & 0x0Fu) | (((qh[l + 16] >> qh_sh) & 3u) << 4)) - 32;
+            s0 += q0 * static_cast<int32_t>(xp[l]);
+            s1 += q1 * static_cast<int32_t>(xp[l + 16]);
+        }
+        isum += static_cast<int32_t>(w.scales[2 * g]) * s0 + static_cast<int32_t>(w.scales[2 * g + 1]) * s1;
+    }
+    return (wd * x.d) * static_cast<float>(isum);
+}
+#endif
+
+static int32_t qk_gemm_q8k_impl(
+    int32_t qtype,
+    const uint8_t* w_q,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) {
+    if (!w_q || !x_f32 || !y_f32 || rows == 0u || cols == 0u || (cols % 256u) != 0u || M == 0u) {
+        return -1;
+    }
+    const uint32_t nb = cols / 256u;
+    const uint64_t row_bytes = static_cast<uint64_t>(nb) * ((qtype == NEXUS_QTYPE_Q4_K) ? BlockQ4_K::kBytes : BlockQ6_K::kBytes);
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    auto& tls_gk = tls_quant_gemm();
+
+#if defined(NEXUS_Q_AVX2)
+    constexpr uint32_t kMaxPanels = 32u;
+    const uint32_t m_tile = (M >= 32u) ? ((cols <= 8192u) ? 256u : 128u) : ((M >= 16u) ? 16u : 8u);
+    const uint32_t r_step = (M >= 32u) ? 16u : 4u;
+#if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS)
+    const bool use_avx512vnni = (nexus_isa_has_avx512_vnni() != 0);
+#else
+    const bool use_avx512vnni = false;
+#endif
+#if defined(NEXUS_ENABLE_AVXVNNI_KERNELS)
+    const bool use_avxvnni = (!use_avx512vnni && nexus_isa_has_avx_vnni() != 0);
+#else
+    const bool use_avxvnni = false;
+#endif
+    for (uint32_t mg = 0u; mg < M; mg += m_tile) {
+        const uint32_t mg_cnt = std::min<uint32_t>(m_tile, M - mg);
+        const uint32_t n_panels = (mg_cnt + 7u) / 8u;
+        uint32_t p_m0[kMaxPanels], p_mb[kMaxPanels], p_mpad[kMaxPanels];
+        size_t p_blk_off[kMaxPanels];
+        size_t total_blks = 0u;
+        for (uint32_t p = 0u; p < n_panels; ++p) {
+            p_m0[p] = mg + p * 8u;
+            p_mb[p] = std::min<uint32_t>(8u, mg_cnt - p * 8u);
+            p_mpad[p] = (p_mb[p] <= 1u) ? 1u : ((p_mb[p] == 2u) ? 2u : ((p_mb[p] <= 4u) ? 4u : 8u));
+            p_blk_off[p] = total_blks;
+            total_blks += static_cast<size_t>(nb) * p_mpad[p];
+        }
+        int8_t* qs_base = tls_gk.q8k_kmaj_qs.ensure(total_blks * 256u);
+        float* d_base = tls_gk.q8k_kmaj_d.ensure(total_blks);
+        int16_t* bs_base = tls_gk.q8k_kmaj_bs.ensure(total_blks * 16u);
+        if (!qs_base || !d_base || !bs_base) return -2;
+
+        ActQ8KKMaj xp[kMaxPanels];
+        for (uint32_t p = 0u; p < n_panels; ++p) {
+            xp[p].qs = qs_base + p_blk_off[p] * 256u;
+            xp[p].d = d_base + p_blk_off[p];
+            xp[p].bsum16 = bs_base + p_blk_off[p] * 16u;
+        }
+        if (M >= 32u && n_panels >= 2u && pool.num_threads() > 1) {
+            pool.parallel_for_steal_min(n_panels, 2u, 1u, [x_f32, cols, &p_m0, &p_mb, &p_mpad, &xp](uint32_t p_beg, uint32_t p_end) {
+                for (uint32_t p = p_beg; p < p_end; ++p) {
+                    quantize_act_rows_q8_k_kmaj(x_f32 + static_cast<size_t>(p_m0[p]) * cols, p_mb[p], p_mpad[p], cols, xp[p], true, false);
+                }
+            });
+        } else {
+            for (uint32_t p = 0u; p < n_panels; ++p) {
+                quantize_act_rows_q8_k_kmaj(x_f32 + static_cast<size_t>(p_m0[p]) * cols, p_mb[p], p_mpad[p], cols, xp[p], true, true);
+            }
+        }
+
+        auto run_rows = [w_q, row_bytes, nb, rows, qtype, n_panels, r_step, use_avx512vnni, use_avxvnni, &p_m0, &p_mb, &p_mpad, &xp, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+            for (uint32_t r0 = r_beg; r0 < r_end; r0 += r_step) {
+                const uint32_t r1 = std::min<uint32_t>(r_end, r0 + r_step);
+                for (uint32_t p = 0u; p < n_panels; ++p) {
+                    const uint32_t m0 = p_m0[p], mb = p_mb[p], m_pad = p_mpad[p];
+#if defined(NEXUS_ENABLE_AVX512VNNI_KERNELS)
+                    if (use_avx512vnni) {
+                        if (qtype == NEXUS_QTYPE_Q4_K) nexus::qisa::gemm_q4_k_kmaj_range_avx512vnni(w_q, row_bytes, nb, xp[p].qs, xp[p].d, xp[p].bsum16, m0, mb, m_pad, rows, y_f32, r0, r1);
+                        else nexus::qisa::gemm_q6_k_kmaj_range_avx512vnni(w_q, row_bytes, nb, xp[p].qs, xp[p].d, xp[p].bsum16, m0, mb, m_pad, rows, y_f32, r0, r1);
+                        continue;
+                    }
+#else
+                    (void)use_avx512vnni;
+#endif
+#if defined(NEXUS_ENABLE_AVXVNNI_KERNELS)
+                    if (use_avxvnni) {
+                        if (qtype == NEXUS_QTYPE_Q4_K) nexus::qisa::gemm_q4_k_kmaj_range_avxvnni(w_q, row_bytes, nb, xp[p].qs, xp[p].d, xp[p].bsum16, m0, mb, m_pad, rows, y_f32, r0, r1);
+                        else nexus::qisa::gemm_q6_k_kmaj_range_avxvnni(w_q, row_bytes, nb, xp[p].qs, xp[p].d, xp[p].bsum16, m0, mb, m_pad, rows, y_f32, r0, r1);
+                        continue;
+                    }
+#else
+                    (void)use_avxvnni;
+#endif
+                    uint32_t r = r0;
+                    if (qtype == NEXUS_QTYPE_Q4_K) {
+                        if (m_pad == 8u) {
+                            for (; r < r1; ++r) {
+                                const auto* rp = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                                float vals[8];
+                                tile_q4_k_kmaj_row_avx2<8>(rp, nb, xp[p], vals);
+                                for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+                            }
+                        } else {
+                            for (; r + 4u <= r1; r += 4u) {
+                                const BlockQ4_K* rp4[4] = {
+                                    reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + 0u) * row_bytes),
+                                    reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + 1u) * row_bytes),
+                                    reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + 2u) * row_bytes),
+                                    reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + 3u) * row_bytes)};
+                                if (m_pad == 1u) {
+                                    float out4[4];
+                                    tile_q4_k_4r_m1_kmaj_avx2(rp4, nb, xp[p], out4);
+                                    for (int i = 0; i < 4; ++i) y_f32[static_cast<size_t>(m0) * rows + r + i] = out4[i];
+                                } else if (m_pad == 2u) {
+                                    float t[4][2];
+                                    tile_q4_k_4r_kmaj_avx2<2>(rp4, nb, xp[p], t);
+                                    for (int i = 0; i < 4; ++i) for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = t[i][j];
+                                } else {
+                                    float t[4][4];
+                                    tile_q4_k_4r_kmaj_avx2<4>(rp4, nb, xp[p], t);
+                                    for (int i = 0; i < 4; ++i) for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = t[i][j];
+                                }
+                            }
+                            for (; r < r1; ++r) {
+                                const auto* rp = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                                float vals[8] = {};
+                                if (m_pad == 1u) tile_q4_k_kmaj_row_avx2<1>(rp, nb, xp[p], vals);
+                                else if (m_pad == 2u) tile_q4_k_kmaj_row_avx2<2>(rp, nb, xp[p], vals);
+                                else tile_q4_k_kmaj_row_avx2<4>(rp, nb, xp[p], vals);
+                                for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+                            }
+                        }
+                    } else {
+                        if (m_pad == 8u) {
+                            for (; r < r1; ++r) {
+                                const auto* rp = reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                                float vals[8];
+                                tile_q6_k_kmaj_row_avx2<8>(rp, nb, xp[p], vals);
+                                for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+                            }
+                        } else {
+                            for (; r + 4u <= r1; r += 4u) {
+                                const BlockQ6_K* rp4[4] = {
+                                    reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r + 0u) * row_bytes),
+                                    reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r + 1u) * row_bytes),
+                                    reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r + 2u) * row_bytes),
+                                    reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r + 3u) * row_bytes)};
+                                if (m_pad == 1u) {
+                                    float out4[4];
+                                    tile_q6_k_4r_m1_kmaj_avx2(rp4, nb, xp[p], out4);
+                                    for (int i = 0; i < 4; ++i) y_f32[static_cast<size_t>(m0) * rows + r + i] = out4[i];
+                                } else if (m_pad == 2u) {
+                                    float t[4][2];
+                                    tile_q6_k_4r_kmaj_avx2<2>(rp4, nb, xp[p], t);
+                                    for (int i = 0; i < 4; ++i) for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = t[i][j];
+                                } else {
+                                    float t[4][4];
+                                    tile_q6_k_4r_kmaj_avx2<4>(rp4, nb, xp[p], t);
+                                    for (int i = 0; i < 4; ++i) for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = t[i][j];
+                                }
+                            }
+                            for (; r < r1; ++r) {
+                                const auto* rp = reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                                float vals[8] = {};
+                                if (m_pad == 1u) tile_q6_k_kmaj_row_avx2<1>(rp, nb, xp[p], vals);
+                                else if (m_pad == 2u) tile_q6_k_kmaj_row_avx2<2>(rp, nb, xp[p], vals);
+                                else tile_q6_k_kmaj_row_avx2<4>(rp, nb, xp[p], vals);
+                                for (uint32_t j = 0u; j < mb; ++j) y_f32[static_cast<size_t>(m0 + j) * rows + r] = vals[j];
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        if (pool.num_threads() > 1 && rows >= 32u) {
+            pool.parallel_for_steal_min(rows, 32u, 4u, run_rows);
+        } else {
+            run_rows(0u, rows);
+        }
+    }
+    return 0;
+#elif defined(NEXUS_Q_NEON)
+    const size_t total_blks = static_cast<size_t>(M) * nb;
+    ActQ8KSoA x_q8k;
+    x_q8k.qs = tls_gk.q8k_qs.ensure(total_blks * 256u);
+    x_q8k.d = tls_gk.q8k_d.ensure(total_blks);
+    x_q8k.bsum16 = tls_gk.q8k_bs.ensure(total_blks * 16u);
+    if (!x_q8k.qs || !x_q8k.d || !x_q8k.bsum16) return -2;
+    quantize_act_rows_q8_k_soa(x_f32, M, cols, x_q8k, true);
+
+    auto run_neon = [w_q, row_bytes, nb, M, rows, qtype, x_q8k, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+        uint32_t x_rows[8];
+        float vals[4 * 8];
+        uint32_t r = r_beg;
+        while (r < r_end) {
+            int nr = static_cast<int>(std::min<uint32_t>(4u, r_end - r));
+            if (nr >= 4) nr = 4;
+            else if (nr >= 2) nr = 2;
+            else nr = 1;
+            if (qtype == NEXUS_QTYPE_Q4_K) {
+                const BlockQ4_K* rp[4];
+                for (int i = 0; i < nr; ++i) rp[i] = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r + i) * row_bytes);
+                for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                    const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+                    for (uint32_t j = 0u; j < mb; ++j) x_rows[j] = m0 + j;
+                    run_q4_k_rows(rp, nr, nb, x_q8k, x_rows, mb, vals);
+                    for (int i = 0; i < nr; ++i)
+                        for (uint32_t j = 0u; j < mb; ++j)
+                            y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = vals[i * 8 + j];
+                }
+            } else {
+                const BlockQ6_K* rp[4];
+                for (int i = 0; i < nr; ++i) rp[i] = reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r + i) * row_bytes);
+                for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+                    const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+                    for (uint32_t j = 0u; j < mb; ++j) x_rows[j] = m0 + j;
+                    run_q6_k_rows(rp, nr, nb, x_q8k, x_rows, mb, vals);
+                    for (int i = 0; i < nr; ++i)
+                        for (uint32_t j = 0u; j < mb; ++j)
+                            y_f32[static_cast<size_t>(m0 + j) * rows + r + i] = vals[i * 8 + j];
+                }
+            }
+            r += static_cast<uint32_t>(nr);
+        }
+    };
+    if (pool.num_threads() > 1 && rows >= 32u) {
+        pool.parallel_for_steal_min(rows, 32u, 4u, run_neon);
+    } else {
+        run_neon(0u, rows);
+    }
+    return 0;
+#else
+    const size_t total_blks = static_cast<size_t>(M) * nb;
+    BlockQ8_K* x_q8k = tls_gk.q8k_blocks.ensure(total_blks);
+    if (!x_q8k) return -2;
+    quantize_f32_to_q8k_blocks(x_f32, M, cols, x_q8k);
+    auto run_scalar = [w_q, row_bytes, nb, M, rows, qtype, x_q8k, y_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            if (qtype == NEXUS_QTYPE_Q4_K) {
+                const auto* wrow = reinterpret_cast<const BlockQ4_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const BlockQ8_K* xrow = x_q8k + static_cast<size_t>(m) * nb;
+                    float acc = 0.0f;
+                    for (uint32_t b = 0u; b < nb; ++b) acc += dot_q4_k_q8k_block_scalar(wrow[b], xrow[b]);
+                    y_f32[static_cast<size_t>(m) * rows + r] = acc;
+                }
+            } else {
+                const auto* wrow = reinterpret_cast<const BlockQ6_K*>(w_q + static_cast<size_t>(r) * row_bytes);
+                for (uint32_t m = 0u; m < M; ++m) {
+                    const BlockQ8_K* xrow = x_q8k + static_cast<size_t>(m) * nb;
+                    float acc = 0.0f;
+                    for (uint32_t b = 0u; b < nb; ++b) acc += dot_q6_k_q8k_block_scalar(wrow[b], xrow[b]);
+                    y_f32[static_cast<size_t>(m) * rows + r] = acc;
+                }
+            }
+        }
+    };
+    if (pool.num_threads() > 1 && rows >= 32u) {
+        pool.parallel_for_steal_min(rows, 32u, 4u, run_scalar);
+    } else {
+        run_scalar(0u, rows);
+    }
+    return 0;
+#endif
+}
+
+NEXUS_API int32_t nexus_q4_k_gemm_q8k_f32(
+    const uint8_t* w_q4_k,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) {
+    return qk_gemm_q8k_impl(NEXUS_QTYPE_Q4_K, w_q4_k, rows, cols, x_f32, y_f32, M);
+}
+
+NEXUS_API int32_t nexus_q6_k_gemm_q8k_f32(
+    const uint8_t* w_q6_k,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) {
+    return qk_gemm_q8k_impl(NEXUS_QTYPE_Q6_K, w_q6_k, rows, cols, x_f32, y_f32, M);
+}
+
+NEXUS_API int32_t nexus_mxfp4_pack(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_mxfp4
+) {
+    if (!w_f32 || !out_mxfp4 || rows == 0u || cols == 0u || (cols % 32u) != 0u) return -1;
+    const uint32_t nb = cols / 32u;
+    const size_t row_bytes = static_cast<size_t>(nb) * BlockMXFP4::kBytes;
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    auto pack_rows = [w_f32, cols, nb, row_bytes, out_mxfp4](uint32_t r_beg, uint32_t r_end) noexcept {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const float* src = w_f32 + static_cast<size_t>(r) * cols;
+            auto* dst = reinterpret_cast<BlockMXFP4*>(out_mxfp4 + static_cast<size_t>(r) * row_bytes);
+            for (uint32_t b = 0u; b < nb; ++b) {
+                quant_blk_mxfp4(src + static_cast<size_t>(b) * 32u, dst[b]);
+            }
+        }
+    };
+    if (pool.num_threads() > 1 && rows >= 32u && static_cast<size_t>(rows) * cols >= 65536u) {
+        pool.parallel_for_min(rows, 8u, pack_rows);
+    } else {
+        pack_rows(0u, rows);
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_mxfp4_dequant_f32(
+    const uint8_t* w_mxfp4,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32
+) {
+    if (!w_mxfp4 || !out_f32 || rows == 0u || cols == 0u || (cols % 32u) != 0u) return -1;
+    const uint32_t nb = cols / 32u;
+    const size_t row_bytes = static_cast<size_t>(nb) * BlockMXFP4::kBytes;
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    auto deq_rows = [w_mxfp4, cols, nb, row_bytes, out_f32](uint32_t r_beg, uint32_t r_end) noexcept {
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* src = reinterpret_cast<const BlockMXFP4*>(w_mxfp4 + static_cast<size_t>(r) * row_bytes);
+            float* dst = out_f32 + static_cast<size_t>(r) * cols;
+            for (uint32_t b = 0u; b < nb; ++b) {
+                dequant_blk_mxfp4(src[b], dst + static_cast<size_t>(b) * 32u);
+            }
+        }
+    };
+    if (pool.num_threads() > 1 && rows >= 32u && static_cast<size_t>(rows) * cols >= 65536u) {
+        pool.parallel_for_min(rows, 8u, deq_rows);
+    } else {
+        deq_rows(0u, rows);
+    }
+    return 0;
+}
+
+static int32_t mxfp4_gemm_f32_impl(
+    const uint8_t* w_mxfp4,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) {
+    if (!w_mxfp4 || !x_f32 || !y_f32 || rows == 0u || cols == 0u || (cols % 32u) != 0u || M == 0u) return -1;
+    const uint32_t nb = cols / 32u;
+    const size_t row_bytes = static_cast<size_t>(nb) * BlockMXFP4::kBytes;
+    auto& pool = nexus::io::nexus_global_spin_pool();
+
+    auto run_rows = [w_mxfp4, cols, nb, row_bytes, rows, x_f32, y_f32, M](uint32_t r_beg, uint32_t r_end) noexcept {
+#if defined(NEXUS_Q_AVX2)
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        const __m256i vlut = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kValuesMxfp4Int2)));
+        for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+            const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+            for (uint32_t r = r_beg; r < r_end; ++r) {
+                const auto* wrow = reinterpret_cast<const BlockMXFP4*>(w_mxfp4 + static_cast<size_t>(r) * row_bytes);
+                __m256 acc[8];
+                for (uint32_t j = 0u; j < mb; ++j) acc[j] = _mm256_setzero_ps();
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const BlockMXFP4& blk = wrow[b];
+                    if (blk.e == 255u) continue;
+                    const __m256 vsc = _mm256_set1_ps(ue8m0_to_f32(blk.e) * 0.5f);
+                    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs));
+                    const __m128i lo = _mm_and_si128(raw, m0f);
+                    const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+                    const __m128i idx0 = _mm_unpacklo_epi8(lo, hi);
+                    const __m128i idx1 = _mm_unpackhi_epi8(lo, hi);
+                    const __m256i wi = _mm256_shuffle_epi8(vlut, _mm256_inserti128_si256(_mm256_castsi128_si256(idx0), idx1, 1));
+                    const __m128i wlo16 = _mm256_castsi256_si128(wi);
+                    const __m128i whi16 = _mm256_extracti128_si256(wi, 1);
+                    const __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(wlo16));
+                    const __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(wlo16, 8)));
+                    const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(whi16));
+                    const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(whi16, 8)));
+                    const uint32_t col_off = b * 32u;
+                    for (uint32_t j = 0u; j < mb; ++j) {
+                        const float* xp = x_f32 + static_cast<size_t>(m0 + j) * cols + col_off;
+                        __m256 bs = _mm256_mul_ps(w0, _mm256_loadu_ps(xp + 0));
+                        bs = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xp + 8), bs);
+                        bs = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xp + 16), bs);
+                        bs = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xp + 24), bs);
+                        acc[j] = _mm256_fmadd_ps(vsc, bs, acc[j]);
+                    }
+                }
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    y_f32[static_cast<size_t>(m0 + j) * rows + r] = hsum256_ps(acc[j]);
+                }
+            }
+        }
+#elif defined(NEXUS_Q_NEON)
+        const uint8x16_t m0f = vdupq_n_u8(0x0F);
+        const int8x16_t vlut = vld1q_s8(kValuesMxfp4Int2);
+        for (uint32_t m0 = 0u; m0 < M; m0 += 8u) {
+            const uint32_t mb = std::min<uint32_t>(8u, M - m0);
+            for (uint32_t r = r_beg; r < r_end; ++r) {
+                const auto* wrow = reinterpret_cast<const BlockMXFP4*>(w_mxfp4 + static_cast<size_t>(r) * row_bytes);
+                float32x4_t acc[8];
+                for (uint32_t j = 0u; j < mb; ++j) acc[j] = vdupq_n_f32(0.0f);
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const BlockMXFP4& blk = wrow[b];
+                    if (blk.e == 255u) continue;
+                    const float32x4_t vsc = vdupq_n_f32(ue8m0_to_f32(blk.e) * 0.5f);
+                    const uint8x16_t raw = vld1q_u8(blk.qs);
+                    const uint8x16_t lo = vandq_u8(raw, m0f);
+                    const uint8x16_t hi = vshrq_n_u8(raw, 4);
+                    const uint8x16x2_t zp = vzipq_u8(lo, hi);
+                    const int8x16_t wi0 = vqtbl1q_s8(vlut, zp.val[0]);
+                    const int8x16_t wi1 = vqtbl1q_s8(vlut, zp.val[1]);
+                    const int16x8_t s00 = vmovl_s8(vget_low_s8(wi0));
+                    const int16x8_t s01 = vmovl_s8(vget_high_s8(wi0));
+                    const int16x8_t s10 = vmovl_s8(vget_low_s8(wi1));
+                    const int16x8_t s11 = vmovl_s8(vget_high_s8(wi1));
+                    const float32x4_t w0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s00)));
+                    const float32x4_t w1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s00)));
+                    const float32x4_t w2 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s01)));
+                    const float32x4_t w3 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s01)));
+                    const float32x4_t w4 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s10)));
+                    const float32x4_t w5 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s10)));
+                    const float32x4_t w6 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s11)));
+                    const float32x4_t w7 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s11)));
+                    const uint32_t col_off = b * 32u;
+                    for (uint32_t j = 0u; j < mb; ++j) {
+                        const float* xp = x_f32 + static_cast<size_t>(m0 + j) * cols + col_off;
+                        float32x4_t bs = vmulq_f32(w0, vld1q_f32(xp + 0));
+                        bs = vfmaq_f32(bs, w1, vld1q_f32(xp + 4));
+                        bs = vfmaq_f32(bs, w2, vld1q_f32(xp + 8));
+                        bs = vfmaq_f32(bs, w3, vld1q_f32(xp + 12));
+                        bs = vfmaq_f32(bs, w4, vld1q_f32(xp + 16));
+                        bs = vfmaq_f32(bs, w5, vld1q_f32(xp + 20));
+                        bs = vfmaq_f32(bs, w6, vld1q_f32(xp + 24));
+                        bs = vfmaq_f32(bs, w7, vld1q_f32(xp + 28));
+                        acc[j] = vfmaq_f32(acc[j], vsc, bs);
+                    }
+                }
+                for (uint32_t j = 0u; j < mb; ++j) {
+                    y_f32[static_cast<size_t>(m0 + j) * rows + r] = vaddvq_f32(acc[j]);
+                }
+            }
+        }
+#else
+        for (uint32_t r = r_beg; r < r_end; ++r) {
+            const auto* wrow = reinterpret_cast<const BlockMXFP4*>(w_mxfp4 + static_cast<size_t>(r) * row_bytes);
+            for (uint32_t m = 0u; m < M; ++m) {
+                const float* xr = x_f32 + static_cast<size_t>(m) * cols;
+                float acc = 0.0f;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const BlockMXFP4& blk = wrow[b];
+                    if (blk.e == 255u) continue;
+                    const float sc = ue8m0_to_f32(blk.e) * 0.5f;
+                    const float* xp = xr + static_cast<size_t>(b) * 32u;
+                    float bs = 0.0f;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint8_t by = blk.qs[j];
+                        bs += static_cast<float>(kValuesMxfp4Int2[by & 0x0Fu]) * xp[2u * j] +
+                              static_cast<float>(kValuesMxfp4Int2[by >> 4u])   * xp[2u * j + 1u];
+                    }
+                    acc += sc * bs;
+                }
+                y_f32[static_cast<size_t>(m) * rows + r] = acc;
+            }
+        }
+#endif
+    };
+    if (pool.num_threads() > 1 && rows >= 32u && static_cast<size_t>(M) * rows * nb >= 2048u) {
+        pool.parallel_for_steal_min(rows, 32u, 4u, run_rows);
+    } else {
+        run_rows(0u, rows);
+    }
+    return 0;
+}
+
+NEXUS_API int32_t nexus_mxfp4_gemm_f32(
+    const uint8_t* w_mxfp4,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M
+) {
+    return mxfp4_gemm_f32_impl(w_mxfp4, rows, cols, x_f32, y_f32, M);
 }
 
 }  // extern "C"

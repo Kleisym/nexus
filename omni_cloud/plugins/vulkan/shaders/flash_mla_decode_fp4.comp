@@ -1,0 +1,158 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint n_heads;
+    uint d_latent;
+    uint d_rope;
+    uint page_size;
+    uint max_blocks_per_seq;
+    uint slab_stride_bytes;
+    float scale;
+    uint flags;
+} pc;
+
+// Paged OCP MXFP4 (E2M1 + UE8M0, 17 B / 32) absorbed MLA latent attention with online softmax.
+// flags: bit0=has_block_table, bit1=has_seq_lens, bit2=has_tree_mask, bit3=io_bf16.
+// Requires d_latent % 32 == 0 and d_latent <= 1024.
+layout(std430, binding = 0) readonly buffer QNope      { float q_nope[]; };
+layout(std430, binding = 1) readonly buffer QPe        { float q_pe[]; };
+layout(std430, binding = 2) readonly buffer SlabFp4    { uint slab_u32[]; };
+layout(std430, binding = 3) readonly buffer KPe        { float k_pe[]; };
+layout(std430, binding = 4) readonly buffer BlockTable { uint block_table[]; };
+layout(std430, binding = 5) readonly buffer SeqLens    { uint seq_lens[]; };
+layout(std430, binding = 6) readonly buffer TreeMask   { uint tree_mask[]; };
+layout(std430, binding = 7) writeonly buffer Out       { float out_vals[]; };
+
+shared float s_red[64];
+
+const float kE2m1[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+float safe_exp_neg(float d) {
+    return (d < -88.0) ? 0.0 : exp(min(d, 0.0));
+}
+
+uint read_byte(uint byte_off) {
+    uint w = slab_u32[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float ue8m0_to_f32(uint e) {
+    if (e == 0xFFu) return 0.0;
+    uint bits = (e == 0u) ? 0x00400000u : (e << 23u);
+    return uintBitsToFloat(bits);
+}
+
+float load_mxfp4(uint row_byte_base, uint d) {
+    uint blk = d >> 5u;
+    uint e = d & 31u;
+    uint bp = row_byte_base + blk * 17u;
+    float sc = ue8m0_to_f32(read_byte(bp));
+    uint qb = read_byte(bp + 1u + (e >> 1u));
+    uint nib = ((e & 1u) != 0u) ? (qb >> 4u) : (qb & 0x0Fu);
+    return sc * kE2m1[nib];
+}
+
+float round_bf16(float v) {
+    uint u = floatBitsToUint(v);
+    uint r = (u + 0x7FFFu + ((u >> 16u) & 1u)) & 0xFFFF0000u;
+    return uintBitsToFloat(r);
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || m >= pc.M || pc.page_size == 0u ||
+        pc.d_latent == 0u || pc.d_latent > 1024u || (pc.d_latent & 31u) != 0u) {
+        return;
+    }
+
+    uint n_blk = pc.d_latent >> 5u;
+    uint min_stride = n_blk * 17u;
+    uint stride = (pc.slab_stride_bytes == 0u) ? min_stride : pc.slab_stride_bytes;
+    if (stride < min_stride) return;
+
+    bool has_bt = (pc.flags & 1u) != 0u;
+    bool has_sl = (pc.flags & 2u) != 0u;
+    bool has_tm = (pc.flags & 4u) != 0u;
+    bool io_bf16 = (pc.flags & 8u) != 0u;
+    float eff_scale = (pc.scale != 0.0) ? pc.scale : inversesqrt(float(pc.d_latent + pc.d_rope));
+
+    uint q_base = (m * pc.n_heads + h) * pc.d_latent;
+    uint qp_base = (m * pc.n_heads + h) * pc.d_rope;
+    uint seq_len = has_sl ? seq_lens[m] : (m + 1u);
+    uint mask = has_tm ? tree_mask[m] : 0u;
+    uint mask_base = (seq_len > pc.M) ? (seq_len - pc.M) : 0u;
+
+    float m_cur = -3.402823466e+38;
+    float l_cur = 0.0;
+    bool first = true;
+    float acc[16];
+    for (uint k = 0u; k < 16u; ++k) acc[k] = 0.0;
+
+    for (uint t = 0u; t < seq_len; ++t) {
+        if (has_tm && t >= mask_base) {
+            uint bit = t - mask_base;
+            if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+        }
+        uint lp = t / pc.page_size;
+        uint off = t - lp * pc.page_size;
+        if (has_bt && lp >= pc.max_blocks_per_seq) continue;
+        uint pp = has_bt ? block_table[m * pc.max_blocks_per_seq + lp] : lp;
+        uint slot = pp * pc.page_size + off;
+        uint row_byte_base = slot * stride;
+
+        float dot = 0.0;
+        for (uint d = tid; d < pc.d_latent; d += 64u) {
+            dot += q_nope[q_base + d] * load_mxfp4(row_byte_base, d);
+        }
+        if (pc.d_rope > 0u) {
+            uint kp_base = slot * pc.d_rope;
+            for (uint d = tid; d < pc.d_rope; d += 64u) {
+                dot += q_pe[qp_base + d] * k_pe[kp_base + d];
+            }
+        }
+        s_red[tid] = dot;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float sc = s_red[0] * eff_scale;
+        float alpha = 0.0;
+        float p = 1.0;
+        if (first) {
+            m_cur = sc;
+            l_cur = 1.0;
+            first = false;
+        } else {
+            float new_m = max(m_cur, sc);
+            alpha = safe_exp_neg(m_cur - new_m);
+            p = safe_exp_neg(sc - new_m);
+            l_cur = l_cur * alpha + p;
+            m_cur = new_m;
+        }
+        for (uint k = 0u; k < 16u; ++k) {
+            uint d = tid + k * 64u;
+            if (d < pc.d_latent) {
+                acc[k] = acc[k] * alpha + p * load_mxfp4(row_byte_base, d);
+            }
+        }
+        barrier();
+    }
+
+    float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+    for (uint k = 0u; k < 16u; ++k) {
+        uint d = tid + k * 64u;
+        if (d < pc.d_latent) {
+            float ov = acc[k] * inv_l;
+            if (io_bf16) ov = round_bf16(ov);
+            out_vals[q_base + d] = ov;
+        }
+    }
+}

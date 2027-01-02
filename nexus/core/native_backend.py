@@ -1,7 +1,7 @@
-"""NEXUS v59.0 FRONTIER — Direct C++20 Native Streaming Chat Backend.
+"""NEXUS v60.0 ABSOLUTE — Direct C++20 Native Streaming Chat Backend.
 
 Wraps `NativeStreamingRuntime` + `NativeTokenizer` + optional `NativeVisionMmproj`
-+ optional GPU V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV6C` .. `C`) behind
++ optional GPU V7/V6/V5/V4/V3/V2/V1 hooks (`NexusStreamGpuHooksV7C` .. `C`) behind
 an async, thread-safe interface matching `nexus.api.server` (`generate_chat`,
 `generate_stream`, `embed`, `rerank`, `stats`, `close`).
 
@@ -55,12 +55,14 @@ from ..native_ffi import (
     _stream_gpu_stats_v6_to_dict,
     _stream_gpu_stats_v7_to_dict,
     _stream_gpu_stats_v8_to_dict,
+    _stream_gpu_stats_v9_to_dict,
     cloud_available,
     load_cloud_lib,
     load_core_lib,
     make_stream_gpu_hooks_v4,
     make_stream_gpu_hooks_v5,
     make_stream_gpu_hooks_v6,
+    make_stream_gpu_hooks_v7,
     streaming_runtime_extract_embedding_f32,
 )
 from .tool_parser import (
@@ -636,6 +638,7 @@ class NativeStreamingBackend:
         self._last_ttft_ms: float = 0.0
         self._last_tok_per_s: float = 0.0
 
+        self._gpu_v7_attached: bool = False
         self._gpu_v6_attached: bool = False
         self._gpu_v5_attached: bool = False
         self._gpu_v4_attached: bool = False
@@ -643,6 +646,13 @@ class NativeStreamingBackend:
         self._gpu_v2_attached: bool = False
         self._gpu_v1_attached: bool = False
         self._gpu_hook_tier: str = "cpu"
+        self._lora_adapters: list[dict[str, Any]] = []
+        self._tree_spec_config: dict[str, Any] = {
+            "enabled": False,
+            "max_k": 6,
+            "max_nodes": 32,
+            "min_prob": 0.25,
+        }
         self._uma_zero_copy: bool = False
         self._gpu_flags: int = 0
         self._min_gpu_m: int = 1
@@ -859,6 +869,45 @@ class NativeStreamingBackend:
         cloud: Optional[NexusCloudHandle] = None
         try:
             cloud = NexusCloudHandle(endpoints=endpoint)
+            if (
+                hasattr(cloud, "fill_stream_gpu_hooks_v3")
+                and getattr(self._rt, "_fn_attach_gpu_v7", None) is not None
+                and getattr(cloud, "has_gpu_v7", False)
+            ):
+                try:
+                    hooks_v3 = cloud.fill_stream_gpu_hooks_v3(vram_budget_bytes, stream_vram_cap_bytes)
+                    hooks_v4 = make_stream_gpu_hooks_v4(cloud)
+                    hooks_v5 = make_stream_gpu_hooks_v5(cloud)
+                    hooks_v6 = make_stream_gpu_hooks_v6(cloud)
+                    hooks_v7 = make_stream_gpu_hooks_v7(cloud)
+                    if hooks_v3 is not None and hooks_v7 is not None:
+                        self._rt.attach_gpu_v7(
+                            hooks_v3.v2.base,
+                            hooks_v3.v2,
+                            hooks_v3,
+                            hooks_v4,
+                            hooks_v5,
+                            hooks_v6,
+                            hooks_v7,
+                            cloud_owner=cloud,
+                        )
+                        self._cloud = cloud
+                        self._gpu_v7_attached = True
+                        self._gpu_v6_attached = False
+                        self._gpu_v5_attached = False
+                        self._gpu_v4_attached = False
+                        self._gpu_v3_attached = False
+                        self._gpu_v2_attached = False
+                        self._gpu_v1_attached = False
+                        self._gpu_hook_tier = "v7"
+                        self._gpu_flags = int(hooks_v3.v2.flags)
+                        self._uma_zero_copy = bool(
+                            self._gpu_flags & NEXUS_STREAM_GPU_FLAG_ZERO_COPY_HOST_PTR
+                        )
+                        self._min_gpu_m = max(1, int(hooks_v3.v2.min_gpu_m))
+                        return
+                except Exception:
+                    pass
             if (
                 hasattr(cloud, "fill_stream_gpu_hooks_v3")
                 and getattr(self._rt, "_fn_attach_gpu_v6", None) is not None
@@ -2508,6 +2557,115 @@ class NativeStreamingBackend:
                     v7_base = _stream_gpu_stats_v7_to_dict(None)
             return _stream_gpu_stats_v8_to_dict(None, v7_base=v7_base)
 
+    def gpu_stats_v9(self) -> dict[str, Any]:
+        """Read v60.0 ABSOLUTE GPU V9 telemetry with graceful fallback to V8 counters."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return _stream_gpu_stats_v9_to_dict(None)
+            if callable(getattr(self._rt, "gpu_stats_v9", None)):
+                try:
+                    return self._rt.gpu_stats_v9()
+                except Exception:
+                    pass
+            v8_base: dict[str, Any] = _stream_gpu_stats_v8_to_dict(None)
+            if callable(getattr(self._rt, "get_gpu_stats_v8", None)):
+                try:
+                    v8_base = self._rt.get_gpu_stats_v8()
+                except Exception:
+                    v8_base = _stream_gpu_stats_v8_to_dict(None)
+            return _stream_gpu_stats_v9_to_dict(None, v8_base=v8_base)
+
+    def attach_lora(
+        self,
+        layer_idx: int,
+        rank: int,
+        scale: float,
+        a_f32: Any,
+        b_f32: Any,
+    ) -> dict[str, Any]:
+        """Hot-attach a rank 1..64 LoRA adapter on `layer_idx`."""
+        with self._thread_lock:
+            if self._closed or self._rt is None:
+                return {"ok": False, "native_attached": False, "reason": "backend_closed"}
+            ok = False
+            if callable(getattr(self._rt, "attach_lora", None)):
+                try:
+                    ok = bool(self._rt.attach_lora(layer_idx, rank, scale, a_f32, b_f32))
+                except Exception as exc:
+                    return {"ok": False, "native_attached": False, "error": str(exc)}
+            rec = {
+                "layer_idx": int(layer_idx),
+                "rank": int(rank),
+                "scale": float(scale),
+                "native_attached": ok,
+            }
+            if ok:
+                self._lora_adapters.append(rec)
+            return {"ok": ok, **rec, "adapters_loaded": len(self._lora_adapters)}
+
+    def detach_lora(self) -> dict[str, Any]:
+        """Detach all active LoRA adapters."""
+        with self._thread_lock:
+            ok = False
+            if not self._closed and self._rt is not None and callable(getattr(self._rt, "detach_lora", None)):
+                try:
+                    ok = bool(self._rt.detach_lora())
+                except Exception:
+                    ok = False
+            removed = len(self._lora_adapters)
+            self._lora_adapters.clear()
+            return {"ok": True, "native_detached": ok, "adapters_removed": removed}
+
+    def checkpoint_prefix(self, path: str | os.PathLike[str], token_count: int = 0) -> bool:
+        """Persist an atomic NXSS0001 prefix checkpoint via the native V7 runtime export."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "checkpoint_prefix", None)):
+                return False
+            try:
+                return bool(self._rt.checkpoint_prefix(path, token_count))
+            except Exception:
+                return False
+
+    def resume_prefix(self, path: str | os.PathLike[str]) -> Optional[int]:
+        """Resume an atomic NXSS0001 prefix checkpoint and return restored token count."""
+        with self._thread_lock:
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "resume_prefix", None)):
+                return None
+            try:
+                return self._rt.resume_prefix(path)
+            except Exception:
+                return None
+
+    def set_tree_spec_config(
+        self,
+        enabled: bool,
+        *,
+        max_k: int = 6,
+        max_nodes: int = 32,
+        min_prob: float = 0.25,
+    ) -> bool:
+        """Configure adaptive tree-speculative verification (MTP K=2..6)."""
+        with self._thread_lock:
+            self._tree_spec_config = {
+                "enabled": bool(enabled),
+                "max_k": max(1, int(max_k)),
+                "max_nodes": max(1, int(max_nodes)),
+                "min_prob": float(min_prob),
+            }
+            if self._closed or self._rt is None or not callable(getattr(self._rt, "set_tree_spec_config", None)):
+                return False
+            try:
+                return bool(
+                    self._rt.set_tree_spec_config(
+                        bool(enabled),
+                        int(self._tree_spec_config["max_k"]),
+                        int(self._tree_spec_config["max_nodes"]),
+                        float(self._tree_spec_config["min_prob"]),
+                    )
+                )
+            except Exception:
+                return False
+
     def stats(self) -> dict[str, Any]:
         with self._thread_lock:
             rt_stats: dict[str, Any] = {}
@@ -2518,6 +2676,7 @@ class NativeStreamingBackend:
             gpu_v6: dict[str, Any] = _stream_gpu_stats_v6_to_dict(None, v5_base=gpu_v5)
             gpu_v7: dict[str, Any] = _stream_gpu_stats_v7_to_dict(None, v6_base=gpu_v6)
             gpu_v8: dict[str, Any] = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
+            gpu_v9: dict[str, Any] = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
             if not self._closed and self._rt is not None:
                 try:
                     rt_stats = self._rt.get_stats()
@@ -2569,7 +2728,20 @@ class NativeStreamingBackend:
                         gpu_v8 = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
                 else:
                     gpu_v8 = _stream_gpu_stats_v8_to_dict(None, v7_base=gpu_v7)
-                if self._gpu_v3_attached or self._gpu_v4_attached or self._gpu_v5_attached or self._gpu_v6_attached:
+                if callable(getattr(self._rt, "gpu_stats_v9", None)):
+                    try:
+                        gpu_v9 = self._rt.gpu_stats_v9()
+                    except Exception:
+                        gpu_v9 = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
+                else:
+                    gpu_v9 = _stream_gpu_stats_v9_to_dict(None, v8_base=gpu_v8)
+                if (
+                    self._gpu_v3_attached
+                    or self._gpu_v4_attached
+                    or self._gpu_v5_attached
+                    or self._gpu_v6_attached
+                    or self._gpu_v7_attached
+                ):
                     gpu_v2 = {k: int(gpu_v3.get(k, 0)) for k in gpu_v2}
 
             dm_stats = self._doc_memory.stats()
@@ -2585,7 +2757,7 @@ class NativeStreamingBackend:
             )
 
             resident_graph = {
-                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5", "v6"),
+                "enabled": self._gpu_hook_tier in ("v3", "v4", "v5", "v6", "v7"),
                 "layers": int(gpu_v3.get("resident_graph_layers", 0)),
                 "calls": int(gpu_v3.get("resident_graph_calls", 0)),
                 "syncs_saved": int(gpu_v3.get("resident_syncs_saved", 0)),
@@ -2645,6 +2817,7 @@ class NativeStreamingBackend:
                     "native_format": self._native_format,
                     "format_from_cache": bool(self._format_from_cache),
                     "gpu_hook_tier": self._gpu_hook_tier,
+                    "gpu_v7_attached": bool(self._gpu_v7_attached),
                     "gpu_v6_attached": bool(self._gpu_v6_attached),
                     "gpu_v5_attached": bool(self._gpu_v5_attached),
                     "gpu_v4_attached": bool(self._gpu_v4_attached),
@@ -2677,6 +2850,23 @@ class NativeStreamingBackend:
                     "gpu_stats_v6": dict(gpu_v6),
                     "gpu_stats_v7": dict(gpu_v7),
                     "gpu_stats_v8": dict(gpu_v8),
+                    "gpu_stats_v9": dict(gpu_v9),
+                    "q8k_prefill_calls": int(gpu_v9.get("q8k_prefill_calls", 0)),
+                    "mxfp4_gemm_calls": int(gpu_v9.get("mxfp4_gemm_calls", 0)),
+                    "deltanet_wy_calls": int(gpu_v9.get("deltanet_wy_calls", 0)),
+                    "tree_spec_waves": int(gpu_v9.get("tree_spec_waves", 0)),
+                    "tree_spec_accepted_tokens": int(gpu_v9.get("tree_spec_accepted_tokens", 0)),
+                    "lora_adapters_loaded": max(
+                        int(gpu_v9.get("lora_adapters_loaded", 0)),
+                        len(self._lora_adapters),
+                    ),
+                    "lora_apply_calls": int(gpu_v9.get("lora_apply_calls", 0)),
+                    "prefix_checkpoints_saved": int(gpu_v9.get("prefix_checkpoints_saved", 0)),
+                    "prefix_checkpoints_resumed": int(gpu_v9.get("prefix_checkpoints_resumed", 0)),
+                    "mtp_dynamic_k_avg_x100": int(gpu_v9.get("mtp_dynamic_k_avg_x100", 0)),
+                    "opencl_prefill_v2_calls": int(gpu_v9.get("opencl_prefill_v2_calls", 0)),
+                    "self_draft_pauses": int(gpu_v9.get("self_draft_pauses", 0)),
+                    "tree_spec_config": dict(self._tree_spec_config),
                     "mla_kv_mode": int(gpu_v8.get("mla_kv_mode", 0)),
                     "mla_kv_bytes_allocated": int(gpu_v8.get("mla_kv_bytes_allocated", 0)),
                     "mla_kv_bytes_saved_vs_fp32": int(gpu_v8.get("mla_kv_bytes_saved_vs_fp32", 0)),
@@ -2769,6 +2959,7 @@ class NativeStreamingBackend:
             self.degeneration_guard = None
             self._live_token_ids.clear()
             self._last_logits = None
+            self._gpu_v7_attached = False
             self._gpu_v6_attached = False
             self._gpu_v5_attached = False
             self._gpu_v4_attached = False

@@ -1,6 +1,6 @@
 #pragma once
 
-// NEXUS v59.0 FRONTIER CUDA/HIP kernel launch declarations & CPU reference helpers for ABI v3.1 plugin.
+// NEXUS v60.0 ABSOLUTE CUDA/HIP kernel launch declarations & CPU reference helpers for ABI v4 plugin.
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +144,97 @@ int launch_native_iq_gemv_m1(int32_t qtype,
                              const float* d_bias_or_null,
                              bool add_to_y,
                              void* stream) noexcept;
+
+// V4.0 ABSOLUTE kernel launchers (sm_80/86/89/90, optional sm_120, & HIP wave32/64).
+int launch_flash_mla_decode_fp4(const float* d_q_nope,
+                                const float* d_q_pe,
+                                const uint8_t* d_ckv_fp4,
+                                const float* d_kpe,
+                                const uint32_t* d_block_table_or_null,
+                                const uint32_t* d_seq_lens_or_null,
+                                float* d_out,
+                                uint32_t M,
+                                uint32_t n_heads,
+                                uint32_t d_latent,
+                                uint32_t d_rope,
+                                uint32_t page_size,
+                                uint32_t max_blocks_per_seq,
+                                uint32_t slab_stride_bytes,
+                                float scale,
+                                const uint32_t* d_tree_mask_or_null,
+                                bool io_bf16,
+                                void* stream) noexcept;
+
+int launch_fused_moe_group_gemm(int32_t qtype_gu,
+                                int32_t qtype_down,
+                                const void* d_gate_stack,
+                                const void* d_up_stack,
+                                const void* d_down_stack,
+                                const float* d_x,
+                                float* d_y,
+                                const uint32_t* d_expert_ids,
+                                const uint32_t* d_expert_offsets,
+                                const uint32_t* d_token_idx,
+                                const float* d_routing_weights,
+                                float* d_act_scratch,
+                                uint32_t M,
+                                uint32_t H,
+                                uint32_t F,
+                                uint32_t n_active_experts,
+                                uint32_t total_assignments,
+                                int32_t act_kind,
+                                bool add_to_y,
+                                void* stream) noexcept;
+
+int launch_deltanet_chunk_wy(const float* d_q,
+                             const float* d_k,
+                             const float* d_v,
+                             const float* d_beta,
+                             const float* d_decay,
+                             float* d_state_io,
+                             float* d_out,
+                             uint32_t M,
+                             uint32_t nqk,
+                             uint32_t nv,
+                             uint32_t dk,
+                             uint32_t dv,
+                             uint32_t chunk_size,
+                             void* stream) noexcept;
+
+int launch_tree_spec_attend(const float* d_q,
+                            const float* d_kc,
+                            const float* d_vc,
+                            const uint32_t* d_tree_mask_or_null,
+                            const uint32_t* d_pos_ids_or_null,
+                            float* d_out,
+                            uint32_t M,
+                            uint32_t prefix_len,
+                            uint32_t n_heads,
+                            uint32_t n_kv_heads,
+                            uint32_t head_dim,
+                            uint32_t max_seq,
+                            float scale,
+                            void* stream) noexcept;
+
+int launch_mxfp4_gemv_m1(const void* d_w_mxfp4,
+                         const float* d_x,
+                         float* d_y,
+                         uint32_t N,
+                         uint32_t K,
+                         const float* d_bias_or_null,
+                         bool add_to_y,
+                         void* stream) noexcept;
+
+int launch_lora_delta_add(const float* d_x,
+                          const float* d_a,
+                          const float* d_b,
+                          float* d_y,
+                          uint32_t M,
+                          uint32_t K,
+                          uint32_t N,
+                          uint32_t rank,
+                          float scale,
+                          void* stream) noexcept;
 
 }  // namespace nexus::gpu_plugin_cu
 
@@ -612,6 +703,421 @@ static inline float cu_iq1_m_dot_row_ref(const uint8_t* row_ptr, const float* x,
         }
     }
     return acc;
+}
+
+// ===== V4.0 ABSOLUTE CPU parity reference helpers =====
+
+inline constexpr float kMxfp4E2m1Lut[16] = {
+     0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+inline constexpr uint32_t kMxfp4BlockBytes = 17u;
+inline constexpr uint32_t kMxfp4BlockElems = 32u;
+
+static inline float ue8m0_to_f32(uint8_t e) noexcept {
+    if (e == 0xFFu) return 0.0f;
+    const uint32_t bits = (e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23u);
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static inline float mxfp4_dot_row_ref(const uint8_t* row_ptr, const float* x, uint32_t K) noexcept {
+    const uint32_t nb = K >> 5u;
+    float acc = 0.0f;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        const uint8_t* bp = row_ptr + static_cast<size_t>(b) * kMxfp4BlockBytes;
+        const float sc = ue8m0_to_f32(bp[0]);
+        const float* x32 = x + (b << 5u);
+        float blk = 0.0f;
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint8_t q = bp[1u + j];
+            blk += kMxfp4E2m1Lut[q & 0x0Fu] * x32[j * 2u];
+            blk += kMxfp4E2m1Lut[q >> 4u] * x32[j * 2u + 1u];
+        }
+        acc += sc * blk;
+    }
+    return acc;
+}
+
+static inline int mxfp4_gemv_m1(const uint8_t* w_mxfp4,
+                                const float* x,
+                                float* y,
+                                uint32_t N,
+                                uint32_t K,
+                                const float* bias_or_null,
+                                bool add_to_y) noexcept {
+    if (!w_mxfp4 || !x || !y || N == 0u || K == 0u || (K & 31u) != 0u) return -1;
+    const size_t row_b = static_cast<size_t>(K >> 5u) * kMxfp4BlockBytes;
+    for (uint32_t r = 0u; r < N; ++r) {
+        float acc = mxfp4_dot_row_ref(w_mxfp4 + static_cast<size_t>(r) * row_b, x, K);
+        if (bias_or_null) acc += bias_or_null[r];
+        if (add_to_y) y[r] += acc; else y[r] = acc;
+    }
+    return 0;
+}
+
+static inline int flash_mla_decode_fp4(const float* q_nope,
+                                       const float* q_pe,
+                                       const uint8_t* ckv_fp4,
+                                       const float* kpe,
+                                       const uint32_t* block_table_or_null,
+                                       const uint32_t* seq_lens_or_null,
+                                       float* out,
+                                       uint32_t M,
+                                       uint32_t n_heads,
+                                       uint32_t d_latent,
+                                       uint32_t d_rope,
+                                       uint32_t page_size,
+                                       uint32_t max_blocks_per_seq,
+                                       uint32_t slab_stride_bytes,
+                                       float scale,
+                                       const uint32_t* tree_mask_or_null,
+                                       bool io_bf16) noexcept {
+    if (!q_nope || !ckv_fp4 || !out || M == 0u || n_heads == 0u ||
+        d_latent == 0u || (d_latent & 31u) != 0u || d_latent > 1024u || page_size == 0u) {
+        return -1;
+    }
+    if (d_rope > 0u && (!q_pe || !kpe)) return -1;
+    const uint32_t n_blk = d_latent >> 5u;
+    const uint32_t min_stride = n_blk * kMxfp4BlockBytes;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) return -1;
+    const float eff_scale = (scale != 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(d_latent + d_rope)));
+
+    std::vector<float> acc(d_latent);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const uint32_t seq_len = seq_lens_or_null ? seq_lens_or_null[m] : (m + 1u);
+        const uint32_t mask = tree_mask_or_null ? tree_mask_or_null[m] : 0u;
+        const uint32_t mask_base = (seq_len > M) ? (seq_len - M) : 0u;
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const float* qn = q_nope + (static_cast<size_t>(m) * n_heads + h) * d_latent;
+            const float* qp = q_pe ? (q_pe + (static_cast<size_t>(m) * n_heads + h) * d_rope) : nullptr;
+            float* dst = out + (static_cast<size_t>(m) * n_heads + h) * d_latent;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m_cur = -3.402823466e+38f;
+            float l_cur = 0.0f;
+            bool first = true;
+            for (uint32_t t = 0u; t < seq_len; ++t) {
+                if (tree_mask_or_null && t >= mask_base) {
+                    const uint32_t bit = t - mask_base;
+                    if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+                }
+                const uint32_t lp = t / page_size;
+                const uint32_t off = t - lp * page_size;
+                if (block_table_or_null && lp >= max_blocks_per_seq) continue;
+                const uint32_t pp = block_table_or_null
+                    ? block_table_or_null[static_cast<size_t>(m) * max_blocks_per_seq + lp] : lp;
+                const uint32_t slot = pp * page_size + off;
+                const uint8_t* rp = ckv_fp4 + static_cast<size_t>(slot) * stride;
+                float dot = mxfp4_dot_row_ref(rp, qn, d_latent);
+                if (d_rope > 0u) {
+                    const float* kp = kpe + static_cast<size_t>(slot) * d_rope;
+                    for (uint32_t d = 0u; d < d_rope; ++d) dot += qp[d] * kp[d];
+                }
+                const float sc = dot * eff_scale;
+                float alpha = 0.0f;
+                float p = 1.0f;
+                if (first) {
+                    m_cur = sc;
+                    l_cur = 1.0f;
+                    first = false;
+                } else {
+                    const float new_m = std::fmax(m_cur, sc);
+                    const float dm = m_cur - new_m;
+                    const float ds = sc - new_m;
+                    alpha = (dm < -88.0f) ? 0.0f : std::exp(dm);
+                    p = (ds < -88.0f) ? 0.0f : std::exp(ds);
+                    l_cur = l_cur * alpha + p;
+                    m_cur = new_m;
+                }
+                for (uint32_t b = 0u; b < n_blk; ++b) {
+                    const uint8_t* bp = rp + static_cast<size_t>(b) * kMxfp4BlockBytes;
+                    const float s = ue8m0_to_f32(bp[0]);
+                    const uint32_t col0 = b << 5u;
+                    for (uint32_t j = 0u; j < 16u; ++j) {
+                        const uint8_t q = bp[1u + j];
+                        acc[col0 + j * 2u] = acc[col0 + j * 2u] * alpha + p * (s * kMxfp4E2m1Lut[q & 0x0Fu]);
+                        acc[col0 + j * 2u + 1u] = acc[col0 + j * 2u + 1u] * alpha + p * (s * kMxfp4E2m1Lut[q >> 4u]);
+                    }
+                }
+            }
+            const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+            for (uint32_t d = 0u; d < d_latent; ++d) {
+                float ov = acc[d] * inv_l;
+                if (io_bf16) ov = bf16_to_f32(f32_to_bf16(ov));
+                dst[d] = ov;
+            }
+        }
+    }
+    return 0;
+}
+
+static inline float dot_moe_row_ref(int32_t qtype, const uint8_t* rp, const float* x, uint32_t K) noexcept {
+    if (qtype == 39) return mxfp4_dot_row_ref(rp, x, K);
+    return dot_q40_or_q80_row_ref(qtype, rp, x, K);
+}
+
+static inline uint32_t moe_qtype_blk_bytes(int32_t qtype) noexcept {
+    if (qtype == 2) return 18u;
+    if (qtype == 8) return 34u;
+    if (qtype == 39) return kMxfp4BlockBytes;
+    return 0u;
+}
+
+static inline int fused_moe_group_gemm(int32_t qtype_gu,
+                                       int32_t qtype_down,
+                                       const uint8_t* gate_stack,
+                                       const uint8_t* up_stack,
+                                       const uint8_t* down_stack,
+                                       const float* x,
+                                       float* y,
+                                       const uint32_t* expert_ids,
+                                       const uint32_t* expert_offsets,
+                                       const uint32_t* token_idx,
+                                       const float* routing_weights,
+                                       uint32_t M,
+                                       uint32_t H,
+                                       uint32_t F,
+                                       uint32_t n_active_experts,
+                                       uint32_t total_assignments,
+                                       int32_t act_kind,
+                                       bool add_to_y) noexcept {
+    const uint32_t gu_bb = moe_qtype_blk_bytes(qtype_gu);
+    const uint32_t dn_bb = moe_qtype_blk_bytes(qtype_down);
+    if (gu_bb == 0u || dn_bb == 0u || !gate_stack || !up_stack || !down_stack ||
+        !x || !y || !expert_ids || !expert_offsets || !token_idx || !routing_weights ||
+        M == 0u || H == 0u || F == 0u || (H & 31u) != 0u || (F & 31u) != 0u ||
+        (act_kind != 0 && act_kind != 1)) {
+        return -1;
+    }
+    if (!add_to_y) {
+        std::fill(y, y + static_cast<size_t>(M) * H, 0.0f);
+    }
+    const size_t gu_row_b = static_cast<size_t>(H >> 5u) * gu_bb;
+    const size_t dn_row_b = static_cast<size_t>(F >> 5u) * dn_bb;
+    const size_t gu_exp_b = gu_row_b * F;
+    const size_t dn_exp_b = dn_row_b * H;
+    std::vector<float> act(F);
+    for (uint32_t e = 0u; e < n_active_experts; ++e) {
+        const uint32_t eid = expert_ids[e];
+        const uint32_t beg = expert_offsets[e];
+        const uint32_t end = expert_offsets[e + 1u];
+        if (beg > end || end > total_assignments) return -1;
+        const uint8_t* g_base = gate_stack + static_cast<size_t>(eid) * gu_exp_b;
+        const uint8_t* u_base = up_stack + static_cast<size_t>(eid) * gu_exp_b;
+        const uint8_t* d_base = down_stack + static_cast<size_t>(eid) * dn_exp_b;
+        for (uint32_t a = beg; a < end; ++a) {
+            const uint32_t tok = token_idx[a];
+            if (tok >= M) return -1;
+            const float rw = routing_weights[a];
+            const float* xr = x + static_cast<size_t>(tok) * H;
+            float* yr = y + static_cast<size_t>(tok) * H;
+            for (uint32_t f = 0u; f < F; ++f) {
+                const float gv = dot_moe_row_ref(qtype_gu, g_base + static_cast<size_t>(f) * gu_row_b, xr, H);
+                const float uv = dot_moe_row_ref(qtype_gu, u_base + static_cast<size_t>(f) * gu_row_b, xr, H);
+                act[f] = act_mul(gv, uv, act_kind);
+            }
+            for (uint32_t h = 0u; h < H; ++h) {
+                yr[h] += rw * dot_moe_row_ref(qtype_down, d_base + static_cast<size_t>(h) * dn_row_b, act.data(), F);
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int deltanet_chunk_wy(const float* q,
+                                    const float* k,
+                                    const float* v,
+                                    const float* beta,
+                                    const float* decay,
+                                    float* state_io,
+                                    float* out,
+                                    uint32_t M,
+                                    uint32_t nqk,
+                                    uint32_t nv,
+                                    uint32_t dk,
+                                    uint32_t dv,
+                                    uint32_t chunk_size) noexcept {
+    if (!q || !k || !v || !beta || !decay || !state_io || !out ||
+        M == 0u || nqk == 0u || nv == 0u || dk == 0u || dv == 0u) {
+        return -1;
+    }
+    const uint32_t c_lim = (chunk_size == 0u) ? 32u : std::min<uint32_t>(chunk_size, 32u);
+    std::vector<float> P(static_cast<size_t>(c_lim) * c_lim, 0.0f);
+    std::vector<float> G(c_lim, 0.0f);
+    std::vector<float> L(static_cast<size_t>(c_lim) * c_lim, 0.0f);
+    std::vector<float> W(static_cast<size_t>(c_lim) * dv, 0.0f);
+    std::vector<float> qk_dot(static_cast<size_t>(c_lim) * c_lim, 0.0f);
+
+    for (uint32_t hv = 0u; hv < nv; ++hv) {
+        const uint32_t hq = hv % nqk;
+        float* S = state_io + static_cast<size_t>(hv) * dk * dv;
+        for (uint32_t c0 = 0u; c0 < M; c0 += c_lim) {
+            const uint32_t C = std::min<uint32_t>(c_lim, M - c0);
+            for (uint32_t i = 0u; i < C; ++i) {
+                const float di = decay[static_cast<size_t>(c0 + i) * nv + hv];
+                G[i] = (i == 0u) ? di : (G[i - 1u] * di);
+                P[static_cast<size_t>(i) * c_lim + i] = 1.0f;
+                for (uint32_t j = 0u; j < i; ++j) {
+                    P[static_cast<size_t>(i) * c_lim + j] =
+                        P[static_cast<size_t>(i - 1u) * c_lim + j] * di;
+                }
+            }
+            for (uint32_t i = 0u; i < C; ++i) {
+                const float* ki = k + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                const float* qi = q + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                const float bi = beta[static_cast<size_t>(c0 + i) * nv + hv];
+                for (uint32_t j = 0u; j <= i; ++j) {
+                    const float* kj = k + (static_cast<size_t>(c0 + j) * nqk + hq) * dk;
+                    float qkd = 0.0f;
+                    for (uint32_t d = 0u; d < dk; ++d) qkd += qi[d] * kj[d];
+                    qk_dot[static_cast<size_t>(i) * c_lim + j] = qkd;
+                    if (j < i) {
+                        float kkd = 0.0f;
+                        for (uint32_t d = 0u; d < dk; ++d) kkd += ki[d] * kj[d];
+                        L[static_cast<size_t>(i) * c_lim + j] =
+                            bi * P[static_cast<size_t>(i) * c_lim + j] * kkd;
+                    }
+                }
+            }
+            for (uint32_t col = 0u; col < dv; ++col) {
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* ki = k + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                    const float bi = beta[static_cast<size_t>(c0 + i) * nv + hv];
+                    float sk = 0.0f;
+                    for (uint32_t d = 0u; d < dk; ++d) sk += S[static_cast<size_t>(d) * dv + col] * ki[d];
+                    float rhs = bi * (v[(static_cast<size_t>(c0 + i) * nv + hv) * dv + col] - G[i] * sk);
+                    for (uint32_t j = 0u; j < i; ++j) {
+                        rhs -= L[static_cast<size_t>(i) * c_lim + j] * W[static_cast<size_t>(j) * dv + col];
+                    }
+                    W[static_cast<size_t>(i) * dv + col] = rhs;
+                }
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* qi = q + (static_cast<size_t>(c0 + i) * nqk + hq) * dk;
+                    float sq = 0.0f;
+                    for (uint32_t d = 0u; d < dk; ++d) sq += S[static_cast<size_t>(d) * dv + col] * qi[d];
+                    float yv = G[i] * sq;
+                    for (uint32_t j = 0u; j <= i; ++j) {
+                        yv += P[static_cast<size_t>(i) * c_lim + j] *
+                              qk_dot[static_cast<size_t>(i) * c_lim + j] *
+                              W[static_cast<size_t>(j) * dv + col];
+                    }
+                    out[(static_cast<size_t>(c0 + i) * nv + hv) * dv + col] = yv;
+                }
+                const float g_end = G[C - 1u];
+                for (uint32_t d = 0u; d < dk; ++d) {
+                    float sv = g_end * S[static_cast<size_t>(d) * dv + col];
+                    for (uint32_t j = 0u; j < C; ++j) {
+                        const float* kj = k + (static_cast<size_t>(c0 + j) * nqk + hq) * dk;
+                        sv += P[static_cast<size_t>(C - 1u) * c_lim + j] * kj[d] * W[static_cast<size_t>(j) * dv + col];
+                    }
+                    S[static_cast<size_t>(d) * dv + col] = sv;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline int tree_spec_attend(const float* q,
+                                   const float* kc,
+                                   const float* vc,
+                                   const uint32_t* tree_mask_or_null,
+                                   const uint32_t* pos_ids_or_null,
+                                   float* out,
+                                   uint32_t M,
+                                   uint32_t prefix_len,
+                                   uint32_t n_heads,
+                                   uint32_t n_kv_heads,
+                                   uint32_t head_dim,
+                                   uint32_t max_seq,
+                                   float scale) noexcept {
+    if (!q || !kc || !vc || !out || M == 0u || n_heads == 0u || n_kv_heads == 0u ||
+        (n_heads % n_kv_heads) != 0u || head_dim == 0u || max_seq == 0u) {
+        return -1;
+    }
+    const uint32_t gqa_group = n_heads / n_kv_heads;
+    const float eff_scale = (scale != 0.0f) ? scale : (1.0f / std::sqrt(static_cast<float>(head_dim)));
+    const uint32_t kv_total = std::min<uint32_t>(prefix_len + M, max_seq);
+    std::vector<float> acc(head_dim);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const uint32_t mask = tree_mask_or_null ? tree_mask_or_null[m] : 0u;
+        const uint32_t causal_lim = pos_ids_or_null ? pos_ids_or_null[m] : (prefix_len + m);
+        for (uint32_t h = 0u; h < n_heads; ++h) {
+            const uint32_t kvh = h / gqa_group;
+            const float* qr = q + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+            float* dst = out + (static_cast<size_t>(m) * n_heads + h) * head_dim;
+            std::fill(acc.begin(), acc.end(), 0.0f);
+            float m_cur = -3.402823466e+38f;
+            float l_cur = 0.0f;
+            bool first = true;
+            for (uint32_t t = 0u; t < kv_total; ++t) {
+                if (t >= prefix_len) {
+                    if (tree_mask_or_null) {
+                        const uint32_t bit = t - prefix_len;
+                        if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+                    } else if (t > causal_lim) {
+                        continue;
+                    }
+                }
+                const float* kr = kc + (static_cast<size_t>(t) * n_kv_heads + kvh) * head_dim;
+                const float* vr = vc + (static_cast<size_t>(t) * n_kv_heads + kvh) * head_dim;
+                float dot = 0.0f;
+                for (uint32_t d = 0u; d < head_dim; ++d) dot += qr[d] * kr[d];
+                const float sc = dot * eff_scale;
+                float alpha = 0.0f;
+                float p = 1.0f;
+                if (first) {
+                    m_cur = sc;
+                    l_cur = 1.0f;
+                    first = false;
+                } else {
+                    const float new_m = std::fmax(m_cur, sc);
+                    const float dm = m_cur - new_m;
+                    const float ds = sc - new_m;
+                    alpha = (dm < -88.0f) ? 0.0f : std::exp(dm);
+                    p = (ds < -88.0f) ? 0.0f : std::exp(ds);
+                    l_cur = l_cur * alpha + p;
+                    m_cur = new_m;
+                }
+                for (uint32_t d = 0u; d < head_dim; ++d) acc[d] = acc[d] * alpha + p * vr[d];
+            }
+            const float inv_l = (l_cur > 0.0f) ? (1.0f / l_cur) : 0.0f;
+            for (uint32_t d = 0u; d < head_dim; ++d) dst[d] = acc[d] * inv_l;
+        }
+    }
+    return 0;
+}
+
+static inline int lora_delta_add(const float* x,
+                                 const float* a,
+                                 const float* b,
+                                 float* y,
+                                 uint32_t M,
+                                 uint32_t K,
+                                 uint32_t N,
+                                 uint32_t rank,
+                                 float scale) noexcept {
+    if (!x || !a || !b || !y || M == 0u || K == 0u || N == 0u || rank == 0u) return -1;
+    std::vector<float> h(rank);
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* xr = x + static_cast<size_t>(m) * K;
+        float* yr = y + static_cast<size_t>(m) * N;
+        for (uint32_t r = 0u; r < rank; ++r) {
+            const float* ar = a + static_cast<size_t>(r) * K;
+            float sum = 0.0f;
+            for (uint32_t k = 0u; k < K; ++k) sum += xr[k] * ar[k];
+            h[r] = sum;
+        }
+        for (uint32_t n = 0u; n < N; ++n) {
+            const float* br = b + static_cast<size_t>(n) * rank;
+            float sum = 0.0f;
+            for (uint32_t r = 0u; r < rank; ++r) sum += h[r] * br[r];
+            yr[n] += scale * sum;
+        }
+    }
+    return 0;
 }
 
 }  // namespace nexus_cuda_ref

@@ -5,12 +5,14 @@ self-evolving drafters, spectral expert banks, and universal tier planning.
 """
 
 from .bus_probe import (
+    AbsoluteAutoProfile,
     AggregateBusProfile,
     BusPartitionPlan,
     FrontierAutoProfile,
     HONEST_AUTO_PROFILE_NOTE,
     HardwareBusProbe,
     SupernovaAutoProfile,
+    compute_absolute_launch_profile,
     compute_auto_launch_profile,
     compute_bus_partition_plan,
     compute_bus_utilization_pct,
@@ -18,6 +20,11 @@ from .bus_probe import (
     compute_ro_bus_utilization_pct,
     probe_aggregate_buses,
     probe_hardware_buses,
+)
+from .scheduler import (
+    ContinuousBatchScheduler,
+    ResumablePrefillCheckpointer,
+    ScheduledSequence,
 )
 from .evo import (
     HyperSamMemory,
@@ -80,10 +87,12 @@ from .verify import (
 )
 
 __all__ = [
+    "AbsoluteAutoProfile",
     "AdaptiveSpecRouter",
     "AggregateBusProfile",
     "BusPartitionPlan",
     "CoalesceCandidate",
+    "ContinuousBatchScheduler",
     "FrontierAutoProfile",
     "HONEST_AUTO_PROFILE_NOTE",
     "HardwareBusProbe",
@@ -108,7 +117,9 @@ __all__ = [
     "OnlineEagleMicroDrafter",
     "QuantDraftConfig",
     "QuantShadowGraph",
+    "ResumablePrefillCheckpointer",
     "RouterDecision",
+    "ScheduledSequence",
     "SigmaNxAdvice",
     "SpecRouterConfig",
     "SpecStrategy",
@@ -124,6 +135,7 @@ __all__ = [
     "certified_gumbel_sample_exact",
     "coalesce_moe_tree",
     "compact_kv_indices",
+    "compute_absolute_launch_profile",
     "compute_auto_launch_profile",
     "compute_bus_partition_plan",
     "compute_bus_utilization_pct",

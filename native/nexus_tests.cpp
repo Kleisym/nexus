@@ -10654,6 +10654,380 @@ static int test_v54_aether() {
     return 0;
 }
 
+static int test_v60_absolute_kernels() {
+    auto sm_next = [](uint64_t& st) -> uint64_t {
+        st += 0x9E3779B97F4A7C15ull;
+        uint64_t z = st;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBull;
+        return z ^ (z >> 31u);
+    };
+    auto sm_gauss = [&](uint64_t& st, float std_dev) -> float {
+        const double u1 = (std::max)((static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0), 1e-12);
+        const double u2 = (static_cast<double>(sm_next(st) >> 11u) + 0.5) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(std::sqrt(-2.0 * std::log(u1)) * std::cos(6.28318530717958647692 * u2) * std_dev);
+    };
+    auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        const size_t n = (std::min)(a.size(), b.size());
+        float md = 0.0f;
+        for (size_t i = 0u; i < n; ++i) {
+            const float d = std::fabs(a[i] - b[i]);
+            if (d > md) md = d;
+        }
+        return md;
+    };
+    auto all_finite = [](const std::vector<float>& v) -> bool {
+        for (float x : v) if (!std::isfinite(x)) return false;
+        return true;
+    };
+    uint64_t rng = 0x5636304142534F4Cull;
+    using clk = std::chrono::steady_clock;
+
+    // 1. Pre-quantized Q8_K activation GEMM for Q4_K and Q6_K (parity across M + speedup vs FP32 activation path)
+    {
+        const uint32_t R = 512u, C = 1024u;
+        std::vector<float> w_f32(static_cast<size_t>(R) * C);
+        for (auto& v : w_f32) v = sm_gauss(rng, 0.04f);
+        const uint32_t M_max = 260u;
+        std::vector<float> x_all(static_cast<size_t>(M_max) * C);
+        for (auto& v : x_all) v = sm_gauss(rng, 0.5f);
+
+        const int32_t qtypes[2] = {NEXUS_QTYPE_Q4_K, NEXUS_QTYPE_Q6_K};
+        const char* names[2] = {"Q4_K", "Q6_K"};
+        for (int qi = 0; qi < 2; ++qi) {
+            const int32_t qt = qtypes[qi];
+            const size_t qbytes = nexus_quant_mat_bytes(qt, R, C);
+            std::vector<uint8_t> w_q(qbytes);
+            std::vector<float> w_dq(static_cast<size_t>(R) * C);
+            if (nexus_quant_pack_f32(qt, w_f32.data(), R, C, w_q.data()) != 0 ||
+                nexus_quant_dequant_f32(qt, w_q.data(), R, C, w_dq.data()) != 0) {
+                std::printf("FAIL v60 %s pack/dequant\n", names[qi]);
+                return 1;
+            }
+            // Invalid args check
+            std::vector<float> y_tmp(R, 0.0f);
+            const int32_t bad_rc = (qt == NEXUS_QTYPE_Q4_K)
+                ? nexus_q4_k_gemm_q8k_f32(w_q.data(), R, 128u, x_all.data(), y_tmp.data(), 16u)
+                : nexus_q6_k_gemm_q8k_f32(w_q.data(), R, 128u, x_all.data(), y_tmp.data(), 16u);
+            if (bad_rc == 0) {
+                std::printf("FAIL v60 %s accepted unaligned cols=128\n", names[qi]);
+                return 1;
+            }
+
+            const uint32_t ms[] = {1u, 4u, 8u, 15u, 16u, 17u, 32u, 64u, 260u};
+            for (uint32_t M : ms) {
+                std::vector<float> y_q8k(static_cast<size_t>(M) * R, 0.0f);
+                std::vector<float> y_gen(static_cast<size_t>(M) * R, 0.0f);
+                const int32_t rc = (qt == NEXUS_QTYPE_Q4_K)
+                    ? nexus_q4_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), M)
+                    : nexus_q6_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), M);
+                if (rc != 0 || nexus_quant_gemm_f32(qt, w_q.data(), R, C, x_all.data(), y_gen.data(), M) != 0) {
+                    std::printf("FAIL v60 %s q8k gemm rc M=%u\n", names[qi], M);
+                    return 1;
+                }
+                const float err_gen = max_diff(y_q8k, y_gen);
+                if (!all_finite(y_q8k) || err_gen > 1e-4f) {
+                    std::printf("FAIL v60 %s q8k vs quant_gemm M=%u err=%g\n", names[qi], M, err_gen);
+                    return 1;
+                }
+                if (M == 1u || M == 16u || M == 32u || M == 64u) {
+                    std::vector<float> y_fp32(static_cast<size_t>(M) * R, 0.0f);
+                    ref_gemm_f32(w_dq.data(), R, C, x_all.data(), y_fp32.data(), M);
+                    const double cos = cosine_sim(y_fp32, y_q8k);
+                    if (cos < 0.9999) {
+                        std::printf("FAIL v60 %s q8k vs fp32 M=%u cos=%.6f\n", names[qi], M, cos);
+                        return 1;
+                    }
+                }
+            }
+            // Speedup vs FP32 activation path (nexus_gemm_f32 on dequantized weights) at M=32
+            const uint32_t BM = 32u;
+            std::vector<float> y_q8k(static_cast<size_t>(BM) * R, 0.0f);
+            std::vector<float> y_f32(static_cast<size_t>(BM) * R, 0.0f);
+            if (qt == NEXUS_QTYPE_Q4_K) nexus_q4_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), BM);
+            else nexus_q6_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), BM);
+            nexus_gemm_f32(w_dq.data(), R, C, x_all.data(), BM, y_f32.data());
+            const int iters = 10;
+            auto t0 = clk::now();
+            for (int it = 0; it < iters; ++it) {
+                if (qt == NEXUS_QTYPE_Q4_K) nexus_q4_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), BM);
+                else nexus_q6_k_gemm_q8k_f32(w_q.data(), R, C, x_all.data(), y_q8k.data(), BM);
+            }
+            const double q8k_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count() / iters;
+            auto t1 = clk::now();
+            for (int it = 0; it < iters; ++it) {
+                nexus_gemm_f32(w_dq.data(), R, C, x_all.data(), BM, y_f32.data());
+            }
+            const double f32_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count() / iters;
+            std::printf("  [BENCH] v60 %s x Q8_K M=%u [%ux%u]: %.3f ms vs FP32 %.3f ms (%.2fx)\n",
+                        names[qi], BM, R, C, q8k_ms, f32_ms, f32_ms / (std::max)(1e-6, q8k_ms));
+        }
+    }
+
+    // 2. Native OCP MXFP4 (NEXUS_QTYPE_MXFP4 = 39): geometry, exact grid roundtrip, e=255 guard, GEMM parity
+    {
+        if (NEXUS_QTYPE_MXFP4 != 39 ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_MXFP4, 32u) != 17ull ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_MXFP4, 1024u) != 544ull ||
+            nexus_quant_mat_bytes(NEXUS_QTYPE_MXFP4, 16u, 1024u) != 16u * 544u ||
+            nexus_quant_row_bytes(NEXUS_QTYPE_MXFP4, 48u) != 0ull) {
+            std::printf("FAIL v60 MXFP4 geometry\n");
+            return 1;
+        }
+        // Exact roundtrip of every representable E2M1 value across powers of two
+        const float e2m1_vals[16] = {
+            0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        std::vector<float> exact_w(64u, 0.0f), exact_dq(64u, 0.0f);
+        for (int i = 0; i < 16; ++i) {
+            exact_w[i] = e2m1_vals[i];
+            exact_w[16 + i] = e2m1_vals[i] * 0.125f;
+            exact_w[32 + i] = e2m1_vals[i] * 16.0f;
+            exact_w[48 + i] = -e2m1_vals[i] * 16.0f;
+        }
+        std::vector<uint8_t> exact_q(2u * 17u, 0u);
+        if (nexus_mxfp4_pack(exact_w.data(), 1u, 64u, exact_q.data()) != 0 ||
+            nexus_mxfp4_dequant_f32(exact_q.data(), 1u, 64u, exact_dq.data()) != 0) {
+            std::printf("FAIL v60 MXFP4 exact pack/dequant\n");
+            return 1;
+        }
+        // First 32 elems share one exponent (scale = 1.0), so exact_w[0..15] must be exact (0.0 err).
+        for (int i = 0; i < 16; ++i) {
+            if (std::fabs(exact_dq[i] - exact_w[i]) != 0.0f) {
+                std::printf("FAIL v60 MXFP4 exact grid idx=%d got=%g exp=%g\n", i, exact_dq[i], exact_w[i]);
+                return 1;
+            }
+        }
+        for (int i = 32; i < 64; ++i) {
+            if (std::fabs(exact_dq[i] - exact_w[i]) != 0.0f) {
+                std::printf("FAIL v60 MXFP4 exact scaled grid idx=%d got=%g exp=%g\n", i, exact_dq[i], exact_w[i]);
+                return 1;
+            }
+        }
+        // Sentinel UE8M0 e==255 must safely decode to 0.0f (no NaN poisoning)
+        std::vector<uint8_t> nan_blk(17u, 0x33u);
+        nan_blk[0] = 255u;
+        std::vector<float> nan_dq(32u, 1.0f);
+        if (nexus_mxfp4_dequant_f32(nan_blk.data(), 1u, 32u, nan_dq.data()) != 0 || !all_finite(nan_dq)) {
+            std::printf("FAIL v60 MXFP4 e=255 guard\n");
+            return 1;
+        }
+        for (float v : nan_dq) {
+            if (v != 0.0f) { std::printf("FAIL v60 MXFP4 e=255 non-zero\n"); return 1; }
+        }
+        // Random pack/dequant + GEMM parity + generic nexus_quant_* dispatch
+        const uint32_t R = 128u, C = 512u;
+        std::vector<float> w_f32(static_cast<size_t>(R) * C);
+        std::vector<float> x33(static_cast<size_t>(33u) * C);
+        for (auto& v : w_f32) v = sm_gauss(rng, 0.5f);
+        for (auto& v : x33) v = sm_gauss(rng, 0.5f);
+        const size_t mb = nexus_quant_mat_bytes(NEXUS_QTYPE_MXFP4, R, C);
+        std::vector<uint8_t> q0(mb), q1(mb);
+        std::vector<float> dq0(w_f32.size()), dq1(w_f32.size());
+        if (nexus_mxfp4_pack(w_f32.data(), R, C, q0.data()) != 0 ||
+            nexus_quant_pack_f32(NEXUS_QTYPE_MXFP4, w_f32.data(), R, C, q1.data()) != 0 ||
+            q0 != q1 ||
+            nexus_mxfp4_dequant_f32(q0.data(), R, C, dq0.data()) != 0 ||
+            nexus_quant_dequant_f32(NEXUS_QTYPE_MXFP4, q1.data(), R, C, dq1.data()) != 0 ||
+            max_diff(dq0, dq1) != 0.0f) {
+            std::printf("FAIL v60 MXFP4 generic dispatch mismatch\n");
+            return 1;
+        }
+        const double qcos = cosine_sim(w_f32, dq0);
+        if (qcos < 0.94) {
+            std::printf("FAIL v60 MXFP4 low pack cosine=%.5f\n", qcos);
+            return 1;
+        }
+        for (uint32_t M : {1u, 3u, 8u, 16u, 33u}) {
+            std::vector<float> y_ref(static_cast<size_t>(M) * R);
+            std::vector<float> y_mx(static_cast<size_t>(M) * R);
+            std::vector<float> y_gen(static_cast<size_t>(M) * R);
+            ref_gemm_f32(dq0.data(), R, C, x33.data(), y_ref.data(), M);
+            if (nexus_mxfp4_gemm_f32(q0.data(), R, C, x33.data(), y_mx.data(), M) != 0 ||
+                nexus_quant_gemm_f32(NEXUS_QTYPE_MXFP4, q0.data(), R, C, x33.data(), y_gen.data(), M) != 0) {
+                std::printf("FAIL v60 MXFP4 gemm rc M=%u\n", M);
+                return 1;
+            }
+            const float err = max_diff(y_ref, y_mx);
+            const float err_g = max_diff(y_mx, y_gen);
+            if (!all_finite(y_mx) || err > 1e-3f || err_g != 0.0f || cosine_sim(y_ref, y_mx) < 0.99999) {
+                std::printf("FAIL v60 MXFP4 gemm parity M=%u err=%g err_g=%g\n", M, err, err_g);
+                return 1;
+            }
+        }
+    }
+
+    // 3. Chunk-parallel DeltaNet WY vs recurrent parity (max_err < 1e-4 on output, S state, and conv state)
+    {
+        struct DnCase { uint32_t T; uint32_t chunk_size; uint32_t conv_w; bool with_alog; };
+        const DnCase cases[] = {
+            {1u,  16u, 3u, true},
+            {17u,  8u, 3u, true},
+            {32u, 16u, 0u, false},
+            {65u,  0u, 3u, true},
+        };
+        const uint32_t H = 32u, NH = 4u, DK = 16u, DV = 16u;
+        const uint32_t qk_dim = NH * DK, v_dim = NH * DV;
+        const uint32_t cdim = 2u * qk_dim + v_dim;
+        const uint32_t fused_rows = cdim + 2u * NH + v_dim;
+        std::vector<float> wf(static_cast<size_t>(fused_rows) * H);
+        std::vector<float> wo(static_cast<size_t>(H) * v_dim);
+        std::vector<float> alog(NH), dtb(NH), nw(DV);
+        for (auto& v : wf) v = sm_gauss(rng, 0.12f);
+        for (auto& v : wo) v = sm_gauss(rng, 0.12f);
+        for (uint32_t i = 0; i < NH; ++i) { alog[i] = -1.2f + 0.3f * static_cast<float>(i); dtb[i] = 0.1f * static_cast<float>(i) - 0.15f; }
+        for (uint32_t i = 0; i < DV; ++i) nw[i] = 0.8f + 0.02f * static_cast<float>(i);
+
+        float worst_err = 0.0f;
+        for (const auto& tc : cases) {
+            std::vector<float> x(static_cast<size_t>(tc.T) * H);
+            for (auto& v : x) v = sm_gauss(rng, 0.4f);
+            std::vector<float> cw(tc.conv_w ? static_cast<size_t>(cdim) * tc.conv_w : 0u);
+            std::vector<float> cs_init(tc.conv_w ? static_cast<size_t>(cdim) * tc.conv_w : 0u);
+            for (auto& v : cw) v = sm_gauss(rng, 0.2f);
+            for (auto& v : cs_init) v = sm_gauss(rng, 0.15f);
+            std::vector<float> s_init(static_cast<size_t>(NH) * DK * DV);
+            for (auto& v : s_init) v = sm_gauss(rng, 0.1f);
+
+            std::vector<float> cs_ref = cs_init, cs_wy = cs_init;
+            std::vector<float> s_ref = s_init, s_wy = s_init;
+            std::vector<float> o_ref(static_cast<size_t>(tc.T) * H, 0.0f);
+            std::vector<float> o_wy(static_cast<size_t>(tc.T) * H, 0.0f);
+            const float* p_cw = tc.conv_w ? cw.data() : nullptr;
+            float* p_csr = tc.conv_w ? cs_ref.data() : nullptr;
+            float* p_csw = tc.conv_w ? cs_wy.data() : nullptr;
+            const float* p_al = tc.with_alog ? alog.data() : nullptr;
+            const float* p_dt = tc.with_alog ? dtb.data() : nullptr;
+            const float* p_nw = tc.with_alog ? nw.data() : nullptr;
+            if (nexus_deltanet_forward_f32(x.data(), tc.T, H, NH, DK, DV, wf.data(), tc.conv_w, p_cw, p_csr, s_ref.data(), p_al, p_dt, p_nw, 1e-5f, wo.data(), o_ref.data()) != 0 ||
+                nexus_deltanet_chunk_wy_f32(x.data(), tc.T, H, NH, DK, DV, wf.data(), tc.conv_w, p_cw, p_csw, s_wy.data(), p_al, p_dt, p_nw, 1e-5f, wo.data(), o_wy.data(), tc.chunk_size) != 0) {
+                std::printf("FAIL v60 DeltaNet WY rc T=%u C=%u\n", tc.T, tc.chunk_size);
+                return 1;
+            }
+            const float eo = max_diff(o_ref, o_wy);
+            const float es = max_diff(s_ref, s_wy);
+            const float ec = tc.conv_w ? max_diff(cs_ref, cs_wy) : 0.0f;
+            worst_err = (std::max)(worst_err, (std::max)(eo, (std::max)(es, ec)));
+            if (!all_finite(o_wy) || !all_finite(s_wy) || eo >= 1e-4f || es >= 1e-4f || ec >= 1e-6f) {
+                std::printf("FAIL v60 DeltaNet WY parity T=%u C=%u eo=%g es=%g ec=%g\n", tc.T, tc.chunk_size, eo, es, ec);
+                return 1;
+            }
+        }
+        std::printf("  [PASS] v60 DeltaNet WY vs recurrent worst_err=%.2e (< 1e-4)\n", worst_err);
+    }
+
+    // 4. LoRA apply rank 1..64 parity + bounds checks
+    {
+        const uint32_t M = 7u, in_d = 67u, out_d = 71u;
+        const float scale = 0.375f;
+        std::vector<float> x(static_cast<size_t>(M) * in_d);
+        std::vector<float> y_base(static_cast<size_t>(M) * out_d);
+        for (auto& v : x) v = sm_gauss(rng, 0.5f);
+        for (auto& v : y_base) v = sm_gauss(rng, 0.2f);
+        // Reject rank==0 and rank==65
+        std::vector<float> dummy_a(65u * in_d, 0.1f), dummy_b(out_d * 65u, 0.1f), y_chk = y_base;
+        if (nexus_lora_apply_f32(x.data(), dummy_a.data(), dummy_b.data(), y_chk.data(), M, in_d, 0u, out_d, scale) == 0 ||
+            nexus_lora_apply_f32(x.data(), dummy_a.data(), dummy_b.data(), y_chk.data(), M, in_d, 65u, out_d, scale) == 0) {
+            std::printf("FAIL v60 lora_apply accepted invalid rank\n");
+            return 1;
+        }
+        for (uint32_t rank : {1u, 3u, 4u, 8u, 15u, 32u, 63u, 64u}) {
+            std::vector<float> A(static_cast<size_t>(rank) * in_d);
+            std::vector<float> B(static_cast<size_t>(out_d) * rank);
+            for (auto& v : A) v = sm_gauss(rng, 0.15f);
+            for (auto& v : B) v = sm_gauss(rng, 0.15f);
+            std::vector<float> y_got = y_base, y_add = y_base, y_zero = y_base;
+            if (nexus_lora_apply_f32(x.data(), A.data(), B.data(), y_got.data(), M, in_d, rank, out_d, scale) != 0 ||
+                nexus_lora_add_f32(x.data(), A.data(), B.data(), y_add.data(), M, in_d, rank, out_d, scale) != 0 ||
+                nexus_lora_apply_f32(x.data(), A.data(), B.data(), y_zero.data(), M, in_d, rank, out_d, 0.0f) != 0) {
+                std::printf("FAIL v60 lora_apply rc rank=%u\n", rank);
+                return 1;
+            }
+            if (max_diff(y_zero, y_base) != 0.0f) {
+                std::printf("FAIL v60 lora_apply scale=0 mutated output\n");
+                return 1;
+            }
+            float max_e = 0.0f;
+            for (uint32_t m = 0u; m < M; ++m) {
+                std::vector<double> mid(rank, 0.0);
+                for (uint32_t r = 0u; r < rank; ++r) {
+                    double acc = 0.0;
+                    for (uint32_t i = 0u; i < in_d; ++i) {
+                        acc += static_cast<double>(x[m * in_d + i]) * static_cast<double>(A[r * in_d + i]);
+                    }
+                    mid[r] = static_cast<double>(scale) * acc;
+                }
+                for (uint32_t o = 0u; o < out_d; ++o) {
+                    double acc = static_cast<double>(y_base[m * out_d + o]);
+                    for (uint32_t r = 0u; r < rank; ++r) {
+                        acc += mid[r] * static_cast<double>(B[o * rank + r]);
+                    }
+                    max_e = (std::max)(max_e, std::fabs(y_got[m * out_d + o] - static_cast<float>(acc)));
+                }
+            }
+            if (max_e > 1e-4f || max_diff(y_got, y_add) > 1e-5f) {
+                std::printf("FAIL v60 lora_apply parity rank=%u err=%g\n", rank, max_e);
+                return 1;
+            }
+        }
+    }
+
+    // 5. Sparse-Indexer Top-K block attention O(N*K) helper
+    {
+        const uint32_t n_q = 4u, n_blk = 64u, dim = 32u, top_k = 8u;
+        std::vector<float> qb(static_cast<size_t>(n_q) * dim), kb(static_cast<size_t>(n_blk) * dim);
+        for (auto& v : qb) v = sm_gauss(rng, 0.5f);
+        for (auto& v : kb) v = sm_gauss(rng, 0.5f);
+        std::vector<int32_t> idx(static_cast<size_t>(n_q) * top_k, -1);
+        std::vector<float> sc(static_cast<size_t>(n_q) * top_k, 0.0f);
+        if (nexus_sparse_indexer_topk_blocks_f32(qb.data(), kb.data(), n_q, n_blk, dim, top_k, 16u, idx.data(), sc.data()) != 0) {
+            std::printf("FAIL v60 sparse_indexer_topk_blocks rc\n");
+            return 1;
+        }
+        for (uint32_t q = 0u; q < n_q; ++q) {
+            std::vector<std::pair<float, int32_t>> ref(n_blk);
+            for (uint32_t b = 0u; b < n_blk; ++b) {
+                double acc = 0.0;
+                for (uint32_t d = 0u; d < dim; ++d) {
+                    acc += static_cast<double>(qb[q * dim + d]) * static_cast<double>(kb[b * dim + d]);
+                }
+                ref[b] = {static_cast<float>(acc), static_cast<int32_t>(b)};
+            }
+            std::sort(ref.begin(), ref.end(), [](const auto& a, const auto& b) {
+                if (a.first != b.first) return a.first > b.first;
+                return a.second < b.second;
+            });
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                if (idx[q * top_k + k] != ref[k].second || std::fabs(sc[q * top_k + k] - ref[k].first) > 1e-4f) {
+                    std::printf("FAIL v60 sparse_indexer_topk_blocks q=%u k=%u got=%d exp=%d\n",
+                                q, k, idx[q * top_k + k], ref[k].second);
+                    return 1;
+                }
+            }
+        }
+        // top_k > num_blocks padding check
+        std::vector<int32_t> pad_idx(12u, 0);
+        if (nexus_sparse_indexer_topk_blocks_f32(qb.data(), kb.data(), 1u, 4u, dim, 12u, 16u, pad_idx.data(), nullptr) != 0) {
+            std::printf("FAIL v60 sparse_indexer_topk_blocks pad rc\n");
+            return 1;
+        }
+        for (uint32_t k = 4u; k < 12u; ++k) {
+            if (pad_idx[k] != -1) {
+                std::printf("FAIL v60 sparse_indexer_topk_blocks pad idx[%u]=%d\n", k, pad_idx[k]);
+                return 1;
+            }
+        }
+        if (nexus_sparse_indexer_topk_blocks_f32(qb.data(), kb.data(), 1u, 4u, dim, 0u, 16u, pad_idx.data(), nullptr) == 0) {
+            std::printf("FAIL v60 sparse_indexer_topk_blocks accepted top_k=0\n");
+            return 1;
+        }
+    }
+
+    std::printf("[PASS] v60 ABSOLUTE kernels (Q8_K Q4_K/Q6_K, MXFP4=39 pack/dequant/GEMM, DeltaNet WY, LoRA 1..64, Top-K block indexer)\n");
+    return 0;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("NEXUS v49.0 SOVEREIGN Native Test Suite\n");
@@ -10704,6 +11078,7 @@ int main() {
     if (test_v52_omniversal() != 0) return 1;
     if (test_v53_hyperion() != 0) return 1;
     if (test_v54_aether() != 0) return 1;
+    if (test_v60_absolute_kernels() != 0) return 1;
     if (test_gguf_reader_memory() != 0) return 1;
 
     std::printf("\nALL NEXUS NATIVE TESTS PASSED.\n");

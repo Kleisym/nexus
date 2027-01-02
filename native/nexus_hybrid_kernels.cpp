@@ -359,6 +359,37 @@ static DeltaNetTlScratch& tl_deltanet_scratch() noexcept {
     return s;
 }
 
+struct DeltaNetWyTlScratch {
+    std::vector<float> proj;
+    std::vector<float> ynorm;
+    std::vector<float> q_buf;   // [C, d_k]
+    std::vector<float> k_buf;   // [C, d_k]
+    std::vector<float> v_buf;   // [C, d_v]
+    std::vector<float> b_buf;   // [C]
+    std::vector<double> lg_buf; // [C]
+    std::vector<float> g_buf;   // [C]
+    std::vector<float> t_wy;    // [C, C] lower-unit-triangular inverse M^-1
+    std::vector<float> l_row;   // [C]
+    std::vector<float> rhs;     // [C, d_v]
+    std::vector<float> w_eff;   // [C, d_v]
+    std::vector<float> q_state; // [d_v]
+    std::vector<float> k_state; // [d_v]
+    std::vector<float> y_tmp;   // [d_v]
+    std::vector<float> k_dec;   // [d_k]
+};
+static DeltaNetWyTlScratch& tl_deltanet_wy_scratch() noexcept {
+    static thread_local DeltaNetWyTlScratch s;
+    return s;
+}
+
+struct SparseBlockIdxTlScratch {
+    std::vector<ScoredIdx> scores;
+};
+static SparseBlockIdxTlScratch& tl_sparse_block_idx_scratch() noexcept {
+    static thread_local SparseBlockIdxTlScratch s;
+    return s;
+}
+
 struct MoeFfnTlScratch {
     std::vector<float> probs;
     std::vector<ScoredIdx> cands;
@@ -4401,6 +4432,407 @@ NEXUS_API int32_t nexus_vision_mmproj_get_stats(
     out_stats->encode_calls = vh->encode_calls.load(std::memory_order_relaxed);
     out_stats->total_tokens_emitted = vh->total_tokens_emitted.load(std::memory_order_relaxed);
     return NEXUS_HYBRID_OK;
+}
+
+/* ============================================================================
+ * 6. NEXUS v60.0 ABSOLUTE — Chunk-Parallel DeltaNet WY, LoRA Apply (rank 1..64),
+ *    and Sparse-Indexer Top-K Block Attention O(N*K) Helper
+ * ============================================================================ */
+
+NEXUS_API int32_t nexus_deltanet_chunk_wy_f32(
+    const float* x_td,
+    uint32_t T,
+    uint32_t H,
+    uint32_t num_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    const float* w_fused,
+    uint32_t conv_width,
+    const float* conv_w,
+    float* conv_state,
+    float* s_state,
+    const float* a_log_or_null,
+    const float* dt_bias_or_null,
+    const float* norm_w_or_null,
+    float rms_eps,
+    const float* w_out,
+    float* out_td,
+    uint32_t chunk_size
+) {
+    if (!x_td || !w_fused || !s_state || !w_out || !out_td ||
+        T == 0u || H == 0u || num_heads == 0u || d_k == 0u || d_v == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const bool use_conv = (conv_width > 0u);
+    if (use_conv && (!conv_w || !conv_state)) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (T == 1u) {
+        return nexus_deltanet_forward_f32(
+            x_td, T, H, num_heads, d_k, d_v, w_fused, conv_width, conv_w, conv_state,
+            s_state, a_log_or_null, dt_bias_or_null, norm_w_or_null, rms_eps, w_out, out_td);
+    }
+
+    const uint32_t C_cfg = (chunk_size == 0u) ? 64u : std::max<uint32_t>(1u, std::min<uint32_t>(128u, chunk_size));
+    const uint32_t qk_dim = num_heads * d_k;
+    const uint32_t v_dim = num_heads * d_v;
+    const uint32_t cdim = 2u * qk_dim + v_dim;
+    const uint32_t fused_rows = cdim + 2u * num_heads + v_dim;
+    const size_t s0 = qk_dim;
+    const size_t s1 = 2u * qk_dim;
+    const size_t s2 = cdim;
+    const size_t s3 = s2 + num_heads;
+    const size_t s4 = s3 + num_heads;
+    const size_t head_s_elems = static_cast<size_t>(d_k) * static_cast<size_t>(d_v);
+
+    DeltaNetWyTlScratch& tl = tl_deltanet_wy_scratch();
+    try {
+        tl.proj.resize(static_cast<size_t>(T) * fused_rows);
+        tl.ynorm.resize(static_cast<size_t>(T) * v_dim);
+    } catch (...) {
+        return NEXUS_HYBRID_ERR_OOM;
+    }
+
+    gemm_nt_f32(x_td, T, H, w_fused, fused_rows, tl.proj.data(), true);
+
+    const float inv_dv = 1.0f / static_cast<float>(d_v);
+    float* const proj_ptr = tl.proj.data();
+    float* const ynorm_ptr = tl.ynorm.data();
+
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
+    auto run_head = [&](uint32_t h_beg, uint32_t h_end) noexcept {
+        DeltaNetWyTlScratch& htl = tl_deltanet_wy_scratch();
+        try {
+            if (htl.q_buf.size() < static_cast<size_t>(C_cfg) * d_k) htl.q_buf.resize(static_cast<size_t>(C_cfg) * d_k);
+            if (htl.k_buf.size() < static_cast<size_t>(C_cfg) * d_k) htl.k_buf.resize(static_cast<size_t>(C_cfg) * d_k);
+            if (htl.v_buf.size() < static_cast<size_t>(C_cfg) * d_v) htl.v_buf.resize(static_cast<size_t>(C_cfg) * d_v);
+            if (htl.b_buf.size() < C_cfg) htl.b_buf.resize(C_cfg);
+            if (htl.lg_buf.size() < C_cfg) htl.lg_buf.resize(C_cfg);
+            if (htl.g_buf.size() < C_cfg) htl.g_buf.resize(C_cfg);
+            if (htl.t_wy.size() < static_cast<size_t>(C_cfg) * C_cfg) htl.t_wy.resize(static_cast<size_t>(C_cfg) * C_cfg);
+            if (htl.l_row.size() < C_cfg) htl.l_row.resize(C_cfg);
+            if (htl.rhs.size() < static_cast<size_t>(C_cfg) * d_v) htl.rhs.resize(static_cast<size_t>(C_cfg) * d_v);
+            if (htl.w_eff.size() < static_cast<size_t>(C_cfg) * d_v) htl.w_eff.resize(static_cast<size_t>(C_cfg) * d_v);
+            if (htl.q_state.size() < d_v) htl.q_state.resize(d_v);
+            if (htl.k_state.size() < d_v) htl.k_state.resize(d_v);
+            if (htl.y_tmp.size() < d_v) htl.y_tmp.resize(d_v);
+            if (htl.k_dec.size() < d_k) htl.k_dec.resize(d_k);
+        } catch (...) {
+            oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+            return;
+        }
+
+        float* const Q = htl.q_buf.data();
+        float* const K = htl.k_buf.data();
+        float* const V = htl.v_buf.data();
+        float* const B = htl.b_buf.data();
+        double* const lg = htl.lg_buf.data();
+        float* const G = htl.g_buf.data();
+        float* const T_wy = htl.t_wy.data();
+        float* const L_row = htl.l_row.data();
+        float* const RHS = htl.rhs.data();
+        float* const W_eff = htl.w_eff.data();
+        float* const q_st = htl.q_state.data();
+        float* const k_st = htl.k_state.data();
+        float* const y_tmp = htl.y_tmp.data();
+        float* const k_dec = htl.k_dec.data();
+
+        auto decay_ratio = [lg](uint32_t i, uint32_t j) noexcept -> float {
+            const double d = lg[i] - lg[j];
+            return (d <= -80.0) ? 0.0f : static_cast<float>(std::exp(d));
+        };
+
+        for (uint32_t hd = h_beg; hd < h_end; ++hd) {
+            float* S_h = s_state + static_cast<size_t>(hd) * head_s_elems;
+            const size_t q_ch0 = static_cast<size_t>(hd) * d_k;
+            const size_t k_ch0 = s0 + static_cast<size_t>(hd) * d_k;
+            const size_t v_ch0 = s1 + static_cast<size_t>(hd) * d_v;
+            const size_t g_off = s4 + static_cast<size_t>(hd) * d_v;
+
+            for (uint32_t t0 = 0u; t0 < T; t0 += C_cfg) {
+                const uint32_t C = std::min<uint32_t>(C_cfg, T - t0);
+
+                // 1. Prepare chunk Q, K, V (with Conv1D + SiLU + L2 norm) and gates A, B, log-cumprod lg
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* p_t = proj_ptr + static_cast<size_t>(t0 + i) * fused_rows;
+                    float* qi = Q + static_cast<size_t>(i) * d_k;
+                    float* ki = K + static_cast<size_t>(i) * d_k;
+                    float* vi = V + static_cast<size_t>(i) * d_v;
+                    if (use_conv) {
+                        auto step_c = [&](size_t ch) noexcept -> float {
+                            float* crow = conv_state + ch * conv_width;
+                            const float* wrow = conv_w + ch * conv_width;
+                            float acc = 0.0f;
+                            for (uint32_t w = 0u; w + 1u < conv_width; ++w) {
+                                const float sv = crow[w + 1u];
+                                crow[w] = sv;
+                                acc += sv * wrow[w];
+                            }
+                            const float xv = p_t[ch];
+                            crow[conv_width - 1u] = xv;
+                            acc += xv * wrow[conv_width - 1u];
+                            return silu_hybrid_f32(acc);
+                        };
+                        for (uint32_t j = 0u; j < d_k; ++j) qi[j] = step_c(q_ch0 + j);
+                        for (uint32_t j = 0u; j < d_k; ++j) ki[j] = step_c(k_ch0 + j);
+                        for (uint32_t j = 0u; j < d_v; ++j) vi[j] = step_c(v_ch0 + j);
+                    } else {
+                        std::memcpy(qi, p_t + q_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                        std::memcpy(ki, p_t + k_ch0, static_cast<size_t>(d_k) * sizeof(float));
+                        std::memcpy(vi, p_t + v_ch0, static_cast<size_t>(d_v) * sizeof(float));
+                    }
+                    l2_norm_hybrid_inplace(qi, d_k);
+                    l2_norm_hybrid_inplace(ki, d_k);
+
+                    const float a_raw = p_t[s2 + hd];
+                    const float b_raw = p_t[s3 + hd];
+                    float a_val = 0.0f;
+                    if (a_log_or_null) {
+                        const float dt = a_raw + (dt_bias_or_null ? dt_bias_or_null[hd] : 0.0f);
+                        const float sp = (dt > 20.0f) ? dt : std::log1p(std::exp(dt));
+                        const float g = -std::exp(a_log_or_null[hd]) * sp;
+                        a_val = std::exp(std::max(-40.0f, std::min(0.0f, g)));
+                    } else {
+                        const float dt = dt_bias_or_null ? (a_raw + dt_bias_or_null[hd]) : a_raw;
+                        a_val = sigmoid_hybrid_f32(dt);
+                    }
+                    B[i] = sigmoid_hybrid_f32(b_raw);
+                    const double la = std::log(std::max(static_cast<double>(a_val), 1e-30));
+                    lg[i] = (i == 0u) ? la : (lg[i - 1u] + la);
+                    G[i] = (lg[i] <= -80.0) ? 0.0f : static_cast<float>(std::exp(lg[i]));
+                }
+
+                // 2. Build WY lower-unit-triangular inverse T_wy = (I + L)^-1
+                //    where L[i, j] = b_i * (G_i / G_j) * (k_i^T k_j) for j < i
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* ki = K + static_cast<size_t>(i) * d_k;
+                    float* trow = T_wy + static_cast<size_t>(i) * C;
+                    for (uint32_t j = 0u; j < i; ++j) {
+                        L_row[j] = B[i] * decay_ratio(i, j) * dot_f32(ki, K + static_cast<size_t>(j) * d_k, d_k);
+                    }
+                    trow[i] = 1.0f;
+                    for (uint32_t j = 0u; j < i; ++j) {
+                        float acc = 0.0f;
+                        for (uint32_t p = j; p < i; ++p) {
+                            acc -= L_row[p] * T_wy[static_cast<size_t>(p) * C + j];
+                        }
+                        trow[j] = acc;
+                    }
+                }
+
+                // 3. Form RHS[i] = b_i * (v_i - G_i * (k_i^T S_h)) and apply W_eff = T_wy @ RHS
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* ki = K + static_cast<size_t>(i) * d_k;
+                    const float* vi = V + static_cast<size_t>(i) * d_v;
+                    std::memset(k_st, 0, static_cast<size_t>(d_v) * sizeof(float));
+                    const float gi = G[i];
+                    if (gi > 0.0f) {
+                        for (uint32_t r = 0u; r < d_k; ++r) {
+                            axpy_f32(k_st, gi * ki[r], S_h + static_cast<size_t>(r) * d_v, d_v);
+                        }
+                    }
+                    const float bi = B[i];
+                    float* rr = RHS + static_cast<size_t>(i) * d_v;
+                    for (uint32_t c = 0u; c < d_v; ++c) {
+                        rr[c] = bi * (vi[c] - k_st[c]);
+                    }
+                }
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* trow = T_wy + static_cast<size_t>(i) * C;
+                    float* wi = W_eff + static_cast<size_t>(i) * d_v;
+                    std::memcpy(wi, RHS + static_cast<size_t>(i) * d_v, static_cast<size_t>(d_v) * sizeof(float));
+                    for (uint32_t p = 0u; p < i; ++p) {
+                        axpy_f32(wi, trow[p], RHS + static_cast<size_t>(p) * d_v, d_v);
+                    }
+                }
+
+                // 4. Chunk outputs: y_i = G_i * (q_i^T S_h) + sum_{j<=i} (G_i/G_j)(q_i^T k_j) W_eff[j]
+                //    followed by per-head RMSNorm * SiLU(gate)
+                for (uint32_t i = 0u; i < C; ++i) {
+                    const float* qi = Q + static_cast<size_t>(i) * d_k;
+                    std::memset(q_st, 0, static_cast<size_t>(d_v) * sizeof(float));
+                    const float gi = G[i];
+                    if (gi > 0.0f) {
+                        for (uint32_t r = 0u; r < d_k; ++r) {
+                            axpy_f32(q_st, gi * qi[r], S_h + static_cast<size_t>(r) * d_v, d_v);
+                        }
+                    }
+                    std::memcpy(y_tmp, q_st, static_cast<size_t>(d_v) * sizeof(float));
+                    for (uint32_t j = 0u; j <= i; ++j) {
+                        const float dr = decay_ratio(i, j);
+                        if (dr > 0.0f) {
+                            const float coeff = dr * dot_f32(qi, K + static_cast<size_t>(j) * d_k, d_k);
+                            axpy_f32(y_tmp, coeff, W_eff + static_cast<size_t>(j) * d_v, d_v);
+                        }
+                    }
+                    const float inv_rms = 1.0f / std::sqrt(sum_sq_f32(y_tmp, d_v) * inv_dv + rms_eps);
+                    const float* p_t = proj_ptr + static_cast<size_t>(t0 + i) * fused_rows;
+                    const float* g_ptr = p_t + g_off;
+                    float* yn_dst = ynorm_ptr + static_cast<size_t>(t0 + i) * v_dim + static_cast<size_t>(hd) * d_v;
+                    for (uint32_t c = 0u; c < d_v; ++c) {
+                        const float nw = norm_w_or_null ? norm_w_or_null[c] : 1.0f;
+                        yn_dst[c] = (y_tmp[c] * inv_rms * nw) * silu_hybrid_f32(g_ptr[c]);
+                    }
+                }
+
+                // 5. End-of-chunk state update: S_h = G_{C-1} * S_h + sum_j (G_{C-1}/G_j) * k_j * W_eff[j]^T
+                const float g_last = G[C - 1u];
+                for (uint32_t r = 0u; r < d_k; ++r) {
+                    float* srow = S_h + static_cast<size_t>(r) * d_v;
+                    scale_copy_f32(srow, g_last, srow, d_v);
+                }
+                for (uint32_t j = 0u; j < C; ++j) {
+                    const float dr = decay_ratio(C - 1u, j);
+                    if (dr == 0.0f) continue;
+                    scale_copy_f32(k_dec, dr, K + static_cast<size_t>(j) * d_k, d_k);
+                    const float* wj = W_eff + static_cast<size_t>(j) * d_v;
+                    for (uint32_t r = 0u; r < d_k; ++r) {
+                        axpy_f32(S_h + static_cast<size_t>(r) * d_v, k_dec[r], wj, d_v);
+                    }
+                }
+            }
+        }
+    };
+
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (num_heads > 1u && pool.num_threads() > 1) {
+        pool.parallel_for_min(num_heads, 1u, run_head);
+    } else {
+        run_head(0u, num_heads);
+    }
+    const int32_t hrc = oom_err.load(std::memory_order_relaxed);
+    if (hrc != NEXUS_HYBRID_OK) return hrc;
+
+    gemm_nt_f32(ynorm_ptr, T, v_dim, w_out, H, out_td, true);
+    return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API int32_t nexus_lora_apply_f32(
+    const float* x_f32,
+    const float* lora_a_f32,
+    const float* lora_b_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t in_dim,
+    uint32_t rank,
+    uint32_t out_dim,
+    float scale
+) {
+    if (!x_f32 || !lora_a_f32 || !lora_b_f32 || !y_f32 ||
+        M == 0u || in_dim == 0u || rank == 0u || rank > 64u || out_dim == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    if (scale == 0.0f) return NEXUS_HYBRID_OK;
+
+    alignas(32) float mid[64];
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    for (uint32_t m = 0u; m < M; ++m) {
+        const float* x_row = x_f32 + static_cast<size_t>(m) * in_dim;
+        uint32_t r = 0u;
+        for (; r + 4u <= rank; r += 4u) {
+            float d4[4];
+            dot_4x1_hybrid_f32(
+                lora_a_f32 + static_cast<size_t>(r + 0u) * in_dim,
+                lora_a_f32 + static_cast<size_t>(r + 1u) * in_dim,
+                lora_a_f32 + static_cast<size_t>(r + 2u) * in_dim,
+                lora_a_f32 + static_cast<size_t>(r + 3u) * in_dim,
+                x_row, in_dim, d4);
+            mid[r + 0u] = scale * d4[0];
+            mid[r + 1u] = scale * d4[1];
+            mid[r + 2u] = scale * d4[2];
+            mid[r + 3u] = scale * d4[3];
+        }
+        for (; r < rank; ++r) {
+            mid[r] = scale * dot_f32(x_row, lora_a_f32 + static_cast<size_t>(r) * in_dim, in_dim);
+        }
+        float* y_row = y_f32 + static_cast<size_t>(m) * out_dim;
+        auto run_o = [&](uint32_t o_beg, uint32_t o_end) noexcept {
+            uint32_t o = o_beg;
+            for (; o + 4u <= o_end; o += 4u) {
+                float d4[4];
+                dot_4x1_hybrid_f32(
+                    lora_b_f32 + static_cast<size_t>(o + 0u) * rank,
+                    lora_b_f32 + static_cast<size_t>(o + 1u) * rank,
+                    lora_b_f32 + static_cast<size_t>(o + 2u) * rank,
+                    lora_b_f32 + static_cast<size_t>(o + 3u) * rank,
+                    mid, rank, d4);
+                y_row[o + 0u] += d4[0];
+                y_row[o + 1u] += d4[1];
+                y_row[o + 2u] += d4[2];
+                y_row[o + 3u] += d4[3];
+            }
+            for (; o < o_end; ++o) {
+                y_row[o] += dot_f32(lora_b_f32 + static_cast<size_t>(o) * rank, mid, rank);
+            }
+        };
+        if (static_cast<size_t>(out_dim) * rank >= 65536u && out_dim >= 64u && pool.num_threads() > 1) {
+            pool.parallel_for_min(out_dim, 16u, run_o);
+        } else {
+            run_o(0u, out_dim);
+        }
+    }
+    return NEXUS_HYBRID_OK;
+}
+
+NEXUS_API int32_t nexus_sparse_indexer_topk_blocks_f32(
+    const float* q_blk_f32,
+    const float* k_blk_f32,
+    uint32_t num_q,
+    uint32_t num_blocks,
+    uint32_t dim,
+    uint32_t top_k,
+    uint32_t block_size,
+    int32_t* out_block_indices,
+    float* out_scores_or_null
+) {
+    (void)block_size;
+    if (!q_blk_f32 || !k_blk_f32 || !out_block_indices ||
+        num_q == 0u || num_blocks == 0u || dim == 0u || top_k == 0u) {
+        return NEXUS_HYBRID_ERR_INVALID_ARG;
+    }
+    const uint32_t k_eff = std::min<uint32_t>(top_k, num_blocks);
+    std::atomic<int32_t> oom_err{NEXUS_HYBRID_OK};
+    auto run_q = [&](uint32_t q_beg, uint32_t q_end) noexcept {
+        SparseBlockIdxTlScratch& tls = tl_sparse_block_idx_scratch();
+        try {
+            if (tls.scores.size() < num_blocks) tls.scores.resize(num_blocks);
+        } catch (...) {
+            oom_err.store(NEXUS_HYBRID_ERR_OOM, std::memory_order_relaxed);
+            return;
+        }
+        auto cmp = [](const ScoredIdx& a, const ScoredIdx& b) noexcept {
+            if (a.score != b.score) return a.score > b.score;
+            return a.idx < b.idx;
+        };
+        for (uint32_t q = q_beg; q < q_end; ++q) {
+            const float* qp = q_blk_f32 + static_cast<size_t>(q) * dim;
+            for (uint32_t b = 0u; b < num_blocks; ++b) {
+                tls.scores[b] = ScoredIdx{dot_f32(qp, k_blk_f32 + static_cast<size_t>(b) * dim, dim), static_cast<int32_t>(b)};
+            }
+            if (k_eff < num_blocks) {
+                std::partial_sort(tls.scores.begin(), tls.scores.begin() + k_eff, tls.scores.begin() + num_blocks, cmp);
+            } else {
+                std::sort(tls.scores.begin(), tls.scores.begin() + num_blocks, cmp);
+            }
+            int32_t* dst_idx = out_block_indices + static_cast<size_t>(q) * top_k;
+            float* dst_sc = out_scores_or_null ? (out_scores_or_null + static_cast<size_t>(q) * top_k) : nullptr;
+            for (uint32_t i = 0u; i < k_eff; ++i) {
+                dst_idx[i] = tls.scores[i].idx;
+                if (dst_sc) dst_sc[i] = tls.scores[i].score;
+            }
+            for (uint32_t i = k_eff; i < top_k; ++i) {
+                dst_idx[i] = -1;
+                if (dst_sc) dst_sc[i] = 0.0f;
+            }
+        }
+    };
+    auto& pool = nexus::io::nexus_global_spin_pool();
+    if (num_q > 1u && static_cast<size_t>(num_q) * num_blocks * dim >= 65536u && pool.num_threads() > 1) {
+        pool.parallel_for_min(num_q, 1u, run_q);
+    } else {
+        run_q(0u, num_q);
+    }
+    return oom_err.load(std::memory_order_relaxed);
 }
 
 } // extern "C"

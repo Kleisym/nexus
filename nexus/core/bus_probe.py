@@ -1,4 +1,4 @@
-"""NEXUS v59.0 FRONTIER — Startup Hardware Bus Probe, 4-Lane Partitioner & Auto-Launch Profiler.
+"""NEXUS v60.0 ABSOLUTE — Startup Hardware Bus Probe, 4-Lane Partitioner & Auto-Launch Profiler.
 
 Measures actual host RAM, sequential disk, and optional GPU RO-VRAM / D2D-VRAM /
 PCIe bandwidth via the native C-ABI probes, exposes honest roofline utilization
@@ -1296,7 +1296,227 @@ def compute_frontier_launch_profile(
     )
 
 
+@dataclass
+class AbsoluteAutoProfile:
+    """NEXUS v60.0 ABSOLUTE launch profile covering multi-backend GPU, adaptive MTP, Q8_K, MXFP4, batching & resumable prefill."""
+
+    version: str = "60.0.0"
+    codename: str = "ABSOLUTE"
+    format: str = "unknown"
+    structural_kind: str = "dense"
+    backend: str = "opencl"
+    available_backends: list[str] = field(default_factory=lambda: ["opencl", "cpu"])
+    metal_enabled: bool = False
+    context_tokens: int = 300000
+    ram_budget_bytes: int = 0
+    vram_budget_bytes: int = 0
+    adaptive_mtp_enabled: bool = True
+    mtp_k_min: int = 2
+    mtp_k_max: int = 6
+    adaptive_mtp_k: int = 4
+    tree_spec_enabled: bool = True
+    q8k_cpu_prefill: bool = True
+    q8k_prefill_min_m: int = 8
+    mxfp4_enabled: bool = True
+    mxfp4_qtype: int = 39
+    deltanet_chunk_wy: bool = False
+    continuous_batching: bool = True
+    max_batch_size: int = 16
+    prefill_checkpoint_interval: int = 4096
+    resumable_context_tokens: int = 300000
+    estimated_checkpoints_300k: int = 73
+    lora_path: str = ""
+    honest_single_tok_ceiling_tok_s: float = 0.0
+    physical_ceiling_disclosed: bool = True
+    base_frontier_profile: dict[str, Any] = field(default_factory=dict)
+    recommended_env: dict[str, str] = field(default_factory=dict)
+    honest_note: str = HONEST_AUTO_PROFILE_NOTE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": str(self.version),
+            "codename": str(self.codename),
+            "format": str(self.format),
+            "structural_kind": str(self.structural_kind),
+            "backend": str(self.backend),
+            "available_backends": [str(b) for b in self.available_backends],
+            "metal_enabled": bool(self.metal_enabled),
+            "context_tokens": int(self.context_tokens),
+            "ram_budget_bytes": int(self.ram_budget_bytes),
+            "vram_budget_bytes": int(self.vram_budget_bytes),
+            "adaptive_mtp_enabled": bool(self.adaptive_mtp_enabled),
+            "mtp_k_min": int(self.mtp_k_min),
+            "mtp_k_max": int(self.mtp_k_max),
+            "adaptive_mtp_k": int(self.adaptive_mtp_k),
+            "tree_spec_enabled": bool(self.tree_spec_enabled),
+            "q8k_cpu_prefill": bool(self.q8k_cpu_prefill),
+            "q8k_prefill_min_m": int(self.q8k_prefill_min_m),
+            "mxfp4_enabled": bool(self.mxfp4_enabled),
+            "mxfp4_qtype": int(self.mxfp4_qtype),
+            "deltanet_chunk_wy": bool(self.deltanet_chunk_wy),
+            "continuous_batching": bool(self.continuous_batching),
+            "max_batch_size": int(self.max_batch_size),
+            "prefill_checkpoint_interval": int(self.prefill_checkpoint_interval),
+            "resumable_context_tokens": int(self.resumable_context_tokens),
+            "estimated_checkpoints_300k": int(self.estimated_checkpoints_300k),
+            "lora_path": str(self.lora_path),
+            "honest_single_tok_ceiling_tok_s": round(float(self.honest_single_tok_ceiling_tok_s), 3),
+            "physical_ceiling_disclosed": bool(self.physical_ceiling_disclosed),
+            "base_frontier_profile": dict(self.base_frontier_profile),
+            "recommended_env": dict(self.recommended_env),
+            "honest_note": str(self.honest_note),
+        }
+
+
+def compute_absolute_launch_profile(
+    model_path_or_manifest: Any,
+    *,
+    ram_budget_bytes: int | None = None,
+    vram_budget_bytes: int | None = None,
+    bus_profile: Any = None,
+    context_tokens: int = 300000,
+    preferred_backend: str = "auto",
+    prefer_metal: bool = False,
+    mla_kv_mode: str = "auto",
+    has_engram: bool | None = None,
+    engram_bytes: int = 0,
+    mmproj_path: str | os.PathLike[str] | None = None,
+    vision_mode: str = "cpu",
+    draft_path: str | os.PathLike[str] | None = None,
+    expert_profile_path: str | os.PathLike[str] | None = None,
+    lora_path: str | os.PathLike[str] | None = None,
+    tree_spec: bool = True,
+    continuous_batch: bool = True,
+    max_batch_size: int = 16,
+    prefill_checkpoint_interval: int = 4096,
+) -> AbsoluteAutoProfile:
+    """Compute a complete NEXUS v60.0 ABSOLUTE launch profile across all GPU backends.
+
+    Covers OpenCL/CUDA/Vulkan/Metal backend selection, adaptive MTP K=2..6,
+    CPU Q8_K prefill, OCP MXFP4 (`qtype=39`), chunk-parallel DeltaNet WY,
+    continuous batching (`max_batch_size=16`), resumable 300k-token prefill
+    checkpointing (`4096` default interval), and honest physical-ceiling disclosure.
+    """
+    import sys as _sys
+
+    m = _coerce_manifest_dict(model_path_or_manifest)
+    frontier = compute_frontier_launch_profile(
+        model_path_or_manifest,
+        ram_budget_bytes=ram_budget_bytes,
+        vram_budget_bytes=vram_budget_bytes,
+        bus_profile=bus_profile,
+        context_tokens=max(128, int(context_tokens)),
+        mla_kv_mode=mla_kv_mode,
+        has_engram=has_engram,
+        engram_bytes=engram_bytes,
+        mmproj_path=mmproj_path,
+        vision_mode=vision_mode,
+        draft_path=draft_path,
+        expert_profile_path=expert_profile_path,
+    )
+    f_dict = frontier.to_dict()
+    base_d = f_dict.get("base_profile") if isinstance(f_dict.get("base_profile"), Mapping) else {}
+    ceiling_tok_s = float(base_d.get("honest_single_tok_ceiling_tok_s", 0.0) or 0.0)
+
+    avail_backends: list[str] = ["opencl", "vulkan", "cuda", "cpu"]
+    if _sys.platform == "darwin" or prefer_metal:
+        avail_backends = ["metal", "vulkan", "opencl", "cpu"]
+
+    req_be = str(preferred_backend or "auto").strip().lower()
+    if prefer_metal or req_be == "metal":
+        sel_backend = "metal"
+        metal_on = True
+    elif req_be in ("opencl", "cuda", "vulkan", "cpu"):
+        sel_backend = req_be
+        metal_on = False
+    else:
+        if _sys.platform == "darwin":
+            sel_backend = "metal"
+            metal_on = True
+        else:
+            sel_backend = "opencl"
+            metal_on = False
+
+    has_ssm = bool(m.get("has_ssm", False)) or "ssm" in str(m.get("structural_kind", "")).lower()
+    has_moe = bool(m.get("has_moe", False))
+    eff_vram_b = int(frontier.vram_budget_bytes)
+    eff_ram_b = int(frontier.ram_budget_bytes)
+    ckpt_iv = max(256, int(prefill_checkpoint_interval))
+    resumable_ctx = max(128, int(context_tokens))
+    est_ckpts = max(1, resumable_ctx // ckpt_iv) if resumable_ctx >= ckpt_iv else 0
+
+    # Adaptive MTP K=2..6 scaled by structure & available VRAM headroom.
+    if has_ssm:
+        mtp_k = 3
+    elif has_moe and eff_vram_b >= 4 * 1024 * 1024 * 1024:
+        mtp_k = 5
+    elif eff_vram_b >= 8 * 1024 * 1024 * 1024:
+        mtp_k = 6
+    elif eff_vram_b > 0:
+        mtp_k = 4
+    else:
+        mtp_k = 2
+
+    eff_batch = max(1, int(max_batch_size)) if continuous_batch else 1
+    lora_str = str(lora_path) if lora_path else ""
+
+    rec_env = dict(frontier.recommended_env)
+    rec_env.update(
+        {
+            "NEXUS_GPU_BACKEND": sel_backend,
+            "NEXUS_METAL": "1" if metal_on else "0",
+            "NEXUS_ADAPTIVE_MTP_K_MIN": "2",
+            "NEXUS_ADAPTIVE_MTP_K_MAX": "6",
+            "NEXUS_ADAPTIVE_MTP_K": str(mtp_k),
+            "NEXUS_TREE_SPEC": "1" if tree_spec else "0",
+            "NEXUS_Q8K_CPU_PREFILL": "1",
+            "NEXUS_MXFP4": "1",
+            "NEXUS_DELTANET_CHUNK_WY": "1" if has_ssm else "0",
+            "NEXUS_CONTINUOUS_BATCH": "1" if continuous_batch else "0",
+            "NEXUS_MAX_BATCH_SIZE": str(eff_batch),
+            "NEXUS_PREFILL_CHECKPOINT_INTERVAL": str(ckpt_iv),
+        }
+    )
+    if lora_str:
+        rec_env["NEXUS_LORA_PATH"] = lora_str
+
+    return AbsoluteAutoProfile(
+        version="60.0.0",
+        codename="ABSOLUTE",
+        format=str(frontier.format),
+        structural_kind=str(frontier.structural_kind),
+        backend=sel_backend,
+        available_backends=avail_backends,
+        metal_enabled=metal_on,
+        context_tokens=resumable_ctx,
+        ram_budget_bytes=eff_ram_b,
+        vram_budget_bytes=eff_vram_b,
+        adaptive_mtp_enabled=True,
+        mtp_k_min=2,
+        mtp_k_max=6,
+        adaptive_mtp_k=mtp_k,
+        tree_spec_enabled=bool(tree_spec),
+        q8k_cpu_prefill=True,
+        q8k_prefill_min_m=8,
+        mxfp4_enabled=True,
+        mxfp4_qtype=39,
+        deltanet_chunk_wy=has_ssm,
+        continuous_batching=bool(continuous_batch),
+        max_batch_size=eff_batch,
+        prefill_checkpoint_interval=ckpt_iv,
+        resumable_context_tokens=resumable_ctx,
+        estimated_checkpoints_300k=est_ckpts,
+        lora_path=lora_str,
+        honest_single_tok_ceiling_tok_s=ceiling_tok_s,
+        physical_ceiling_disclosed=True,
+        base_frontier_profile=f_dict,
+        recommended_env=rec_env,
+        honest_note=HONEST_AUTO_PROFILE_NOTE,
+    )
+
+
 __all__ = [
+    "AbsoluteAutoProfile",
     "AggregateBusProfile",
     "BusPartitionPlan",
     "FrontierAutoProfile",
@@ -1306,6 +1526,7 @@ __all__ = [
     "HONEST_PARTITION_NOTE",
     "HardwareBusProbe",
     "SupernovaAutoProfile",
+    "compute_absolute_launch_profile",
     "compute_auto_launch_profile",
     "compute_bus_partition_plan",
     "compute_bus_utilization_pct",

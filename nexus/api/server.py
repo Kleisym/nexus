@@ -1,4 +1,4 @@
-"""NEXUS v59.0 FRONTIER — Production Universal FastAPI Server.
+"""NEXUS v60.0 ABSOLUTE — Production Universal FastAPI Server.
 
 OpenAI- and Anthropic-compatible inference server with true token-by-token async
 streaming, JSON idle heartbeats, client-disconnect cancellation, tool calling,
@@ -40,6 +40,7 @@ from ..native_ffi import (
     _stream_gpu_stats_v6_to_dict,
     _stream_gpu_stats_v7_to_dict,
     _stream_gpu_stats_v8_to_dict,
+    _stream_gpu_stats_v9_to_dict,
     isa_name,
     native_available,
 )
@@ -103,6 +104,14 @@ _NATIVE_STREAM_TELEMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ("expert_profile_prewarmed_slots", "nexus_expert_profile_prewarmed_slots", "gauge", "Hot MoE expert VRAM slots prewarmed from expert profile."),
     ("companion_draft_proposals", "nexus_companion_draft_proposals_total", "counter", "Total companion draft tokens proposed."),
     ("companion_draft_accepted", "nexus_companion_draft_accepted_total", "counter", "Total companion draft tokens accepted."),
+    ("q8k_prefill_calls", "nexus_q8k_prefill_calls_total", "counter", "Total CPU Q8_K prefill GEMM calls."),
+    ("mxfp4_gemm_calls", "nexus_mxfp4_gemm_calls_total", "counter", "Total OCP MXFP4 GEMM calls."),
+    ("deltanet_wy_calls", "nexus_deltanet_wy_calls_total", "counter", "Total chunk-parallel DeltaNet WY calls."),
+    ("tree_spec_waves", "nexus_tree_spec_waves_total", "counter", "Total adaptive tree-speculative verify waves."),
+    ("tree_spec_accepted_tokens", "nexus_tree_spec_accepted_tokens_total", "counter", "Total accepted tokens from tree-speculative waves."),
+    ("lora_apply_calls", "nexus_lora_apply_calls_total", "counter", "Total hot-swap LoRA delta apply calls."),
+    ("prefix_checkpoints_saved", "nexus_prefix_checkpoints_saved_total", "counter", "Total resumable prefill prefix checkpoints saved."),
+    ("prefix_checkpoints_resumed", "nexus_prefix_checkpoints_resumed_total", "counter", "Total resumable prefill prefix checkpoints resumed."),
 )
 _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
     {
@@ -126,9 +135,18 @@ _ALWAYS_EXPORT_V56_TELEMETRY_KEYS: frozenset[str] = frozenset(
         "expert_profile_prewarmed_slots",
         "companion_draft_proposals",
         "companion_draft_accepted",
+        "q8k_prefill_calls",
+        "mxfp4_gemm_calls",
+        "deltanet_wy_calls",
+        "tree_spec_waves",
+        "tree_spec_accepted_tokens",
+        "lora_apply_calls",
+        "prefix_checkpoints_saved",
+        "prefix_checkpoints_resumed",
     }
 )
 _NATIVE_STREAM_SUBDICTS: tuple[str, ...] = (
+    "gpu_stats_v9",
     "gpu_stats_v8",
     "gpu_stats_v7",
     "gpu_stats_v6",
@@ -176,6 +194,74 @@ _MULTIMODAL_BLOCK_TYPES: frozenset[str] = frozenset(
         "audio",
     }
 )
+
+
+def _cancel_backend_safely(backend: Any) -> bool:
+    """Trigger lock-free cancellation on backend and/or underlying native runtime."""
+    called = False
+    if backend is None:
+        return False
+    ca = getattr(backend, "cancel_active", None)
+    if callable(ca):
+        try:
+            ca()
+            called = True
+        except Exception:
+            pass
+    sc = getattr(backend, "set_cancel", None)
+    if callable(sc):
+        try:
+            sc(1)
+            called = True
+        except Exception:
+            pass
+    rt = getattr(backend, "_rt", None)
+    if rt is not None:
+        rt_sc = getattr(rt, "set_cancel", None)
+        if callable(rt_sc):
+            try:
+                rt_sc(True)
+                called = True
+            except Exception:
+                pass
+    return called
+
+
+async def watch_client_disconnect(
+    request: Any,
+    backend: Any,
+    cancel_ev: threading.Event,
+    *,
+    stop_event: asyncio.Event | None = None,
+    counters: dict[str, int] | None = None,
+    interval_s: float = 0.10,
+) -> bool:
+    """Sub-250ms background watcher calling backend cancel immediately on client disconnect."""
+    poll_s = max(0.01, min(0.20, float(interval_s)))
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return False
+        if cancel_ev.is_set():
+            return True
+        is_disc = getattr(request, "is_disconnected", None)
+        if callable(is_disc):
+            try:
+                if await is_disc():
+                    cancel_ev.set()
+                    _cancel_backend_safely(backend)
+                    if counters is not None:
+                        counters["disconnect_cancels_total"] = int(counters.get("disconnect_cancels_total", 0)) + 1
+                    return True
+            except Exception:
+                pass
+        if stop_event is not None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_s)
+                return False
+            except asyncio.TimeoutError:
+                continue
+        else:
+            await asyncio.sleep(poll_s)
 
 
 def _is_data_uri(val: Any) -> bool:
@@ -2726,9 +2812,14 @@ def create_app(
         "embeddings_requests_total": 0,
         "dsml_tool_calls_parsed_total": 0,
         "reasoning_loop_recoveries_total": 0,
+        "disconnect_cancels_total": 0,
     }
     ttft_samples_s: deque[float] = deque(maxlen=512)
     itl_samples_s: deque[float] = deque(maxlen=2048)
+
+    from ..core.scheduler import ContinuousBatchScheduler
+
+    app.state.continuous_scheduler = ContinuousBatchScheduler(max_batch_size=16)
 
     app.state.backend = backend
     app.state.diffusion_backend = diffusion_backend
@@ -2995,6 +3086,7 @@ def create_app(
             "kv_crc32_failures_total": kv_crc32_failures,
             "degeneration_events_total": backend_degen_events + counters["degeneration_events_total"],
             "prefill_cancellations_total": backend_prefill_cancellations + counters["prefill_cancellations_total"],
+            "disconnect_cancels_total": counters["disconnect_cancels_total"],
             "first_read_ingests_total": counters["first_read_ingests_total"],
             "first_read_tokens_saved_total": counters["first_read_tokens_saved_total"],
             "multimodal_ingests_total": counters["multimodal_ingests_total"],
@@ -3171,10 +3263,23 @@ def create_app(
                     f"# TYPE {ns_prom} {ns_type}",
                     f"{ns_prom} {int(rt.get(ns_key, 0))}",
                 ])
+        active_batch_seqs = 0
+        cs_obj = getattr(app.state, "continuous_scheduler", None)
+        if cs_obj is not None and callable(getattr(cs_obj, "stats", None)):
+            try:
+                active_batch_seqs = int(cs_obj.stats().get("active_seqs", 0))
+            except Exception:
+                active_batch_seqs = 0
         lines.extend([
             "# HELP nexus_effective_bus_multiplier Effective speculative bus multiplier ratio (NOT physical wire widening).",
             "# TYPE nexus_effective_bus_multiplier gauge",
             f"nexus_effective_bus_multiplier {float(rt.get('effective_bus_multiplier_x', 0.0)):.2f}",
+            "# HELP nexus_continuous_batch_active_seqs Active sequences currently running in ContinuousBatchScheduler.",
+            "# TYPE nexus_continuous_batch_active_seqs gauge",
+            f"nexus_continuous_batch_active_seqs {active_batch_seqs}",
+            "# HELP nexus_disconnect_cancels_total Total requests cancelled by sub-250ms client-disconnect watcher.",
+            "# TYPE nexus_disconnect_cancels_total counter",
+            f"nexus_disconnect_cancels_total {int(counters['disconnect_cancels_total'])}",
         ])
         active_pool: NexusModelPool | None = app.state.pool
         sched_running = 0
@@ -3582,6 +3687,16 @@ def create_app(
             out["gpu_stats_v8"] = dict(be_stats["gpu_stats_v8"])
         else:
             out["gpu_stats_v8"] = _stream_gpu_stats_v8_to_dict(None, v7_base=out["gpu_stats_v7"])
+        if isinstance(be_stats.get("gpu_stats_v9"), Mapping):
+            out["gpu_stats_v9"] = dict(be_stats["gpu_stats_v9"])
+        else:
+            out["gpu_stats_v9"] = _stream_gpu_stats_v9_to_dict(None, v8_base=out["gpu_stats_v8"])
+        cs_obj = getattr(app.state, "continuous_scheduler", None)
+        out["continuous_scheduler"] = (
+            cs_obj.stats()
+            if (cs_obj is not None and callable(getattr(cs_obj, "stats", None)))
+            else {"active_seqs": 0, "max_batch_size": 16}
+        )
         out["dsml_tool_calls_parsed_total"] = int(counters["dsml_tool_calls_parsed_total"]) + int(be_stats.get("dsml_tool_calls_parsed_total", 0) or 0)
         out["reasoning_loop_recoveries_total"] = int(counters["reasoning_loop_recoveries_total"]) + int(be_stats.get("reasoning_loop_recoveries_total", 0) or 0)
         out["effective_bus_multiplier_x"] = float(
@@ -4302,6 +4417,11 @@ def create_app(
                 "/v1/nexus/capabilities",
                 "/v1/nexus/bus-probe",
                 "/v1/nexus/auto-profile",
+                "/v1/nexus/frontier-profile",
+                "/v1/nexus/absolute-profile",
+                "/v1/nexus/scheduler/stats",
+                "/v1/nexus/lora/load",
+                "/v1/nexus/lora/unload",
                 "/v1/nexus/bandwidth/report",
                 "/v1/nexus/documents/ingest",
                 "/v1/nexus/documents/recall",
@@ -4449,6 +4569,224 @@ def create_app(
             expert_profile_path=expert_profile_path or getattr(be, "expert_profile_path", None),
         )
         return prof.to_dict()
+
+    @app.get("/v1/nexus/absolute-profile")
+    async def nexus_absolute_profile(
+        ctx: int = 300000,
+        ram_mb: int = 0,
+        vram_mb: int = 0,
+        backend: str = "auto",
+        metal: bool = False,
+        mla_kv_mode: str = "auto",
+        tree_spec: bool = True,
+        continuous_batch: bool = True,
+        max_batch_size: int = 16,
+        prefill_checkpoint_interval: int = 4096,
+        lora_path: str | None = None,
+        model_path: str | None = None,
+    ) -> dict[str, Any]:
+        from ..core.bus_probe import compute_absolute_launch_profile
+
+        if model_path is not None and "\x00" in model_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid model_path")
+        if lora_path is not None and "\x00" in lora_path:
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=400, detail="invalid lora_path")
+        be = getattr(app.state, "backend", None)
+        target_manifest: Any = None
+        cand_path_raw = model_path or getattr(be, "model_path", None)
+        if cand_path_raw:
+            cand_p = Path(str(cand_path_raw))
+            if cand_p.exists():
+                target_manifest = cand_p
+        if target_manifest is None:
+            be_stats: dict[str, Any] = {}
+            if be is not None and callable(getattr(be, "stats", None)):
+                try:
+                    raw_bs = be.stats()
+                    if isinstance(raw_bs, Mapping):
+                        be_stats = dict(raw_bs)
+                except Exception:
+                    be_stats = {}
+            target_manifest = {
+                "format": str(be_stats.get("source_format") or be_stats.get("native_format") or "unknown"),
+                "structural_kind": "dense",
+                "total_model_bytes": int(be_stats.get("total_model_bytes") or 0),
+                "num_layers": int(be_stats.get("num_layers") or 0),
+                "hidden_dim": int(be_stats.get("hidden_dim") or 0),
+                "vocab_size": int(be_stats.get("vocab_size") or 0),
+            }
+        prof = compute_absolute_launch_profile(
+            target_manifest,
+            ram_budget_bytes=(int(ram_mb) * 1024 * 1024 if int(ram_mb) > 0 else None),
+            vram_budget_bytes=(int(vram_mb) * 1024 * 1024 if int(vram_mb) > 0 else None),
+            context_tokens=max(128, int(ctx)),
+            preferred_backend=str(backend or "auto"),
+            prefer_metal=bool(metal),
+            mla_kv_mode=str(mla_kv_mode or "auto"),
+            lora_path=lora_path,
+            tree_spec=bool(tree_spec),
+            continuous_batch=bool(continuous_batch),
+            max_batch_size=max(1, int(max_batch_size)),
+            prefill_checkpoint_interval=max(256, int(prefill_checkpoint_interval)),
+        )
+        return prof.to_dict()
+
+    @app.get("/v1/nexus/scheduler/stats")
+    async def nexus_scheduler_stats() -> dict[str, Any]:
+        cs_obj = getattr(app.state, "continuous_scheduler", None)
+        snap = (
+            cs_obj.stats()
+            if (cs_obj is not None and callable(getattr(cs_obj, "stats", None)))
+            else {"active_seqs": 0, "running_seqs": 0, "waiting_seqs": 0, "max_batch_size": 16}
+        )
+        return {"version": __version__, "codename": CODENAME, **snap}
+
+    @app.post("/v1/nexus/lora/load")
+    async def nexus_lora_load(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON body"}, status_code=400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"ok": False, "error": "JSON object required"}, status_code=400)
+        try:
+            layer_idx = int(body.get("layer_idx", 0))
+            rank = int(body.get("rank", 8))
+            scale = float(body.get("scale", 1.0))
+        except (TypeError, ValueError):
+            return JSONResponse(
+                {"ok": False, "error": "layer_idx, rank, and scale must be numeric"},
+                status_code=400,
+            )
+        if layer_idx < 0:
+            return JSONResponse({"ok": False, "error": "layer_idx must be >= 0"}, status_code=400)
+        if rank < 1 or rank > 64:
+            return JSONResponse({"ok": False, "error": "rank must be in [1, 64]"}, status_code=400)
+        if not math.isfinite(scale):
+            return JSONResponse({"ok": False, "error": "scale must be finite"}, status_code=400)
+        be = getattr(app.state, "backend", None)
+        if be is None:
+            return JSONResponse({"ok": False, "error": "no backend attached"}, status_code=503)
+        attach_fn = getattr(be, "attach_lora", None)
+        if not callable(attach_fn):
+            return JSONResponse(
+                {"ok": False, "error": "backend does not support hot-swap LoRA"},
+                status_code=501,
+            )
+        import numpy as _np
+
+        a_raw = body.get("a")
+        if a_raw is None:
+            a_raw = body.get("lora_a")
+        b_raw = body.get("b")
+        if b_raw is None:
+            b_raw = body.get("lora_b")
+        if (a_raw is None) != (b_raw is None):
+            return JSONResponse(
+                {"ok": False, "error": "both a and b LoRA matrices are required together"},
+                status_code=400,
+            )
+        if a_raw is not None and b_raw is not None:
+            def _elem_count(obj: Any) -> int:
+                if isinstance(obj, _np.ndarray):
+                    return int(obj.size)
+                if isinstance(obj, (list, tuple)):
+                    total = 0
+                    for row in obj:
+                        if isinstance(row, (list, tuple)):
+                            total += len(row)
+                        else:
+                            total += 1
+                    return total
+                return 0
+
+            max_lora_elems = 64 * 65536
+            if _elem_count(a_raw) > max_lora_elems or _elem_count(b_raw) > max_lora_elems:
+                return JSONResponse(
+                    {"ok": False, "error": f"LoRA matrix exceeds element cap ({max_lora_elems})"},
+                    status_code=400,
+                )
+            try:
+                a_arr = _np.ascontiguousarray(a_raw, dtype=_np.float32)
+                b_arr = _np.ascontiguousarray(b_raw, dtype=_np.float32)
+            except (TypeError, ValueError):
+                return JSONResponse(
+                    {"ok": False, "error": "LoRA a and b must be convertible to float32 arrays"},
+                    status_code=400,
+                )
+            if a_arr.size > max_lora_elems or b_arr.size > max_lora_elems:
+                return JSONResponse(
+                    {"ok": False, "error": f"LoRA matrix exceeds element cap ({max_lora_elems})"},
+                    status_code=400,
+                )
+            if a_arr.ndim != 2 or b_arr.ndim != 2:
+                return JSONResponse(
+                    {"ok": False, "error": "LoRA a and b must be 2D matrices"},
+                    status_code=400,
+                )
+            if a_arr.shape[0] != rank or b_arr.shape[1] != rank:
+                return JSONResponse(
+                    {"ok": False, "error": "expected a.shape[0] == rank and b.shape[1] == rank"},
+                    status_code=400,
+                )
+            if a_arr.shape[1] != b_arr.shape[0] or a_arr.shape[1] == 0:
+                return JSONResponse(
+                    {"ok": False, "error": "expected non-empty matching hidden dim a.shape[1] == b.shape[0]"},
+                    status_code=400,
+                )
+            be_hidden = 0
+            try:
+                rt_obj = getattr(be, "_rt", None)
+                if rt_obj is not None:
+                    be_hidden = int(getattr(rt_obj, "_hidden_dim", 0) or 0)
+                if be_hidden <= 0 and callable(getattr(be, "stats", None)):
+                    be_st = be.stats()
+                    if isinstance(be_st, Mapping):
+                        be_hidden = int(be_st.get("hidden_dim", 0) or 0)
+            except Exception:
+                be_hidden = 0
+            if be_hidden > 0 and int(a_arr.shape[1]) != be_hidden:
+                return JSONResponse(
+                    {"ok": False, "error": f"LoRA hidden dim {a_arr.shape[1]} != backend hidden_dim {be_hidden}"},
+                    status_code=400,
+                )
+            if not (_np.all(_np.isfinite(a_arr)) and _np.all(_np.isfinite(b_arr))):
+                return JSONResponse(
+                    {"ok": False, "error": "LoRA a and b must contain only finite values"},
+                    status_code=400,
+                )
+            res = attach_fn(layer_idx, rank, scale, a_arr, b_arr)
+            return JSONResponse(res if isinstance(res, dict) else {"ok": bool(res)})
+        # Metadata-only load request when adapter weights are provided via path
+        meta_path = str(body.get("path") or "")
+        if "\x00" in meta_path:
+            return JSONResponse({"ok": False, "error": "invalid path containing NUL byte"}, status_code=400)
+        return JSONResponse(
+            {
+                "ok": True,
+                "layer_idx": layer_idx,
+                "rank": rank,
+                "scale": scale,
+                "path": meta_path,
+                "native_attached": False,
+                "note": "metadata accepted; provide float32 a/b arrays for live native attachment",
+            }
+        )
+
+    @app.post("/v1/nexus/lora/unload")
+    async def nexus_lora_unload() -> JSONResponse:
+        be = getattr(app.state, "backend", None)
+        if be is None:
+            return JSONResponse({"ok": True, "native_detached": False, "adapters_removed": 0})
+        detach_fn = getattr(be, "detach_lora", None)
+        if not callable(detach_fn):
+            return JSONResponse({"ok": True, "native_detached": False, "adapters_removed": 0})
+        res = detach_fn()
+        return JSONResponse(res if isinstance(res, dict) else {"ok": bool(res)})
 
     @app.get("/v1/nexus/bandwidth/report")
     async def nexus_bandwidth_report() -> dict[str, Any]:
@@ -4831,15 +5169,24 @@ def create_app(
 
                 ntask: asyncio.Task[Any] | None = None
                 ping_wait = max(0.05, float(ping_interval_s))
-                poll_s = min(0.25, ping_wait)
+                poll_s = min(0.10, ping_wait)
                 last_hb_t = time.perf_counter()
+                disc_stop_ev = asyncio.Event()
+                disc_task = asyncio.create_task(
+                    watch_client_disconnect(
+                        request,
+                        app.state.backend,
+                        resp_cancel_ev,
+                        stop_event=disc_stop_ev,
+                        counters=counters,
+                        interval_s=0.10,
+                    )
+                )
                 try:
                     while True:
-                        if await request.is_disconnected():
+                        if resp_cancel_ev.is_set() or await request.is_disconnected():
                             resp_cancel_ev.set()
-                            ca = getattr(app.state.backend, "cancel_active", None)
-                            if callable(ca):
-                                ca()
+                            _cancel_backend_safely(app.state.backend)
                             if not acc_text:
                                 counters["prefill_cancellations_total"] += 1
                             break
@@ -4847,11 +5194,9 @@ def create_app(
                             ntask = asyncio.create_task(_nx())
                         done_s, _ = await asyncio.wait({ntask}, timeout=poll_s)
                         if not done_s:
-                            if await request.is_disconnected():
+                            if resp_cancel_ev.is_set() or await request.is_disconnected():
                                 resp_cancel_ev.set()
-                                ca = getattr(app.state.backend, "cancel_active", None)
-                                if callable(ca):
-                                    ca()
+                                _cancel_backend_safely(app.state.backend)
                                 if not acc_text:
                                     counters["prefill_cancellations_total"] += 1
                                 break
@@ -4881,11 +5226,15 @@ def create_app(
                             dev = {"type": "response.output_text.delta", "delta": piece}
                             yield f"event: response.output_text.delta\ndata: {json.dumps(dev)}\n\n"
                 finally:
+                    disc_stop_ev.set()
+                    disc_task.cancel()
+                    try:
+                        await disc_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                     if ntask is not None and not ntask.done():
                         resp_cancel_ev.set()
-                        ca = getattr(app.state.backend, "cancel_active", None)
-                        if callable(ca):
-                            ca()
+                        _cancel_backend_safely(app.state.backend)
                         ntask.cancel()
                         try:
                             await ntask
@@ -5057,15 +5406,27 @@ def create_app(
                 _END = object()
                 next_task: asyncio.Task[Any] | None = None
                 ping_wait_s = max(0.05, float(ping_interval_s))
-                poll_s = min(0.25, ping_wait_s)
+                poll_s = min(0.10, ping_wait_s)
                 last_hb_t = time.perf_counter()
                 oai_cancel_ev = threading.Event()
                 stream_opts = {**options, "cancel_event": oai_cancel_ev}
                 token_iter = None
                 eff_be = None
+                oai_disc_stop = asyncio.Event()
+                oai_disc_task: asyncio.Task[Any] | None = None
 
                 try:
                     eff_be = lease.handle if lease is not None else app.state.backend
+                    oai_disc_task = asyncio.create_task(
+                        watch_client_disconnect(
+                            request,
+                            eff_be,
+                            oai_cancel_ev,
+                            stop_event=oai_disc_stop,
+                            counters=counters,
+                            interval_s=0.10,
+                        )
+                    )
                     use_server_guard = not _backend_has_guard(eff_be)
                     guard = _try_create_degeneration_guard() if use_server_guard else None
 
@@ -5092,11 +5453,9 @@ def create_app(
                             return _END
 
                     while True:
-                        if await request.is_disconnected():
+                        if oai_cancel_ev.is_set() or await request.is_disconnected():
                             oai_cancel_ev.set()
-                            ca = getattr(eff_be, "cancel_active", None)
-                            if callable(ca):
-                                ca()
+                            _cancel_backend_safely(eff_be)
                             if t_prev is None:
                                 counters["prefill_cancellations_total"] += 1
                             finish_reason = "cancelled"
@@ -5105,11 +5464,9 @@ def create_app(
                             next_task = asyncio.create_task(_next_ev())
                         done_set, _ = await asyncio.wait({next_task}, timeout=poll_s)
                         if not done_set:
-                            if await request.is_disconnected():
+                            if oai_cancel_ev.is_set() or await request.is_disconnected():
                                 oai_cancel_ev.set()
-                                ca = getattr(eff_be, "cancel_active", None)
-                                if callable(ca):
-                                    ca()
+                                _cancel_backend_safely(eff_be)
                                 if t_prev is None:
                                     counters["prefill_cancellations_total"] += 1
                                 finish_reason = "cancelled"
@@ -5289,11 +5646,16 @@ def create_app(
                             yield f"data: {json.dumps(usage_chunk)}\n\n"
                         yield "data: [DONE]\n\n"
                 finally:
+                    oai_disc_stop.set()
+                    if oai_disc_task is not None:
+                        oai_disc_task.cancel()
+                        try:
+                            await oai_disc_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
                     if next_task is not None and not next_task.done():
                         oai_cancel_ev.set()
-                        ca = getattr(eff_be, "cancel_active", None)
-                        if callable(ca):
-                            ca()
+                        _cancel_backend_safely(eff_be)
                         next_task.cancel()
                         try:
                             await next_task
@@ -5537,15 +5899,24 @@ def create_app(
 
                 next_task: asyncio.Task[Any] | None = None
                 ping_wait_s = max(0.05, float(ping_interval_s))
-                poll_s = min(0.25, ping_wait_s)
+                poll_s = min(0.10, ping_wait_s)
                 last_hb_t = time.perf_counter()
+                ant_disc_stop = asyncio.Event()
+                ant_disc_task = asyncio.create_task(
+                    watch_client_disconnect(
+                        request,
+                        eff_be,
+                        ant_cancel_ev,
+                        stop_event=ant_disc_stop,
+                        counters=counters,
+                        interval_s=0.10,
+                    )
+                )
                 try:
                     while True:
-                        if await request.is_disconnected():
+                        if ant_cancel_ev.is_set() or await request.is_disconnected():
                             ant_cancel_ev.set()
-                            ca = getattr(eff_be, "cancel_active", None)
-                            if callable(ca):
-                                ca()
+                            _cancel_backend_safely(eff_be)
                             if t_prev is None:
                                 counters["prefill_cancellations_total"] += 1
                             ant_cancelled = True
@@ -5554,11 +5925,9 @@ def create_app(
                             next_task = asyncio.create_task(_next_ev())
                         done_set, _ = await asyncio.wait({next_task}, timeout=poll_s)
                         if not done_set:
-                            if await request.is_disconnected():
+                            if ant_cancel_ev.is_set() or await request.is_disconnected():
                                 ant_cancel_ev.set()
-                                ca = getattr(eff_be, "cancel_active", None)
-                                if callable(ca):
-                                    ca()
+                                _cancel_backend_safely(eff_be)
                                 if t_prev is None:
                                     counters["prefill_cancellations_total"] += 1
                                 ant_cancelled = True
@@ -5681,11 +6050,15 @@ def create_app(
                         }
                         yield f"event: content_block_delta\ndata: {json.dumps(cb_delta)}\n\n"
                 finally:
+                    ant_disc_stop.set()
+                    ant_disc_task.cancel()
+                    try:
+                        await ant_disc_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
                     if next_task is not None and not next_task.done():
                         ant_cancel_ev.set()
-                        ca = getattr(eff_be, "cancel_active", None)
-                        if callable(ca):
-                            ca()
+                        _cancel_backend_safely(eff_be)
                         next_task.cancel()
                         try:
                             await next_task

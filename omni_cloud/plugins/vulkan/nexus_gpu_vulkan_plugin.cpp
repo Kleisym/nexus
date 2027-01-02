@@ -1,15 +1,16 @@
-// NEXUS v59.0 FRONTIER Vulkan Compute Backend Plugin (ABI v3.1 + v2, default OFF).
-// Uses 31 build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
+// NEXUS v60.0 ABSOLUTE Vulkan Compute Backend Plugin (ABI v4/v3.1/v2, default OFF).
+// Uses 36 build-time compiled GLSL subgroup compute shaders via cmake/embed_spv.cmake (zero committed .spv).
 // Features:
 //   - Persistent scratch buffers (scratch_x, scratch_y, scratch_x_rot, scratch_ids, scratch_argmax_parts, d_e8_lut, d_iq1_grid)
 //   - Reusable command buffer + fence (replaces per-dispatch alloc/free + vkQueueWaitIdle)
 //   - DEVICE_LOCAL weight staging buffers with host-visible staging fallback
 //   - Quantized & dense formats: F16 (1), Q4_0 (2), Q8_0 (8), Q3_K (11), Q4_K (12), Q6_K (14),
-//     IQ4_XS (23), IQ1_M (29), BF16 (30), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
+//     IQ4_XS (23), IQ1_M (29), BF16 (30), MXFP4 (39), NXQ4_H (40), NXQ2_H (41), NXQ2_E8 (43) + FWHT-32
 //   - Device primitives: rmsnorm, silu_mul, add_inplace, rope_and_kv_write, qkv_norm_rope_kv,
-//     gqa_attention, deltanet_recur, argmax_rows, batch_argmax, ple_combine_norm, res_norm_chain_scaled,
-//     ple_tail_chain, row_argmax_prob, kv_write_k8v4_rot, gqa_swa_attend_k8v4_rot,
-//     mla_kv_pack_q4, mla_attend_paged_q4, sparse_indexer_scores, iq1_m_gemv_w64
+//     gqa_attention, deltanet_recur, deltanet_chunk_wy, tree_spec_attend, argmax_rows, batch_argmax,
+//     ple_combine_norm, res_norm_chain_scaled, ple_tail_chain, row_argmax_prob, kv_write_k8v4_rot,
+//     gqa_swa_attend_k8v4_rot, mla_kv_pack_q4, mla_attend_paged_q4, flash_mla_decode_fp4,
+//     sparse_indexer_scores, iq1_m_gemv_w64, lora_delta_add, mxfp4_gemv_w64
 
 #include "cloud/nexus_gpu_plugin_abi.h"
 #include "kernels/nexus_iq_tables.hpp"
@@ -49,6 +50,11 @@
 #include "mla_attend_paged_q4_spv.hpp"
 #include "sparse_indexer_scores_spv.hpp"
 #include "iq1_m_gemv_w64_spv.hpp"
+#include "deltanet_chunk_wy_spv.hpp"
+#include "tree_spec_attend_spv.hpp"
+#include "flash_mla_decode_fp4_spv.hpp"
+#include "lora_delta_add_spv.hpp"
+#include "mxfp4_gemv_w64_spv.hpp"
 #endif
 
 #include <algorithm>
@@ -69,7 +75,7 @@
 
 namespace {
 
-// v59.0 FRONTIER compute shader registry (31 shaders total; compiled at build time, zero committed .spv).
+// v60.0 ABSOLUTE compute shader registry (36 shaders total; compiled at build time, zero committed .spv).
 [[maybe_unused]] constexpr const char* kVkShaderRegistry[] = {
     "q4_0_gemv", "q8_0_gemv", "bf16_gemv", "f16_gemv",
     "q4_k_gemv", "q6_k_gemv", "iq4_xs_gemv", "q3_k_gemv",
@@ -81,10 +87,13 @@ namespace {
     "ple_tail_chain", "row_argmax_prob",
     "kv_write_k8v4_rot", "gqa_swa_attend_k8v4_rot",
     "mla_kv_pack_q4", "mla_attend_paged_q4",
-    "sparse_indexer_scores", "iq1_m_gemv_w64"
+    "sparse_indexer_scores", "iq1_m_gemv_w64",
+    "deltanet_chunk_wy", "tree_spec_attend",
+    "flash_mla_decode_fp4", "lora_delta_add",
+    "mxfp4_gemv_w64"
 };
-static_assert(sizeof(kVkShaderRegistry) / sizeof(kVkShaderRegistry[0]) == 31u,
-              "NEXUS v59.0 FRONTIER Vulkan plugin must register 31 shaders");
+static_assert(sizeof(kVkShaderRegistry) / sizeof(kVkShaderRegistry[0]) == 36u,
+              "NEXUS v60.0 ABSOLUTE Vulkan plugin must register 36 shaders");
 
 static void set_err(char* err_buf, uint32_t err_cap, const std::string& msg) noexcept {
     if (!err_buf || err_cap == 0u) return;
@@ -104,6 +113,7 @@ static inline uint64_t vk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept
     if (qtype == 14) return static_cast<uint64_t>(cols / 256u) * 210ull;
     if (qtype == 23) return static_cast<uint64_t>(cols / 256u) * 136ull;
     if (qtype == 29) return static_cast<uint64_t>(cols / 256u) * 56ull;
+    if (qtype == 39) return static_cast<uint64_t>(cols / 32u) * 17ull;
     if (qtype == 41 || qtype == 43) return static_cast<uint64_t>(cols / 32u) * 10ull;
     return 0ull;
 }
@@ -111,7 +121,7 @@ static inline uint64_t vk_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept
 static inline bool vk_quant_valid(int32_t qtype, uint32_t cols) noexcept {
     if (cols == 0u) return false;
     if (qtype == 1 || qtype == 30) return true;
-    if (qtype == 2 || qtype == 8 || qtype == 40 || qtype == 41 || qtype == 43) {
+    if (qtype == 2 || qtype == 8 || qtype == 39 || qtype == 40 || qtype == 41 || qtype == 43) {
         return (cols % 32u) == 0u;
     }
     if (qtype == 11 || qtype == 12 || qtype == 14 || qtype == 23 || qtype == 29) {
@@ -187,6 +197,8 @@ struct VulkanCtx {
     VkPipe p_kv_write_k8v4_rot{}, p_gqa_swa_attend_k8v4_rot{};
     VkPipe p_mla_kv_pack_q4{}, p_mla_attend_paged_q4{};
     VkPipe p_sparse_indexer_scores{}, p_iq1_m{};
+    VkPipe p_deltanet_chunk_wy{}, p_tree_spec_attend{};
+    VkPipe p_flash_mla_decode_fp4{}, p_lora_delta_add{}, p_mxfp4_gemv_w64{};
     VkBuf scratch_x{}, scratch_y{}, scratch_x_rot{}, scratch_ids{}, scratch_argmax_parts{}, d_e8_lut{}, d_iq1_grid{};
     VkBuf scratch_gate{}, scratch_up{}, scratch_act{};
     std::unordered_map<uint64_t, VkQuantTensor> quant_tensors;
@@ -737,6 +749,9 @@ struct VulkanCtx {
             destroy_pipe(p_kv_write_k8v4_rot); destroy_pipe(p_gqa_swa_attend_k8v4_rot);
             destroy_pipe(p_mla_kv_pack_q4); destroy_pipe(p_mla_attend_paged_q4);
             destroy_pipe(p_sparse_indexer_scores); destroy_pipe(p_iq1_m);
+            destroy_pipe(p_deltanet_chunk_wy); destroy_pipe(p_tree_spec_attend);
+            destroy_pipe(p_flash_mla_decode_fp4); destroy_pipe(p_lora_delta_add);
+            destroy_pipe(p_mxfp4_gemv_w64);
             if (cmd_fence != VK_NULL_HANDLE) { vkDestroyFence(device, cmd_fence, nullptr); cmd_fence = VK_NULL_HANDLE; }
             if (cmd_buf != VK_NULL_HANDLE && cmd_pool != VK_NULL_HANDLE) {
                 vkFreeCommandBuffers(device, cmd_pool, 1u, &cmd_buf);
@@ -763,7 +778,9 @@ static uint64_t vk_caps() noexcept {
     caps |= NEXUS_GPU_CAP_QUANT | NEXUS_GPU_CAP_NXQ4_H | NEXUS_GPU_CAP_NXQ2_H |
             NEXUS_GPU_CAP_NXQ2_E8 | NEXUS_GPU_CAP_MLA_PAGED_Q4 |
             NEXUS_GPU_CAP_SPARSE_INDEXER | NEXUS_GPU_CAP_MOE_EXPERT_CACHE |
-            NEXUS_GPU_CAP_IQ1_M_NATIVE;
+            NEXUS_GPU_CAP_IQ1_M_NATIVE | NEXUS_GPU_CAP_FLASH_MLA_FP4 |
+            NEXUS_GPU_CAP_DELTANET_WY | NEXUS_GPU_CAP_TREE_SPEC_VERIFY |
+            NEXUS_GPU_CAP_MXFP4_NATIVE;
 #endif
     return caps;
 }
@@ -889,6 +906,11 @@ static int32_t vk_init(void* raw, uint32_t device_index, uint64_t vram_budget_by
     (void)c->create_pipe(nexus::vk_spv::k_mla_attend_paged_q4_spv, sizeof(nexus::vk_spv::k_mla_attend_paged_q4_spv), 8u, 36u, c->p_mla_attend_paged_q4);
     (void)c->create_pipe(nexus::vk_spv::k_sparse_indexer_scores_spv, sizeof(nexus::vk_spv::k_sparse_indexer_scores_spv), 4u, 28u, c->p_sparse_indexer_scores);
     (void)c->create_pipe(nexus::vk_spv::k_iq1_m_gemv_w64_spv, sizeof(nexus::vk_spv::k_iq1_m_gemv_w64_spv), 4u, 16u, c->p_iq1_m);
+    (void)c->create_pipe(nexus::vk_spv::k_deltanet_chunk_wy_spv, sizeof(nexus::vk_spv::k_deltanet_chunk_wy_spv), 7u, 28u, c->p_deltanet_chunk_wy);
+    (void)c->create_pipe(nexus::vk_spv::k_tree_spec_attend_spv, sizeof(nexus::vk_spv::k_tree_spec_attend_spv), 6u, 32u, c->p_tree_spec_attend);
+    (void)c->create_pipe(nexus::vk_spv::k_flash_mla_decode_fp4_spv, sizeof(nexus::vk_spv::k_flash_mla_decode_fp4_spv), 8u, 36u, c->p_flash_mla_decode_fp4);
+    (void)c->create_pipe(nexus::vk_spv::k_lora_delta_add_spv, sizeof(nexus::vk_spv::k_lora_delta_add_spv), 4u, 20u, c->p_lora_delta_add);
+    (void)c->create_pipe(nexus::vk_spv::k_mxfp4_gemv_w64_spv, sizeof(nexus::vk_spv::k_mxfp4_gemv_w64_spv), 3u, 16u, c->p_mxfp4_gemv_w64);
 #endif
     uint64_t dev_local = 0ull;
     for (uint32_t i = 0u; i < c->mem_props.memoryHeapCount; ++i) {
@@ -1061,6 +1083,7 @@ static bool vk_dispatch_quant_locked(VulkanCtx* c, const VkQuantTensor& qt, cons
         ok = c->dispatch_n(c->p_iq1_m, bs, 4u, pc, sizeof(pc), N, M, 1u);
     }
     else if (qt.qtype == 30) ok = c->dispatch3(c->p_bf16, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
+    else if (qt.qtype == 39) ok = c->dispatch3(c->p_mxfp4_gemv_w64, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 40) ok = c->dispatch3(c->p_nxq4, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 41) ok = c->dispatch3(c->p_nxq2, qt.storage, *x_use, by, pc, sizeof(pc), N, M, 1u);
     else if (qt.qtype == 43) {
@@ -1474,6 +1497,218 @@ static int32_t vk_moe_expert_exec_slot(void* r, uint64_t cache_id, uint32_t slot
     return 1;
 }
 
+static int32_t vk_flash_mla_decode_fp4(void* r, uint64_t d_q_nope, uint64_t d_q_pe,
+                                       uint64_t d_ckv_fp4, uint64_t d_kpe,
+                                       uint64_t d_block_table, uint64_t d_seq_lens,
+                                       uint64_t d_out, uint32_t M, uint32_t n_heads,
+                                       uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                       uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                       float scale, uint64_t d_tree_mask, int32_t io_bf16,
+                                       char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || n_heads == 0u || d_latent == 0u || (d_latent & 31u) != 0u ||
+        d_latent > 1024u || page_size == 0u) {
+        set_err(e, ec, "Vulkan flash_mla_decode_fp4: invalid args");
+        return 0;
+    }
+    const uint32_t min_stride = (d_latent >> 5u) * 17u;
+    const uint32_t stride = (slab_stride_bytes == 0u) ? min_stride : slab_stride_bytes;
+    if (stride < min_stride) {
+        set_err(e, ec, "Vulkan flash_mla_decode_fp4: slab_stride_bytes too small");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iqn = c->f32_bufs.find(d_q_nope);
+    auto islab = c->u32_bufs.find(d_ckv_fp4);
+    auto iout = c->f32_bufs.find(d_out);
+    if (!c->ready || c->p_flash_mla_decode_fp4.pipe == VK_NULL_HANDLE ||
+        iqn == c->f32_bufs.end() || islab == c->u32_bufs.end() || iout == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "flash_mla_decode_fp4");
+    }
+    const VkBuf* b_qp = &iqn->second;
+    const VkBuf* b_kp = &iqn->second;
+    if (d_rope > 0u) {
+        auto iqp = c->f32_bufs.find(d_q_pe);
+        auto ikp = c->f32_bufs.find(d_kpe);
+        if (iqp == c->f32_bufs.end() || ikp == c->f32_bufs.end()) {
+            set_err(e, ec, "Vulkan flash_mla_decode_fp4: missing q_pe/kpe");
+            return 0;
+        }
+        b_qp = &iqp->second;
+        b_kp = &ikp->second;
+    }
+    const bool has_bt = (d_block_table != 0ull && c->u32_bufs.count(d_block_table) != 0u);
+    const bool has_sl = (d_seq_lens != 0ull && c->u32_bufs.count(d_seq_lens) != 0u);
+    const bool has_tm = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask) != 0u);
+    const VkBuf* b_bt = has_bt ? &c->u32_bufs[d_block_table] : &islab->second;
+    const VkBuf* b_sl = has_sl ? &c->u32_bufs[d_seq_lens] : &islab->second;
+    const VkBuf* b_tm = has_tm ? &c->u32_bufs[d_tree_mask] : &islab->second;
+    const uint32_t flags = (has_bt ? 1u : 0u) | (has_sl ? 2u : 0u) | (has_tm ? 4u : 0u) | (io_bf16 ? 8u : 0u);
+    struct PushParams {
+        uint32_t M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, slab_stride_bytes;
+        float scale;
+        uint32_t flags;
+    } pc{M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq, stride, scale, flags};
+    static_assert(sizeof(PushParams) == 36u, "flash_mla_decode_fp4 push constants must be 36 bytes");
+    const VkBuf* bs[8]{&iqn->second, b_qp, &islab->second, b_kp, b_bt, b_sl, b_tm, &iout->second};
+    if (!c->dispatch_n(c->p_flash_mla_decode_fp4, bs, 8u, &pc, sizeof(pc), n_heads, M, 1u)) {
+        set_err(e, ec, "Vulkan flash_mla_decode_fp4 dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_deltanet_chunk_wy(void* r, uint64_t d_q, uint64_t d_k, uint64_t d_v,
+                                    uint64_t d_beta, uint64_t d_decay, uint64_t d_state_io,
+                                    uint64_t d_out, uint32_t M, uint32_t nqk, uint32_t nv,
+                                    uint32_t dk, uint32_t dv, uint32_t chunk_size,
+                                    char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || nqk == 0u || nv == 0u || dk == 0u || dv == 0u) {
+        set_err(e, ec, "Vulkan deltanet_chunk_wy: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q);
+    auto ik = c->f32_bufs.find(d_k);
+    auto iv = c->f32_bufs.find(d_v);
+    auto ib = c->f32_bufs.find(d_beta);
+    auto id = c->f32_bufs.find(d_decay);
+    auto is = c->f32_bufs.find(d_state_io);
+    auto io = c->f32_bufs.find(d_out);
+    if (!c->ready || c->p_deltanet_chunk_wy.pipe == VK_NULL_HANDLE ||
+        iq == c->f32_bufs.end() || ik == c->f32_bufs.end() || iv == c->f32_bufs.end() ||
+        ib == c->f32_bufs.end() || id == c->f32_bufs.end() || is == c->f32_bufs.end() ||
+        io == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "deltanet_chunk_wy");
+    }
+    struct PushParams {
+        uint32_t M, nqk, nv, dk, dv, chunk_size, flags;
+    } pc{M, nqk, nv, dk, dv, chunk_size, 0u};
+    static_assert(sizeof(PushParams) == 28u, "deltanet_chunk_wy push constants must be 28 bytes");
+    const VkBuf* bs[7]{&iq->second, &ik->second, &iv->second, &ib->second, &id->second, &is->second, &io->second};
+    if (!c->dispatch_n(c->p_deltanet_chunk_wy, bs, 7u, &pc, sizeof(pc), nv, 1u, 1u)) {
+        set_err(e, ec, "Vulkan deltanet_chunk_wy dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_tree_spec_attend(void* r, uint64_t d_q, uint64_t d_kc, uint64_t d_vc,
+                                   uint64_t d_tree_mask, uint64_t d_pos_ids, uint64_t d_out,
+                                   uint32_t M, uint32_t prefix_len, uint32_t n_heads,
+                                   uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq,
+                                   float scale, char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || n_heads == 0u || n_kv_heads == 0u ||
+        (n_heads % n_kv_heads) != 0u || head_dim == 0u || max_seq == 0u) {
+        set_err(e, ec, "Vulkan tree_spec_attend: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q);
+    auto ik = c->f32_bufs.find(d_kc);
+    auto iv = c->f32_bufs.find(d_vc);
+    auto io = c->f32_bufs.find(d_out);
+    if (!c->ready || c->p_tree_spec_attend.pipe == VK_NULL_HANDLE ||
+        iq == c->f32_bufs.end() || ik == c->f32_bufs.end() ||
+        iv == c->f32_bufs.end() || io == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "tree_spec_attend");
+    }
+    const bool has_tm = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask) != 0u);
+    const bool has_pid = (d_pos_ids != 0ull && c->u32_bufs.count(d_pos_ids) != 0u);
+    const VkBuf* b_tm = has_tm ? &c->u32_bufs[d_tree_mask] : &iq->second;
+    const VkBuf* b_pid = has_pid ? &c->u32_bufs[d_pos_ids] : &iq->second;
+    const uint32_t flags = (has_tm ? 1u : 0u) | (has_pid ? 2u : 0u);
+    struct PushParams {
+        uint32_t M, prefix_len, n_heads, n_kv_heads, head_dim, max_seq;
+        float scale;
+        uint32_t flags;
+    } pc{M, prefix_len, n_heads, n_kv_heads, head_dim, max_seq, scale, flags};
+    static_assert(sizeof(PushParams) == 32u, "tree_spec_attend push constants must be 32 bytes");
+    const VkBuf* bs[6]{&iq->second, &ik->second, &iv->second, b_tm, b_pid, &io->second};
+    if (!c->dispatch_n(c->p_tree_spec_attend, bs, 6u, &pc, sizeof(pc), n_heads, M, 1u)) {
+        set_err(e, ec, "Vulkan tree_spec_attend dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
+static int32_t vk_mxfp4_gemv_m1(void* r, uint64_t d_w_mxfp4, uint64_t d_x,
+                                uint64_t d_y, uint32_t N, uint32_t K,
+                                uint64_t d_bias_or_zero, int32_t add_to_y,
+                                char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || N == 0u || K == 0u || (K & 31u) != 0u) {
+        set_err(e, ec, "Vulkan mxfp4_gemv_m1: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_mxfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || c->p_mxfp4_gemv_w64.pipe == VK_NULL_HANDLE ||
+        iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "mxfp4_gemv_m1");
+    }
+    const bool has_bias = (d_bias_or_zero != 0ull);
+    const VkBuf* bias_buf = nullptr;
+    if (has_bias) {
+        auto ib = c->f32_bufs.find(d_bias_or_zero);
+        if (ib == c->f32_bufs.end() || ib->second.bytes < static_cast<size_t>(N) * sizeof(float)) {
+            set_err(e, ec, "Vulkan mxfp4_gemv_m1: invalid bias buffer");
+            return 0;
+        }
+        if (!ib->second.mapped || !iy->second.mapped) {
+            return vk_unimpl(e, ec, "mxfp4_gemv_m1 bias on unmapped DEVICE_LOCAL buffers");
+        }
+        bias_buf = &ib->second;
+    }
+    const uint32_t pc[4]{1u, N, K, add_to_y ? 1u : 0u};
+    if (!c->dispatch3(c->p_mxfp4_gemv_w64, iw->second, ix->second, iy->second, pc, sizeof(pc), N, 1u, 1u)) {
+        set_err(e, ec, "Vulkan mxfp4_gemv_m1 dispatch failed");
+        return 0;
+    }
+    if (bias_buf) {
+        const auto* bp = static_cast<const float*>(bias_buf->mapped);
+        auto* yp = static_cast<float*>(iy->second.mapped);
+        for (uint32_t i = 0u; i < N; ++i) yp[i] += bp[i];
+    }
+    c->gemm_calls++;
+    return 1;
+}
+
+static int32_t vk_lora_delta_add(void* r, uint64_t d_x, uint64_t d_a, uint64_t d_b,
+                                 uint64_t d_y, uint32_t M, uint32_t K, uint32_t N,
+                                 uint32_t rank, float scale, char* e, uint32_t ec) {
+    auto* c = static_cast<VulkanCtx*>(r);
+    if (!c || M == 0u || K == 0u || N == 0u || rank == 0u) {
+        set_err(e, ec, "Vulkan lora_delta_add: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ix = c->f32_bufs.find(d_x);
+    auto ia = c->f32_bufs.find(d_a);
+    auto ib = c->f32_bufs.find(d_b);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || c->p_lora_delta_add.pipe == VK_NULL_HANDLE ||
+        ix == c->f32_bufs.end() || ia == c->f32_bufs.end() ||
+        ib == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        return vk_unimpl(e, ec, "lora_delta_add");
+    }
+    struct PushParams {
+        uint32_t M, K, N, rank;
+        float scale;
+    } pc{M, K, N, rank, scale};
+    static_assert(sizeof(PushParams) == 20u, "lora_delta_add push constants must be 20 bytes");
+    const VkBuf* bs[4]{&ix->second, &ia->second, &ib->second, &iy->second};
+    if (!c->dispatch_n(c->p_lora_delta_add, bs, 4u, &pc, sizeof(pc), M, 1u, 1u)) {
+        set_err(e, ec, "Vulkan lora_delta_add dispatch failed");
+        return 0;
+    }
+    return 1;
+}
+
 static int32_t vk_enumerate_devices(void*, NexusGpuDeviceInfoC* out_devs, uint32_t max_devs, uint32_t* out_count) {
     VkApplicationInfo app{}; app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.apiVersion = VK_API_VERSION_1_2;
     VkInstanceCreateInfo ici{}; ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
@@ -1599,6 +1834,11 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.sparse_indexer_scores = vk_sparse_indexer_scores;
     vt3.moe_expert_cache_init = vk_moe_expert_cache_init;
     vt3.moe_expert_exec_slot = vk_moe_expert_exec_slot;
+    vt3.flash_mla_decode_fp4 = vk_flash_mla_decode_fp4;
+    vt3.deltanet_chunk_wy = vk_deltanet_chunk_wy;
+    vt3.tree_spec_attend = vk_tree_spec_attend;
+    vt3.mxfp4_gemv_m1 = vk_mxfp4_gemv_m1;
+    vt3.lora_delta_add = vk_lora_delta_add;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

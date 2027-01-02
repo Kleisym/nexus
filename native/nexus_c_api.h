@@ -5115,6 +5115,240 @@ NEXUS_API int32_t nexus_vision_mmproj_get_stats(
 
 #endif /* NEXUS_V59_FRONTIER_ABI_DEFINED */
 
+/* ============================================================================
+ * NEXUS v60.0 ABSOLUTE ABI — Q8_K Prefill GEMM, OCP MXFP4 (39),
+ * Chunk-Parallel DeltaNet WY, Tree-Speculative Verification, Native LoRA
+ * Hot-Swap, Resumable Prefix Checkpoints, and GPU Hooks V7 / Stats V9
+ * ============================================================================ */
+#ifndef NEXUS_V60_ABSOLUTE_ABI_DEFINED
+#define NEXUS_V60_ABSOLUTE_ABI_DEFINED 1
+
+#ifndef NEXUS_QTYPE_MXFP4
+#define NEXUS_QTYPE_MXFP4 39
+#endif
+
+typedef struct NexusStreamGpuHooksV7 {
+    int32_t (*q4_k_gemv_m1_v2_gpu)(
+        void* ctx,
+        uint64_t tid,
+        const float* x_f32,
+        uint32_t rows,
+        uint32_t cols,
+        float* y_f32);
+    int32_t (*soa_gemm_prefill_v2_gpu)(
+        void* ctx,
+        uint64_t tid,
+        int32_t qtype,
+        const float* x_f32,
+        uint32_t M,
+        uint32_t rows,
+        uint32_t cols,
+        float* y_f32);
+    int32_t (*deltanet_chunk_wy_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* qkv_f32,
+        const float* gate_f32,
+        const float* beta_f32,
+        const float* decay_f32,
+        float* state_f32,
+        uint32_t M,
+        uint32_t n_heads,
+        uint32_t d_k,
+        uint32_t d_v,
+        uint32_t chunk_size,
+        float* out_f32);
+    int32_t (*tree_spec_attend_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* q_f32,
+        const float* k_cache_f32,
+        const float* v_cache_f32,
+        const uint64_t* ancestor_masks,
+        uint32_t prefix_len,
+        uint32_t num_nodes,
+        uint32_t n_q_heads,
+        uint32_t n_kv_heads,
+        uint32_t head_dim,
+        float inv_sqrt_d,
+        float* out_f32);
+    int32_t (*flash_mla_decode_fp4_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* q_abs_f32,
+        const float* q_pe_f32,
+        const void* const* page_ptrs,
+        uint32_t num_pages,
+        uint32_t page_tokens,
+        uint32_t seq_len,
+        uint32_t n_heads,
+        uint32_t r_dim,
+        uint32_t rope_dim,
+        float inv_sqrt_d,
+        float* out_latent_f32);
+    int32_t (*lora_delta_add_gpu)(
+        void* ctx,
+        uint64_t sid,
+        uint32_t layer_idx,
+        const float* x_f32,
+        const float* lora_a_f32,
+        const float* lora_b_f32,
+        uint32_t M,
+        uint32_t in_dim,
+        uint32_t rank,
+        uint32_t out_dim,
+        float scale,
+        float* y_in_out_f32);
+} NexusStreamGpuHooksV7;
+
+typedef struct NexusStreamGpuStatsV9 {
+    NexusStreamGpuStatsV8 v8; /* 552 B exact prefix */
+    uint64_t q8k_prefill_calls;
+    uint64_t mxfp4_gemm_calls;
+    uint64_t deltanet_wy_calls;
+    uint64_t tree_spec_waves;
+    uint64_t tree_spec_accepted_tokens;
+    uint64_t lora_adapters_loaded;
+    uint64_t lora_apply_calls;
+    uint64_t prefix_checkpoints_saved;
+    uint64_t prefix_checkpoints_resumed;
+    uint64_t mtp_dynamic_k_avg_x100;
+    uint64_t opencl_prefill_v2_calls;
+    uint64_t self_draft_pauses;
+} NexusStreamGpuStatsV9;
+
+#if defined(__cplusplus)
+static_assert(sizeof(NexusStreamGpuHooksV7) == 6 * sizeof(void*), "NexusStreamGpuHooksV7 ABI size mismatch");
+static_assert(sizeof(NexusStreamGpuStatsV9) == 648, "NexusStreamGpuStatsV9 ABI size mismatch");
+#endif
+
+/* v60.0 native kernel exports (nexus_quant_kernels.cpp / nexus_hybrid_kernels.cpp) */
+NEXUS_API int32_t nexus_q4_k_gemm_q8k_f32(
+    const uint8_t* w_q4_k,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+NEXUS_API int32_t nexus_q6_k_gemm_q8k_f32(
+    const uint8_t* w_q6_k,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+NEXUS_API int32_t nexus_mxfp4_pack(
+    const float* w_f32,
+    uint32_t rows,
+    uint32_t cols,
+    uint8_t* out_mxfp4);
+
+NEXUS_API int32_t nexus_mxfp4_dequant_f32(
+    const uint8_t* w_mxfp4,
+    uint32_t rows,
+    uint32_t cols,
+    float* out_f32);
+
+NEXUS_API int32_t nexus_mxfp4_gemm_f32(
+    const uint8_t* w_mxfp4,
+    uint32_t rows,
+    uint32_t cols,
+    const float* x_f32,
+    float* y_f32,
+    uint32_t M);
+
+NEXUS_API int32_t nexus_deltanet_chunk_wy_f32(
+    const float* x_td,
+    uint32_t T,
+    uint32_t H,
+    uint32_t num_heads,
+    uint32_t d_k,
+    uint32_t d_v,
+    const float* w_fused,
+    uint32_t conv_width,
+    const float* conv_w,
+    float* conv_state,
+    float* s_state,
+    const float* a_log_or_null,
+    const float* dt_bias_or_null,
+    const float* norm_w_or_null,
+    float rms_eps,
+    const float* w_out,
+    float* out_td,
+    uint32_t chunk_size);
+
+NEXUS_API int32_t nexus_lora_apply_f32(
+    const float* x_f32,
+    const float* lora_a_f32,
+    const float* lora_b_f32,
+    float* y_f32,
+    uint32_t M,
+    uint32_t in_dim,
+    uint32_t rank,
+    uint32_t out_dim,
+    float scale);
+
+NEXUS_API int32_t nexus_sparse_indexer_topk_blocks_f32(
+    const float* q_blk_f32,
+    const float* k_blk_f32,
+    uint32_t num_q,
+    uint32_t num_blocks,
+    uint32_t dim,
+    uint32_t top_k,
+    uint32_t block_size,
+    int32_t* out_block_indices,
+    float* out_scores_or_null);
+
+/* v60.0 streaming runtime exports */
+NEXUS_API int32_t nexus_streaming_runtime_attach_gpu_v7(
+    NexusStreamingRuntime* rt,
+    const NexusStreamGpuHooks* base_hooks,
+    const NexusStreamGpuHooksV2* v2_hooks,
+    const NexusStreamGpuHooksV3* v3_hooks,
+    const NexusStreamGpuHooksV4* v4_hooks,
+    const NexusStreamGpuHooksV5* v5_hooks,
+    const NexusStreamGpuHooksV6* v6_hooks,
+    const NexusStreamGpuHooksV7* v7_hooks);
+
+NEXUS_API int32_t nexus_streaming_runtime_get_gpu_stats_v9(
+    const NexusStreamingRuntime* rt,
+    NexusStreamGpuStatsV9* out_stats);
+
+NEXUS_API int32_t nexus_streaming_runtime_attach_lora(
+    NexusStreamingRuntime* rt,
+    uint32_t layer_idx,
+    uint32_t rank,
+    float scale,
+    const float* a_f32,
+    const float* b_f32);
+
+NEXUS_API int32_t nexus_streaming_runtime_detach_lora(
+    NexusStreamingRuntime* rt);
+
+NEXUS_API int32_t nexus_streaming_runtime_checkpoint_prefix(
+    NexusStreamingRuntime* rt,
+    const char* path_utf8,
+    uint32_t token_count);
+
+NEXUS_API int32_t nexus_streaming_runtime_resume_prefix(
+    NexusStreamingRuntime* rt,
+    const char* path_utf8,
+    uint32_t* out_token_count);
+
+NEXUS_API int32_t nexus_streaming_runtime_set_tree_spec_config(
+    NexusStreamingRuntime* rt,
+    int32_t enabled,
+    uint32_t max_k,
+    uint32_t max_nodes,
+    float min_prob);
+
+#endif /* NEXUS_V60_ABSOLUTE_ABI_DEFINED */
+
 #ifdef __cplusplus
 }
 #endif

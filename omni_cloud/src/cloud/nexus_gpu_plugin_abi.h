@@ -19,6 +19,7 @@ extern "C" {
 
 #define NEXUS_GPU_PLUGIN_ABI_VERSION_V2 2u
 #define NEXUS_GPU_PLUGIN_ABI_VERSION_V3 3u
+#define NEXUS_GPU_PLUGIN_ABI_VERSION_V4 4u
 
 /* Capability bitmask flags returned by capabilities(). */
 #define NEXUS_GPU_CAP_QUANT       (1ull << 0)
@@ -57,6 +58,11 @@ extern "C" {
 #define NEXUS_GPU_CAP_SPARSE_INDEXER         (1ull << 33)
 #define NEXUS_GPU_CAP_MOE_EXPERT_CACHE       (1ull << 34)
 #define NEXUS_GPU_CAP_IQ1_M_NATIVE           (1ull << 35)
+#define NEXUS_GPU_CAP_FLASH_MLA_FP4          (1ull << 36)
+#define NEXUS_GPU_CAP_FUSED_MOE_GROUPGEMM    (1ull << 37)
+#define NEXUS_GPU_CAP_DELTANET_WY            (1ull << 38)
+#define NEXUS_GPU_CAP_TREE_SPEC_VERIFY       (1ull << 39)
+#define NEXUS_GPU_CAP_MXFP4_NATIVE           (1ull << 40)
 
 typedef struct NexusGpuDeviceSummaryC {
     uint32_t available;
@@ -346,6 +352,52 @@ typedef struct NexusGpuPluginVTableV3 {
                                     const uint8_t* opt_host_up_ptr, uint64_t opt_host_up_bytes,
                                     const uint8_t* opt_host_down_ptr, uint64_t opt_host_down_bytes,
                                     char* err_buf, uint32_t err_cap);
+
+    /* Optional v4.0 ABSOLUTE append-only hooks (preserve V2/V3/V3.1 prefix layout; check v3_struct_size before calling).
+     *   - flash_mla_decode_fp4: paged OCP MXFP4 (E2M1 + UE8M0, 17 B / 32) absorbed MLA latent attention with online softmax.
+     *       NOTE: distinct from NexusStreamGpuHooksV7::flash_mla_decode_fp4_gpu (OpenCL Part64 / PagedCompressedLatentCache
+     *       which use 18 B / 32 FWHT-32 + Q4_0); do not wire them together without format tagging or repacking.
+     *   - fused_moe_group_gemm: CSR-grouped MoE FFN across active experts (qtype_gu/down in {2=Q4_0, 8=Q8_0, 39=MXFP4}).
+     *   - deltanet_chunk_wy: chunkwise parallel WY gated DeltaNet linear attention (in-place state_io [nv, dk, dv]).
+     *   - tree_spec_attend: speculative verification GQA attention with prefix KV cache and DAG tree bitmask.
+     *   - mxfp4_gemv_m1: native MXFP4 (17 B / 32) M=1 GEMV with optional bias and add_to_y.
+     *   - lora_delta_add: fused in-place Y += scale * (X @ A^T) @ B^T with A:[rank, K], B:[N, rank]. */
+    int32_t (*flash_mla_decode_fp4)(void* ctx, uint64_t d_q_nope_f32, uint64_t d_q_pe_f32,
+                                    uint64_t d_ckv_fp4_u32, uint64_t d_kpe_f32,
+                                    uint64_t d_block_table_u32, uint64_t d_seq_lens_u32,
+                                    uint64_t d_out_f32, uint32_t M, uint32_t n_heads,
+                                    uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                    uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                    float scale, uint64_t d_tree_mask_u32, int32_t io_bf16,
+                                    char* err_buf, uint32_t err_cap);
+    int32_t (*fused_moe_group_gemm)(void* ctx, int32_t qtype_gu, int32_t qtype_down,
+                                    uint64_t d_gate_stack_u32, uint64_t d_up_stack_u32,
+                                    uint64_t d_down_stack_u32, uint64_t d_x_f32, uint64_t d_y_f32,
+                                    uint64_t d_expert_ids_u32, uint64_t d_expert_offsets_u32,
+                                    uint64_t d_token_idx_u32, uint64_t d_routing_weights_f32,
+                                    uint32_t M, uint32_t H, uint32_t F,
+                                    uint32_t n_active_experts, uint32_t total_assignments,
+                                    int32_t act_kind, int32_t add_to_y,
+                                    char* err_buf, uint32_t err_cap);
+    int32_t (*deltanet_chunk_wy)(void* ctx, uint64_t d_q_f32, uint64_t d_k_f32, uint64_t d_v_f32,
+                                 uint64_t d_beta_f32, uint64_t d_decay_f32, uint64_t d_state_io_f32,
+                                 uint64_t d_out_f32, uint32_t M, uint32_t nqk, uint32_t nv,
+                                 uint32_t dk, uint32_t dv, uint32_t chunk_size,
+                                 char* err_buf, uint32_t err_cap);
+    int32_t (*tree_spec_attend)(void* ctx, uint64_t d_q_f32, uint64_t d_kcache_f32,
+                                uint64_t d_vcache_f32, uint64_t d_tree_mask_u32,
+                                uint64_t d_pos_ids_u32, uint64_t d_out_f32,
+                                uint32_t M, uint32_t prefix_len, uint32_t n_heads,
+                                uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq,
+                                float scale, char* err_buf, uint32_t err_cap);
+    int32_t (*mxfp4_gemv_m1)(void* ctx, uint64_t d_w_mxfp4_u32, uint64_t d_x_f32,
+                             uint64_t d_y_f32, uint32_t N, uint32_t K,
+                             uint64_t d_bias_or_zero, int32_t add_to_y,
+                             char* err_buf, uint32_t err_cap);
+    int32_t (*lora_delta_add)(void* ctx, uint64_t d_x_f32, uint64_t d_a_f32, uint64_t d_b_f32,
+                              uint64_t d_y_f32, uint32_t M, uint32_t K, uint32_t N,
+                              uint32_t rank, float scale,
+                              char* err_buf, uint32_t err_cap);
 } NexusGpuPluginVTableV3;
 
 typedef int32_t (*PfnNexusGpuPluginQueryV3)(uint32_t requested_abi, NexusGpuPluginVTableV3* out_vtable, void** out_ctx);

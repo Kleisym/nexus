@@ -1,0 +1,69 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint add_to_y;
+} pc;
+
+// OCP MXFP4 (qtype == 39) GEMV: 17 B / 32 weights = ue8m0_exp[1] @0, packed E2M1[16] @1.
+// Interleaved nibbles: byte j low nibble -> element 2*j, high nibble -> element 2*j + 1.
+layout(std430, binding = 0) readonly buffer Weights { uint w_words[]; };
+layout(std430, binding = 1) readonly buffer InputX  { float x_vals[]; };
+layout(std430, binding = 2) buffer OutputY          { float y_vals[]; };
+
+shared float partial[8];
+
+const float kE2m1[16] = float[16](
+     0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0
+);
+
+uint read_byte(uint byte_off) {
+    uint w = w_words[byte_off >> 2u];
+    return (w >> ((byte_off & 3u) << 3u)) & 0xFFu;
+}
+
+float ue8m0_to_f32(uint e) {
+    if (e == 0xFFu) return 0.0;
+    uint bits = (e == 0u) ? 0x00400000u : (e << 23u);
+    return uintBitsToFloat(bits);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (row >= pc.N || m >= pc.M || pc.K == 0u || (pc.K & 31u) != 0u) return;
+
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 5u;
+    uint row_base = row * nb * 17u;
+    uint x_base = m * pc.K;
+    float acc = 0.0;
+
+    for (uint b = lane; b < nb; b += 64u) {
+        uint bp = row_base + b * 17u;
+        float sc = ue8m0_to_f32(read_byte(bp));
+        uint col0 = x_base + (b << 5u);
+        float blk = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            uint q = read_byte(bp + 1u + j);
+            blk += kE2m1[q & 0x0Fu] * x_vals[col0 + j * 2u];
+            blk += kE2m1[q >> 4u] * x_vals[col0 + j * 2u + 1u];
+        }
+        acc += sc * blk;
+    }
+
+    float total = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = total;
+    barrier();
+    if (lane == 0u) {
+        float sum = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) sum += partial[s];
+        uint yi = m * pc.N + row;
+        y_vals[yi] = (pc.add_to_y != 0u) ? (y_vals[yi] + sum) : sum;
+    }
+}

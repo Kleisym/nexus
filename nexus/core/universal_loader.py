@@ -141,6 +141,7 @@ MODEL_FAMILIES: tuple[str, ...] = (
 _NEXUS_QTYPE_F32 = int(GGMLType.F32)  # 0
 _NEXUS_QTYPE_F16 = int(_ffi.NEXUS_GGML_TYPE_F16)  # 1
 _NEXUS_QTYPE_BF16 = int(_ffi.NEXUS_GGML_BF16)  # 30
+_NEXUS_QTYPE_MXFP4 = 39  # OCP MXFP4 (E2M1 + UE8M0 block-32 scale, 17 B/block)
 
 _DIRECT_NATIVE_DTYPE_ALIASES: dict[str, tuple[str, int]] = {
     "F32": ("F32", _NEXUS_QTYPE_F32),
@@ -159,6 +160,23 @@ _DIRECT_NATIVE_DTYPE_ALIASES: dict[str, tuple[str, int]] = {
     "BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
     "TORCH.BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
     "NP.BFLOAT16": ("BF16", _NEXUS_QTYPE_BF16),
+    "MXFP4": ("MXFP4", _NEXUS_QTYPE_MXFP4),
+    "OCP_MXFP4": ("MXFP4", _NEXUS_QTYPE_MXFP4),
+    "E2M1": ("MXFP4", _NEXUS_QTYPE_MXFP4),
+}
+
+_EXTENDED_QUANT_DTYPE_ALIASES: dict[str, str] = {
+    "F8_E4M3": "F8_E4M3",
+    "F8_E4M3FN": "F8_E4M3",
+    "FLOAT8_E4M3FN": "F8_E4M3",
+    "TORCH.FLOAT8_E4M3FN": "F8_E4M3",
+    "F8_E5M2": "F8_E5M2",
+    "FLOAT8_E5M2": "F8_E5M2",
+    "TORCH.FLOAT8_E5M2": "F8_E5M2",
+    "I2_S": "I2_S",
+    "TERNARY_I2_S": "I2_S",
+    "TQ2_0": "I2_S",
+    "TQ1_0": "I2_S",
 }
 
 _GGML_ID_TO_NAME: dict[int, str] = {int(m.value): m.name for m in GGMLType}
@@ -255,6 +273,8 @@ def normalize_native_dtype(dtype_or_qtype: Any) -> tuple[str, Optional[int]]:
             return "BF16", _NEXUS_QTYPE_BF16
         if dtype_or_qtype == _NEXUS_QTYPE_F32:
             return "F32", _NEXUS_QTYPE_F32
+        if dtype_or_qtype == _NEXUS_QTYPE_MXFP4:
+            return "MXFP4", _NEXUS_QTYPE_MXFP4
         nm = _GGML_ID_TO_NAME.get(dtype_or_qtype)
         if nm is not None:
             return nm.upper(), int(dtype_or_qtype)
@@ -267,6 +287,8 @@ def normalize_native_dtype(dtype_or_qtype: Any) -> tuple[str, Optional[int]]:
 
     if raw in _DIRECT_NATIVE_DTYPE_ALIASES:
         return _DIRECT_NATIVE_DTYPE_ALIASES[raw]
+    if raw in _EXTENDED_QUANT_DTYPE_ALIASES:
+        return _EXTENDED_QUANT_DTYPE_ALIASES[raw], None
     if raw.startswith("<") or raw.startswith(">") or raw.startswith("="):
         stripped = raw[1:]
         np_aliases = {"F2": ("F16", _NEXUS_QTYPE_F16), "F4": ("F32", _NEXUS_QTYPE_F32)}
@@ -3116,6 +3138,157 @@ class SafetensorsStreamingRunner:
             pass
 
 
+def detect_quant_format_from_tensors(
+    tensor_names: Sequence[str] | Mapping[str, Any],
+    *,
+    metadata: Optional[Mapping[str, Any]] = None,
+    dtypes: Optional[Mapping[str, Any] | Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Brand-free structural detector for AWQ, GPTQ, FP8, BitNet-1.58b, and OCP MXFP4.
+
+    Inspects tensor name suffixes, dtype tags, and optional config quantization
+    metadata without referencing any model brand strings.
+    """
+    names: list[str] = (
+        [str(k) for k in tensor_names.keys()]
+        if isinstance(tensor_names, Mapping)
+        else [str(x) for x in tensor_names]
+    )
+    low_names = [n.lower() for n in names]
+    meta: Mapping[str, Any] = metadata if isinstance(metadata, Mapping) else {}
+    qcfg_raw = meta.get("quantization_config")
+    qcfg: Mapping[str, Any] = qcfg_raw if isinstance(qcfg_raw, Mapping) else {}
+    qmethod = str(qcfg.get("quant_method") or meta.get("quant_method") or "").strip().lower()
+
+    dtype_set: set[str] = set()
+    if isinstance(dtypes, Mapping):
+        for dv in dtypes.values():
+            canon, _ = normalize_native_dtype(dv)
+            if canon and canon != "UNKNOWN":
+                dtype_set.add(canon)
+    elif dtypes is not None:
+        for dv in dtypes:
+            canon, _ = normalize_native_dtype(dv)
+            if canon and canon != "UNKNOWN":
+                dtype_set.add(canon)
+    if isinstance(tensor_names, Mapping):
+        for val in tensor_names.values():
+            if isinstance(val, Mapping) and "dtype" in val:
+                canon, _ = normalize_native_dtype(val["dtype"])
+                if canon and canon != "UNKNOWN":
+                    dtype_set.add(canon)
+            elif hasattr(val, "dtype"):
+                canon, _ = normalize_native_dtype(getattr(val, "dtype"))
+                if canon and canon != "UNKNOWN":
+                    dtype_set.add(canon)
+
+    def _has_suffix(suffixes: tuple[str, ...]) -> bool:
+        return any(n.endswith(suffixes) or any(f".{s}" in n for s in suffixes) for n in low_names)
+
+    has_qweight = _has_suffix(("qweight",))
+    has_qzeros = _has_suffix(("qzeros",))
+    has_g_idx = _has_suffix(("g_idx",))
+    has_scales = _has_suffix(("scales",))
+    has_zero_point = _has_suffix(("zero_point", "zero_points", ".zp"))
+    has_fp8_scale = _has_suffix(("weight_scale_inv", "input_scale")) or (
+        ("F8_E4M3" in dtype_set or "F8_E5M2" in dtype_set) and _has_suffix(("weight_scale",))
+    )
+    has_fp8_dtype = ("F8_E4M3" in dtype_set or "F8_E5M2" in dtype_set)
+    has_mxfp4_name = _has_suffix(("weight_scale_e8m0", "ue8m0", "mxfp4", "e2m1", "blocks_e2m1", "weight_packed_fp4"))
+    has_mxfp4_dtype = "MXFP4" in dtype_set
+    has_i2s_dtype = "I2_S" in dtype_set
+    has_ternary_name = _has_suffix(("i2_s", "ternary_weight", "bit_weight", "weight_ternary"))
+
+    evidence: list[str] = []
+    detected = "standard"
+    bits = 0
+    group_size = int(qcfg.get("group_size") or 0)
+    zero_point = bool(qcfg.get("zero_point", has_qzeros or has_zero_point))
+    native_qtype: Optional[int] = None
+
+    # 1. OCP MXFP4 (E2M1 + UE8M0 block-32)
+    if qmethod == "mxfp4" or has_mxfp4_dtype or has_mxfp4_name:
+        detected = "mxfp4"
+        bits = 4
+        group_size = group_size or 32
+        zero_point = False
+        native_qtype = _NEXUS_QTYPE_MXFP4
+        if qmethod == "mxfp4":
+            evidence.append("quant_method=mxfp4")
+        if has_mxfp4_dtype:
+            evidence.append("dtype=MXFP4")
+        if has_mxfp4_name:
+            evidence.append("tensor=e2m1/ue8m0/mxfp4")
+    # 2. BitNet-1.58b (ternary I2_S / {-1, 0, 1})
+    elif qmethod in ("bitnet", "bitlinear", "i2_s", "ternary") or has_i2s_dtype or has_ternary_name or bool(meta.get("is_ternary")):
+        detected = "bitnet_158b"
+        bits = 2
+        zero_point = False
+        if qmethod in ("bitnet", "bitlinear", "i2_s", "ternary"):
+            evidence.append(f"quant_method={qmethod}")
+        if has_i2s_dtype:
+            evidence.append("dtype=I2_S")
+        if has_ternary_name:
+            evidence.append("tensor=i2_s/ternary")
+        if bool(meta.get("is_ternary")):
+            evidence.append("meta.is_ternary=true")
+    # 3. FP8 Safetensors (F8_E4M3 / F8_E5M2 + weight_scale_inv)
+    elif qmethod in ("fp8", "f8_e4m3", "f8_e4m3fn") or has_fp8_dtype or has_fp8_scale:
+        detected = "fp8_safetensors"
+        bits = 8
+        zero_point = False
+        if qmethod in ("fp8", "f8_e4m3", "f8_e4m3fn"):
+            evidence.append(f"quant_method={qmethod}")
+        if has_fp8_dtype:
+            evidence.append("dtype=F8_E4M3/F8_E5M2")
+        if has_fp8_scale:
+            evidence.append("tensor=weight_scale_inv")
+    # 4. GPTQ (g_idx + qweight + qzeros)
+    elif qmethod == "gptq" or (has_qweight and has_g_idx):
+        detected = "gptq"
+        bits = int(qcfg.get("bits") or 4)
+        group_size = group_size or 128
+        zero_point = True
+        if qmethod == "gptq":
+            evidence.append("quant_method=gptq")
+        if has_qweight:
+            evidence.append("tensor=qweight")
+        if has_qzeros:
+            evidence.append("tensor=qzeros")
+        if has_g_idx:
+            evidence.append("tensor=g_idx")
+    # 5. AWQ (qweight + qzeros + scales / zero-point without g_idx)
+    elif qmethod == "awq" or (has_qweight and (has_qzeros or has_zero_point or has_scales)):
+        detected = "awq"
+        bits = int(qcfg.get("bits") or 4)
+        group_size = group_size or 128
+        zero_point = True
+        if qmethod == "awq":
+            evidence.append("quant_method=awq")
+        if has_qweight:
+            evidence.append("tensor=qweight")
+        if has_qzeros or has_zero_point:
+            evidence.append("tensor=qzeros/zero_point")
+        if has_scales:
+            evidence.append("tensor=scales")
+
+    return {
+        "quant_format": detected,
+        "bits": bits,
+        "group_size": group_size,
+        "zero_point": zero_point,
+        "native_qtype": native_qtype,
+        "has_qweight": has_qweight,
+        "has_qzeros": has_qzeros,
+        "has_g_idx": has_g_idx,
+        "has_weight_scale_inv": has_fp8_scale,
+        "has_mxfp4_scales": has_mxfp4_name or has_mxfp4_dtype,
+        "has_ternary_i2s": has_i2s_dtype or has_ternary_name,
+        "dtypes_seen": sorted(dtype_set),
+        "evidence": evidence,
+    }
+
+
 __all__ = [
     "MODEL_FAMILIES",
     "ModelManifest",
@@ -3125,6 +3298,7 @@ __all__ = [
     "assess_safetensors_direct_stream",
     "classify_model_family",
     "detect_model_format",
+    "detect_quant_format_from_tensors",
     "inspect_model_any_format",
     "is_direct_native_dtype",
     "normalize_native_dtype",

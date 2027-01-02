@@ -22,6 +22,7 @@ import functools
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import shutil
@@ -1463,6 +1464,22 @@ class HeteroClusterPlanner:
             return "bf16"
         return "fp32"
 
+    @staticmethod
+    def select_adaptive_nxac_codec(
+        lan_bw_mbps: float,
+        rtt_ms: float = 1.0,
+        **kwargs: Any,
+    ) -> "AdaptiveCodecDecision":
+        return select_adaptive_nxac_codec(lan_bw_mbps, rtt_ms=rtt_ms, **kwargs)
+
+    @staticmethod
+    def plan_heterogeneous_split(
+        nodes: Sequence[WeakNodeProfile],
+        layer_sizes_bytes: Sequence[int],
+        **kwargs: Any,
+    ) -> "HeteroSplitPlan":
+        return plan_heterogeneous_split(nodes, layer_sizes_bytes, **kwargs)
+
     @classmethod
     def plan(
         cls,
@@ -1599,6 +1616,1378 @@ class HeteroClusterPlanner:
                 )
             )
         return plans
+
+
+ADAPTIVE_NXAC_MODES: tuple[str, ...] = (
+    "int8_g32",
+    "fwht_nxq4",
+    "fwht_e8",
+    "fwht_e8_delta",
+)
+
+# Explicit modeled encode+decode CPU cost defaults (ns per float32 element).
+# Used only when caller does not supply measured_cpu_ms_by_mode.
+DEFAULT_CODEC_CPU_NS_PER_ELEM: dict[str, float] = {
+    "fp32": 0.5,
+    "bf16": 2.0,
+    "int8_g32": 5.0,
+    "fwht_nxq4": 25.0,
+    "fwht_nxq4_delta": 12.0,
+    "fwht_e8": 100.0,
+    "fwht_e8_delta": 18.0,
+}
+
+# RFC 6928 initial TCP congestion window (10 segments * 1460 B Ethernet MSS).
+DEFAULT_TCP_IW10_BYTES: int = 14600
+
+
+def _wire_bytes_for_mode(
+    rows: int,
+    cols: int,
+    mode: str,
+    *,
+    active_frac: float = 0.25,
+) -> int:
+    """Exact NXAC framed wire byte count (24B hdr + payload + 16B BLAKE2b-128 tag)."""
+    r = max(0, int(rows))
+    c = max(0, int(cols))
+    m = str(mode).strip().lower()
+    if m not in _MODE_NAME_TO_ID:
+        raise ValueError(f"Unsupported activation wire mode: {mode!r}")
+    hdr_tag = _NXAC_HDR.size + _NXAC_TAG_BYTES
+    if m == "fp32":
+        payload = r * c * 4
+    elif m == "bf16":
+        payload = r * c * 2
+    elif m == "int8_g32":
+        payload = _int8_g32_payload_bytes(r, c)
+    elif m == "fwht_nxq4":
+        payload = _fwht_nxq4_payload_bytes(r, c)
+    elif m == "fwht_e8":
+        payload = _fwht_e8_payload_bytes(r, c)
+    elif m == "fwht_nxq4_delta":
+        payload = _fwht_nxq4_delta_payload_bytes(r, c, active_frac=active_frac)
+    else:
+        payload = _fwht_e8_delta_payload_bytes(r, c, active_frac=active_frac)
+    return hdr_tag + payload
+
+
+def _slow_start_extra_rtts(wire_bytes: int, init_cwnd_bytes: int = DEFAULT_TCP_IW10_BYTES) -> int:
+    """Additional RTTs under RFC 6928 exponential slow start for a cold socket."""
+    if wire_bytes <= init_cwnd_bytes or init_cwnd_bytes <= 0:
+        return 0
+    return max(0, int(math.ceil(math.log2(float(wire_bytes) / float(init_cwnd_bytes) + 1.0))) - 1)
+
+
+@dataclass(frozen=True)
+class AdaptiveCodecDecision:
+    """Decision and explicit tradeoff breakdown for adaptive NXAC codec selection."""
+
+    mode: str
+    lan_bw_mbps: float
+    rtt_ms: float
+    rows: int
+    cols: int
+    raw_bytes: int
+    estimated_wire_bytes: int
+    estimated_compression_ratio: float
+    estimated_wire_tx_ms: float
+    estimated_codec_cpu_ms: float
+    estimated_total_step_ms: float
+    estimated_baseline_fp32_ms: float
+    cpu_cost_per_elem_ns: float
+    cpu_cost_source: str
+    active_frac: float
+    temporal_delta_eligible: bool
+    reason: str
+    candidates: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def select_adaptive_nxac_codec(
+    lan_bw_mbps: float,
+    rtt_ms: float = 1.0,
+    *,
+    rows: int = 16,
+    cols: int = 1024,
+    active_frac: float = 0.25,
+    temporal_delta_eligible: bool = False,
+    is_keyframe: bool = False,
+    cpu_scale: float = 1.0,
+    cpu_budget_ms: float | None = None,
+    min_compression_ratio: float | None = None,
+    delta_max_active_frac: float = 0.70,
+    cold_cwnd: bool = False,
+    measured_cpu_ms_by_mode: dict[str, float] | None = None,
+    allowed_modes: Sequence[str] | None = None,
+) -> AdaptiveCodecDecision:
+    """Select an NXAC wire codec minimizing modeled/measured transfer + CPU step time.
+
+    Defaults strictly to ``("int8_g32", "fwht_nxq4", "fwht_e8", "fwht_e8_delta")``.
+    ``fwht_e8_delta`` is eligible when ``temporal_delta_eligible=True``,
+    ``is_keyframe=False``, and ``active_frac <= delta_max_active_frac`` (or when
+    it is the sole candidate in ``allowed_modes``).
+    """
+    bw = float(lan_bw_mbps)
+    rtt = float(rtt_ms)
+    r = int(rows)
+    c = int(cols)
+    af = float(active_frac)
+    cscale = float(cpu_scale)
+    dmax = float(delta_max_active_frac)
+
+    if not math.isfinite(bw) or bw <= 0.0:
+        raise ValueError(f"lan_bw_mbps must be finite and > 0, got {lan_bw_mbps}")
+    if not math.isfinite(rtt) or rtt < 0.0:
+        raise ValueError(f"rtt_ms must be finite and >= 0, got {rtt_ms}")
+    if r <= 0 or c <= 0:
+        raise ValueError(f"rows and cols must be positive, got ({rows}, {cols})")
+    if not math.isfinite(af) or not (0.0 <= af <= 1.0):
+        raise ValueError(f"active_frac must be in [0.0, 1.0], got {active_frac}")
+    if not math.isfinite(cscale) or cscale <= 0.0:
+        raise ValueError(f"cpu_scale must be finite and > 0, got {cpu_scale}")
+    if not math.isfinite(dmax) or not (0.0 <= dmax <= 1.0):
+        raise ValueError(f"delta_max_active_frac must be in [0.0, 1.0], got {delta_max_active_frac}")
+    if cpu_budget_ms is not None and (not math.isfinite(float(cpu_budget_ms)) or float(cpu_budget_ms) < 0.0):
+        raise ValueError(f"cpu_budget_ms must be finite and >= 0, got {cpu_budget_ms}")
+    if min_compression_ratio is not None and (
+        not math.isfinite(float(min_compression_ratio)) or float(min_compression_ratio) < 1.0
+    ):
+        raise ValueError(f"min_compression_ratio must be finite and >= 1.0, got {min_compression_ratio}")
+
+    mode_pool = tuple(str(m).strip().lower() for m in (allowed_modes or ADAPTIVE_NXAC_MODES))
+    if not mode_pool:
+        raise ValueError("allowed_modes must be non-empty")
+    for m in mode_pool:
+        if m not in _MODE_NAME_TO_ID:
+            raise ValueError(f"Unsupported activation wire mode: {m!r}")
+
+    has_non_delta = any(m not in _DELTA_MODES for m in mode_pool)
+    n_elems = float(r * c)
+    raw_bytes = r * c * 4
+    fp32_wire_bytes = _wire_bytes_for_mode(r, c, "fp32", active_frac=af)
+    fp32_extra_rtts = _slow_start_extra_rtts(fp32_wire_bytes) if cold_cwnd else 0
+    fp32_tx_ms = rtt * float(1 + fp32_extra_rtts) + (float(fp32_wire_bytes) * 8.0) / (bw * 1000.0)
+    fp32_cpu_ms = (
+        float(measured_cpu_ms_by_mode["fp32"])
+        if measured_cpu_ms_by_mode and "fp32" in measured_cpu_ms_by_mode
+        else (n_elems * DEFAULT_CODEC_CPU_NS_PER_ELEM["fp32"] * cscale) / 1e6
+    )
+    baseline_fp32_ms = fp32_tx_ms + fp32_cpu_ms
+
+    eff_af = 1.0 if is_keyframe else af
+    measured_map: dict[str, float] = {}
+    if measured_cpu_ms_by_mode is not None:
+        for mk, mv in measured_cpu_ms_by_mode.items():
+            mnorm = str(mk).strip().lower()
+            mval = float(mv)
+            if not math.isfinite(mval) or mval < 0.0:
+                raise ValueError(f"measured_cpu_ms_by_mode[{mk!r}] must be finite and >= 0, got {mv}")
+            measured_map[mnorm] = mval
+
+    evaluated: list[dict[str, Any]] = []
+    feasible: list[dict[str, Any]] = []
+
+    for mode in mode_pool:
+        is_delta = mode in _DELTA_MODES
+        eligible = True
+        ineligible_reason = ""
+        if is_delta and has_non_delta:
+            if not temporal_delta_eligible:
+                eligible = False
+                ineligible_reason = "temporal_delta_disabled"
+            elif is_keyframe:
+                eligible = False
+                ineligible_reason = "keyframe_step"
+            elif af > dmax:
+                eligible = False
+                ineligible_reason = "active_frac_above_threshold"
+
+        wire_bytes = _wire_bytes_for_mode(r, c, mode, active_frac=eff_af)
+        ratio = float(raw_bytes) / float(max(1, wire_bytes))
+        extra_rtts = _slow_start_extra_rtts(wire_bytes) if cold_cwnd else 0
+        tx_ms = rtt * float(1 + extra_rtts) + (float(wire_bytes) * 8.0) / (bw * 1000.0)
+
+        if mode in measured_map:
+            cpu_ms = measured_map[mode]
+            ns_per_elem = (cpu_ms * 1e6) / n_elems
+            cpu_src = "measured"
+        else:
+            if mode == "fwht_e8_delta":
+                ns_per_elem = (
+                    DEFAULT_CODEC_CPU_NS_PER_ELEM["fwht_e8_delta"]
+                    + eff_af * DEFAULT_CODEC_CPU_NS_PER_ELEM["fwht_e8"]
+                ) * cscale
+            elif mode == "fwht_nxq4_delta":
+                ns_per_elem = (
+                    DEFAULT_CODEC_CPU_NS_PER_ELEM["fwht_nxq4_delta"]
+                    + eff_af * DEFAULT_CODEC_CPU_NS_PER_ELEM["fwht_nxq4"]
+                ) * cscale
+            else:
+                ns_per_elem = DEFAULT_CODEC_CPU_NS_PER_ELEM[mode] * cscale
+            cpu_ms = (n_elems * ns_per_elem) / 1e6
+            cpu_src = "modeled_default"
+
+        total_ms = tx_ms + cpu_ms
+        if eligible and cpu_budget_ms is not None and cpu_ms > float(cpu_budget_ms):
+            eligible = False
+            ineligible_reason = "exceeds_cpu_budget_ms"
+        if eligible and min_compression_ratio is not None and ratio < float(min_compression_ratio):
+            eligible = False
+            ineligible_reason = "below_min_compression_ratio"
+
+        rec: dict[str, Any] = {
+            "mode": mode,
+            "wire_bytes": int(wire_bytes),
+            "compression_ratio": round(ratio, 6),
+            "tx_ms": round(tx_ms, 6),
+            "cpu_ms": round(cpu_ms, 6),
+            "total_ms": round(total_ms, 6),
+            "cpu_ns_per_elem": round(ns_per_elem, 4),
+            "cpu_cost_source": cpu_src,
+            "extra_rtts": int(extra_rtts),
+            "eligible": bool(eligible),
+            "ineligible_reason": ineligible_reason,
+        }
+        evaluated.append(rec)
+        if eligible:
+            feasible.append(rec)
+
+    if not feasible:
+        raise ValueError(
+            f"No NXAC codec satisfies constraints (cpu_budget_ms={cpu_budget_ms}, "
+            f"min_compression_ratio={min_compression_ratio}, allowed_modes={mode_pool})"
+        )
+
+    winner = min(feasible, key=lambda d: (float(d["total_ms"]), int(d["wire_bytes"]), float(d["cpu_ms"]), str(d["mode"])))
+    reason = (
+        f"min_total_ms ({winner['total_ms']:.3f}ms = tx {winner['tx_ms']:.3f}ms + "
+        f"cpu {winner['cpu_ms']:.3f}ms) at {bw:.1f}Mbps rtt={rtt:.2f}ms "
+        f"af={eff_af:.2f} [{winner['cpu_cost_source']}]"
+    )
+    return AdaptiveCodecDecision(
+        mode=str(winner["mode"]),
+        lan_bw_mbps=bw,
+        rtt_ms=rtt,
+        rows=r,
+        cols=c,
+        raw_bytes=raw_bytes,
+        estimated_wire_bytes=int(winner["wire_bytes"]),
+        estimated_compression_ratio=float(winner["compression_ratio"]),
+        estimated_wire_tx_ms=float(winner["tx_ms"]),
+        estimated_codec_cpu_ms=float(winner["cpu_ms"]),
+        estimated_total_step_ms=float(winner["total_ms"]),
+        estimated_baseline_fp32_ms=baseline_fp32_ms,
+        cpu_cost_per_elem_ns=float(winner["cpu_ns_per_elem"]),
+        cpu_cost_source=str(winner["cpu_cost_source"]),
+        active_frac=eff_af,
+        temporal_delta_eligible=bool(temporal_delta_eligible and not is_keyframe),
+        reason=reason,
+        candidates=tuple(evaluated),
+    )
+
+
+@dataclass(frozen=True)
+class TensorShardAssignment:
+    """Single node's slice of a tensor-sharded stage."""
+
+    node_id: str
+    shard_index: int
+    dim_start: int
+    dim_end: int
+    weight_bytes: int
+    compute_share: float
+    node_usable_bytes: int
+    nvme_stream: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class HeteroSplitStage:
+    """Stage entry in a heterogeneous pipeline + tensor split plan."""
+
+    stage_id: int
+    split_mode: str
+    primary_node: str
+    standby_node: str | None
+    layer_start: int
+    layer_end: int
+    stage_bytes: int
+    nvme_stream: bool
+    node_usable_bytes: int
+    expected_net_mode: str
+    tensor_shards: tuple[TensorShardAssignment, ...] = ()
+    boundary_raw_bytes_per_tok: int = 0
+    boundary_wire_bytes_per_tok: int = 0
+    allreduce_raw_bytes_per_tok: int = 0
+    allreduce_wire_bytes_per_tok: int = 0
+    estimated_stage_compute_score: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["tensor_shards"] = [s.to_dict() for s in self.tensor_shards]
+        return d
+
+
+@dataclass(frozen=True)
+class HeteroSplitPlan:
+    """Aggregate heterogeneous multi-node pipeline + tensor split plan."""
+
+    stages: tuple[HeteroSplitStage, ...]
+    strategy: str
+    total_model_bytes: int
+    total_usable_bytes: int
+    pipeline_boundary_raw_bytes_per_tok: int
+    pipeline_boundary_wire_bytes_per_tok: int
+    tensor_allreduce_raw_bytes_per_tok: int
+    tensor_allreduce_wire_bytes_per_tok: int
+    total_cross_node_raw_bytes_per_tok: int
+    total_cross_node_wire_bytes_per_tok: int
+    selected_wire_mode: str
+    nvme_streamed_stages: int
+    replication: int
+    estimated_load_balance_ratio: float
+    node_assignments: dict[str, dict[str, Any]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stages": [s.to_dict() for s in self.stages],
+            "strategy": self.strategy,
+            "total_model_bytes": int(self.total_model_bytes),
+            "total_usable_bytes": int(self.total_usable_bytes),
+            "pipeline_boundary_raw_bytes_per_tok": int(self.pipeline_boundary_raw_bytes_per_tok),
+            "pipeline_boundary_wire_bytes_per_tok": int(self.pipeline_boundary_wire_bytes_per_tok),
+            "tensor_allreduce_raw_bytes_per_tok": int(self.tensor_allreduce_raw_bytes_per_tok),
+            "tensor_allreduce_wire_bytes_per_tok": int(self.tensor_allreduce_wire_bytes_per_tok),
+            "total_cross_node_raw_bytes_per_tok": int(self.total_cross_node_raw_bytes_per_tok),
+            "total_cross_node_wire_bytes_per_tok": int(self.total_cross_node_wire_bytes_per_tok),
+            "selected_wire_mode": self.selected_wire_mode,
+            "nvme_streamed_stages": int(self.nvme_streamed_stages),
+            "replication": int(self.replication),
+            "estimated_load_balance_ratio": float(self.estimated_load_balance_ratio),
+            "node_assignments": self.node_assignments,
+        }
+
+
+def _waterfill_weights_and_bytes(
+    total_bytes: int,
+    hidden_dim: int,
+    group_indices: Sequence[int],
+    caps: Sequence[int],
+    weights: Sequence[float],
+) -> tuple[list[int], list[int]]:
+    """Allocate tensor dim widths & weight bytes respecting caps when group RAM fits."""
+    k = len(group_indices)
+    if k == 0:
+        return [], []
+    if k == 1:
+        return [hidden_dim], [total_bytes]
+
+    group_cap_sum = sum(caps[i] for i in group_indices)
+    raw_w = [max(1e-9, float(weights[i])) for i in group_indices]
+    alloc_bytes = [0] * k
+
+    if total_bytes <= group_cap_sum:
+        # Exact cap-constrained water-filling so no node overflows usable RAM.
+        remaining_bytes = total_bytes
+        active = list(range(k))
+        while active and remaining_bytes > 0:
+            w_sum = sum(raw_w[j] for j in active)
+            capped_any = False
+            next_active: list[int] = []
+            for j in active:
+                share = remaining_bytes * (raw_w[j] / w_sum)
+                cap_j = caps[group_indices[j]]
+                if share >= float(cap_j):
+                    alloc_bytes[j] = int(cap_j)
+                    remaining_bytes -= int(cap_j)
+                    capped_any = True
+                else:
+                    next_active.append(j)
+            if not capped_any:
+                assigned = 0
+                fracs: list[tuple[float, int]] = []
+                for j in next_active:
+                    exact = remaining_bytes * (raw_w[j] / w_sum)
+                    whole = min(caps[group_indices[j]] - alloc_bytes[j], int(math.floor(exact)))
+                    alloc_bytes[j] += whole
+                    assigned += whole
+                    fracs.append((exact - math.floor(exact), j))
+                leftover = remaining_bytes - assigned
+                for _frac, j in sorted(fracs, key=lambda t: (-t[0], -raw_w[j], t[1])):
+                    if leftover <= 0:
+                        break
+                    room = caps[group_indices[j]] - alloc_bytes[j]
+                    if room > 0:
+                        give = min(room, leftover)
+                        alloc_bytes[j] += give
+                        leftover -= give
+                remaining_bytes = leftover
+                break
+            active = next_active
+    else:
+        w_sum = sum(raw_w)
+        exact_list = [total_bytes * (wj / w_sum) for wj in raw_w]
+        alloc_bytes = [int(math.floor(v)) for v in exact_list]
+        leftover = total_bytes - sum(alloc_bytes)
+        order = sorted(range(k), key=lambda j: (-(exact_list[j] - alloc_bytes[j]), -raw_w[j], j))
+        for j in order:
+            if leftover <= 0:
+                break
+            alloc_bytes[j] += 1
+            leftover -= 1
+
+    # Convert byte shares into contiguous hidden_dim column slices (>=1 each when possible).
+    if total_bytes <= 0:
+        w_sum = sum(raw_w)
+        dim_exact = [hidden_dim * (wj / w_sum) for wj in raw_w]
+    else:
+        dim_exact = [hidden_dim * (float(b) / float(total_bytes)) for b in alloc_bytes]
+    dim_widths = [max(1, int(math.floor(v))) if hidden_dim >= k else int(math.floor(v)) for v in dim_exact]
+    diff = hidden_dim - sum(dim_widths)
+    if diff > 0:
+        order = sorted(range(k), key=lambda j: (-(dim_exact[j] - math.floor(dim_exact[j])), -raw_w[j], j))
+        for idx_step in range(diff):
+            dim_widths[order[idx_step % k]] += 1
+    elif diff < 0:
+        min_w = 1 if hidden_dim >= k else 0
+        for _ in range(-diff):
+            cand = [j for j in range(k) if dim_widths[j] > min_w]
+            if not cand:
+                break
+            drop_j = min(cand, key=lambda j: (dim_widths[j] - dim_exact[j], -raw_w[j]))
+            dim_widths[drop_j] -= 1
+    return dim_widths, alloc_bytes
+
+
+def _dp_contiguous_pipeline(
+    sizes: Sequence[int],
+    caps: Sequence[int],
+    computes: Sequence[float],
+    node_order: Sequence[int],
+    *,
+    allow_overflow: bool,
+) -> list[tuple[int, int, int, bool]] | None:
+    """Exact DP partitioning [0..L) across ordered nodes minimizing max stage compute time.
+
+    Each node in ``node_order`` is used at most once, keeping cuts contiguous so
+    cross-node boundary count equals ``len(result) - 1``.
+    """
+    n_layers = len(sizes)
+    m_nodes = len(node_order)
+    if n_layers == 0 or m_nodes == 0:
+        return None
+    if not allow_overflow and sum(sizes) > sum(caps[i] for i in node_order):
+        return None
+
+    prefix = [0] * (n_layers + 1)
+    for i, sz in enumerate(sizes):
+        prefix[i + 1] = prefix[i] + int(sz)
+
+    # Guard DP table cost for huge synthetic layer counts.
+    if n_layers > 256 or m_nodes > 16:
+        total_sz = prefix[n_layers]
+        comp_sum = sum(max(0.1, computes[i]) for i in node_order)
+        ranges: list[tuple[int, int, int, bool]] = []
+        cursor = 0
+        cum_comp = 0.0
+        for pos, n_idx in enumerate(node_order):
+            if cursor >= n_layers:
+                break
+            cum_comp += max(0.1, computes[n_idx])
+            start = cursor
+            target = total_sz * (cum_comp / comp_sum)
+            nodes_left = m_nodes - pos - 1
+            max_end = n_layers - nodes_left if (pos < m_nodes - 1) else n_layers
+            if pos == m_nodes - 1:
+                cursor = n_layers
+            else:
+                cursor = start + 1
+                while cursor < max_end:
+                    nxt = prefix[cursor + 1]
+                    if not allow_overflow and (nxt - prefix[start]) > caps[n_idx]:
+                        break
+                    if abs(nxt - target) <= abs(prefix[cursor] - target):
+                        cursor += 1
+                    else:
+                        break
+            st_bytes = prefix[cursor] - prefix[start]
+            if not allow_overflow and st_bytes > caps[n_idx]:
+                return None
+            ranges.append((n_idx, start, cursor, st_bytes > caps[n_idx]))
+        return ranges if cursor == n_layers else None
+
+    inf = float("inf")
+    dp = [[inf] * (n_layers + 1) for _ in range(m_nodes + 1)]
+    back: list[list[int]] = [[-1] * (n_layers + 1) for _ in range(m_nodes + 1)]
+    dp[0][0] = 0.0
+
+    for k in range(1, m_nodes + 1):
+        n_idx = node_order[k - 1]
+        cap_k = caps[n_idx]
+        cmp_k = max(0.1, float(computes[n_idx]))
+        min_end = k
+        max_end = n_layers - (m_nodes - k)
+        for end in range(min_end, max_end + 1):
+            best_cost = inf
+            best_prev = -1
+            for start in range(k - 1, end):
+                prev_cost = dp[k - 1][start]
+                if not math.isfinite(prev_cost):
+                    continue
+                seg_bytes = prefix[end] - prefix[start]
+                if not allow_overflow and seg_bytes > cap_k:
+                    continue
+                seg_time = float(seg_bytes) / cmp_k
+                cost = max(prev_cost, seg_time)
+                if cost < best_cost - 1e-12:
+                    best_cost = cost
+                    best_prev = start
+            dp[k][end] = best_cost
+            back[k][end] = best_prev
+
+    if not math.isfinite(dp[m_nodes][n_layers]):
+        return None
+
+    rev_ranges: list[tuple[int, int, int, bool]] = []
+    cur_end = n_layers
+    for k in range(m_nodes, 0, -1):
+        start = back[k][cur_end]
+        if start < 0:
+            return None
+        n_idx = node_order[k - 1]
+        st_bytes = prefix[cur_end] - prefix[start]
+        rev_ranges.append((n_idx, start, cur_end, st_bytes > caps[n_idx]))
+        cur_end = start
+    rev_ranges.reverse()
+    return rev_ranges
+
+
+def plan_heterogeneous_split(
+    nodes: Sequence[WeakNodeProfile],
+    layer_sizes_bytes: Sequence[int],
+    *,
+    hidden_dim: int = 128,
+    num_layers: int | None = None,
+    activation_elem_bytes: int = 4,
+    syncs_per_layer: int = 2,
+    replication: int = 2,
+    allow_tensor_split: bool = True,
+    max_tp_group_size: int = 4,
+    compute_weight_alpha: float = 0.5,
+    strategy: str = "auto",
+    lan_bw_mbps: float | None = None,
+    rtt_ms: float = 1.0,
+    prefer_wire_mode: str | None = None,
+    codec_batch_rows: int = 16,
+) -> HeteroSplitPlan:
+    """Plan heterogeneous pipeline + tensor split minimizing cross-node activation bytes.
+
+    Respects per-node usable memory (``0.75 * (ram_mb + vram_mb)``), prioritizes
+    VRAM-equipped and higher compute-weight nodes, uses exact contiguous DP for
+    pipeline cuts, and tensor-shards oversized layers across fast peer groups when
+    ``allow_tensor_split=True``. Stages or shards that exceed their node's usable
+    memory are explicitly marked ``nvme_stream=True``.
+    """
+    if not nodes:
+        raise ValueError("plan_heterogeneous_split requires at least one WeakNodeProfile")
+    hdim = int(hidden_dim)
+    ae = int(activation_elem_bytes)
+    syncs = int(syncs_per_layer)
+    max_tp = int(max_tp_group_size)
+    alpha = float(compute_weight_alpha)
+    strat = str(strategy).strip().lower()
+    if hdim <= 0:
+        raise ValueError(f"hidden_dim must be positive, got {hidden_dim}")
+    if ae <= 0:
+        raise ValueError(f"activation_elem_bytes must be positive, got {activation_elem_bytes}")
+    if syncs < 0:
+        raise ValueError(f"syncs_per_layer must be non-negative, got {syncs_per_layer}")
+    if max_tp <= 0:
+        raise ValueError(f"max_tp_group_size must be positive, got {max_tp_group_size}")
+    if not math.isfinite(alpha) or not (0.0 <= alpha <= 1.0):
+        raise ValueError(f"compute_weight_alpha must be in [0.0, 1.0], got {compute_weight_alpha}")
+    if strat not in {"auto", "pipeline", "tensor", "hybrid", "min_comm"}:
+        raise ValueError(f"Unsupported split strategy: {strategy!r}")
+
+    sizes = [max(0, int(s)) for s in layer_sizes_bytes]
+    if num_layers is not None:
+        nl = int(num_layers)
+        if nl < 0:
+            raise ValueError("num_layers must be non-negative")
+        if len(sizes) == 0 and nl == 0:
+            sizes = []
+        elif len(sizes) == 1:
+            sizes = sizes * nl
+        elif len(sizes) != nl:
+            raise ValueError(
+                f"layer_sizes_bytes length ({len(sizes)}) does not match num_layers ({nl})"
+            )
+    n_layers = len(sizes)
+    node_list = list(nodes)
+    n_nodes = len(node_list)
+    caps = [n.usable_bytes for n in node_list]
+    vram_usable = [int(0.75 * float(n.vram_mb) * 1024.0 * 1024.0) for n in node_list]
+    computes = [max(0.1, float(n.cpu_gflops)) for n in node_list]
+    total_cap = sum(caps)
+    total_bytes = sum(sizes)
+    eff_lan_bw = (
+        float(lan_bw_mbps)
+        if lan_bw_mbps is not None
+        else min(float(n.net_bw_mbps) for n in node_list)
+    )
+    if not math.isfinite(eff_lan_bw) or eff_lan_bw <= 0.0:
+        raise ValueError(f"lan_bw_mbps must be finite and > 0, got {eff_lan_bw}")
+
+    if prefer_wire_mode is not None:
+        wire_mode = str(prefer_wire_mode).strip().lower()
+        if wire_mode not in _MODE_NAME_TO_ID:
+            raise ValueError(f"Unsupported prefer_wire_mode: {prefer_wire_mode!r}")
+    else:
+        wire_mode = select_adaptive_nxac_codec(
+            eff_lan_bw,
+            rtt_ms=rtt_ms,
+            rows=max(1, int(codec_batch_rows)),
+            cols=hdim,
+        ).mode
+
+    act_raw_bytes = hdim * ae
+    if ae == 4:
+        act_wire_bytes = _wire_bytes_for_mode(1, hdim, wire_mode, active_frac=0.25)
+    else:
+        comp_r = max(1.0, ActivationWireCodec.compression_ratio(1, hdim, wire_mode, active_frac=0.25))
+        act_wire_bytes = _NXAC_HDR.size + _NXAC_TAG_BYTES + int(math.ceil(float(act_raw_bytes) / comp_r))
+
+    if n_layers == 0:
+        empty_assign = {
+            n.node_id: {
+                "stages": [],
+                "assigned_bytes": 0,
+                "usable_bytes": caps[i],
+                "nvme_stream": False,
+                "compute_gflops": computes[i],
+                "vram_mb": float(n.vram_mb),
+                "ram_mb": float(n.ram_mb),
+            }
+            for i, n in enumerate(node_list)
+        }
+        return HeteroSplitPlan(
+            stages=(),
+            strategy="single_node" if n_nodes == 1 else strat,
+            total_model_bytes=0,
+            total_usable_bytes=total_cap,
+            pipeline_boundary_raw_bytes_per_tok=0,
+            pipeline_boundary_wire_bytes_per_tok=0,
+            tensor_allreduce_raw_bytes_per_tok=0,
+            tensor_allreduce_wire_bytes_per_tok=0,
+            total_cross_node_raw_bytes_per_tok=0,
+            total_cross_node_wire_bytes_per_tok=0,
+            selected_wire_mode=wire_mode,
+            nvme_streamed_stages=0,
+            replication=max(1, int(replication)),
+            estimated_load_balance_ratio=1.0,
+            node_assignments=empty_assign,
+        )
+
+    cap_sum_f = float(max(1, total_cap))
+    cmp_sum_f = float(max(1e-9, sum(computes)))
+    node_weights = [
+        ((computes[i] / cmp_sum_f) ** alpha) * ((float(caps[i]) / cap_sum_f) ** (1.0 - alpha))
+        for i in range(n_nodes)
+    ]
+    nw_sum = sum(node_weights)
+    node_weights = [w / nw_sum for w in node_weights] if nw_sum > 0.0 else [1.0 / n_nodes] * n_nodes
+
+    priority_order = sorted(
+        range(n_nodes),
+        key=lambda i: (
+            1 if vram_usable[i] > 0 else 0,
+            node_weights[i],
+            caps[i],
+            computes[i],
+            node_list[i].net_bw_mbps,
+            1 if node_list[i].has_nvme else 0,
+            node_list[i].disk_bw_gbps,
+            -i,
+        ),
+        reverse=True,
+    )
+    fast_tp_order = sorted(
+        range(n_nodes),
+        key=lambda i: (
+            node_list[i].net_bw_mbps,
+            1 if vram_usable[i] > 0 else 0,
+            node_weights[i],
+            caps[i],
+            computes[i],
+            -i,
+        ),
+        reverse=True,
+    )
+
+    max_cap = max(caps)
+    max_layer_bytes = max(sizes)
+    eff_strategy = strat
+    # List of (split_mode, node_indices_tuple, layer_start, layer_end)
+    raw_specs: list[tuple[str, tuple[int, ...], int, int]] = []
+
+    def _fit_pipeline_subset(
+        seg_sizes: Sequence[int],
+        min_k: int,
+        max_k: int,
+        avail_caps: Sequence[int] | None = None,
+    ) -> list[tuple[int, int, int, bool]]:
+        eff_caps = caps if avail_caps is None else list(avail_caps)
+        seg_n = len(seg_sizes)
+        lo_k = max(1, min(min_k, seg_n, n_nodes))
+        hi_k = max(lo_k, min(max_k, seg_n, n_nodes))
+        order_use = sorted(
+            priority_order,
+            key=lambda i: (1 if eff_caps[i] >= min(seg_sizes) else 0, eff_caps[i], 1 if vram_usable[i] > 0 else 0, node_weights[i], -i),
+            reverse=True,
+        ) if avail_caps is not None else priority_order
+        for k in range(lo_k, hi_k + 1):
+            sub_nodes = order_use[:k]
+            res = _dp_contiguous_pipeline(seg_sizes, eff_caps, computes, sub_nodes, allow_overflow=False)
+            if res is not None:
+                return res
+        # Fallback allowing NVMe overflow across up to hi_k strongest remaining nodes.
+        sub_nodes = order_use[:hi_k]
+        res = _dp_contiguous_pipeline(seg_sizes, eff_caps, computes, sub_nodes, allow_overflow=True)
+        if res is not None:
+            return res
+        return [(order_use[0], 0, seg_n, sum(seg_sizes) > eff_caps[order_use[0]])]
+
+    def _choose_tp_group(layer_bytes: int, avail_caps: Sequence[int] | None = None) -> tuple[int, ...]:
+        eff_caps = caps if avail_caps is None else list(avail_caps)
+        tp_lim = min(n_nodes, max_tp, hdim)
+        if tp_lim <= 1:
+            return (priority_order[0],)
+        for k in range(2, tp_lim + 1):
+            grp = fast_tp_order[:k]
+            if sum(eff_caps[g] for g in grp) >= layer_bytes:
+                return tuple(grp)
+        return tuple(fast_tp_order[:tp_lim])
+
+    def _plan_oversized_hybrid() -> tuple[list[tuple[str, tuple[int, ...], int, int]], str]:
+        """Reserve TP capacity for oversized runs first, then pack fitting runs into remaining RAM."""
+        runs: list[tuple[bool, int, int]] = []
+        idx = 0
+        while idx < n_layers:
+            is_big = sizes[idx] > max_cap
+            end = idx + 1
+            while end < n_layers and (sizes[end] > max_cap) == is_big:
+                end += 1
+            runs.append((is_big, idx, end))
+            idx = end
+
+        rem_caps = list(caps)
+        placed: dict[int, list[tuple[str, tuple[int, ...], int, int]]] = {}
+        has_tp = False
+        has_pp = False
+
+        # Pass 1: oversized runs (tensor-parallel) reserve node capacity first.
+        for r_i, (is_big, r_start, r_end) in enumerate(runs):
+            if not is_big:
+                continue
+            run_bytes = sum(sizes[r_start:r_end])
+            tp_grp = _choose_tp_group(run_bytes, avail_caps=rem_caps)
+            if len(tp_grp) > 1:
+                has_tp = True
+                _w, sh_bytes = _waterfill_weights_and_bytes(run_bytes, hdim, tp_grp, rem_caps, node_weights)
+                for g_idx, sb in zip(tp_grp, sh_bytes):
+                    rem_caps[g_idx] = max(0, rem_caps[g_idx] - int(sb))
+                placed[r_i] = [("tensor", tp_grp, r_start, r_end)]
+            else:
+                p_idx = tp_grp[0]
+                rem_caps[p_idx] = max(0, rem_caps[p_idx] - run_bytes)
+                placed[r_i] = [("pipeline", (p_idx,), r_start, r_end)]
+                has_pp = True
+
+        # Pass 2: fitting runs pack strictly into remaining capacities.
+        for r_i, (is_big, r_start, r_end) in enumerate(runs):
+            if is_big:
+                continue
+            sub_res = _fit_pipeline_subset(sizes[r_start:r_end], min_k=1, max_k=n_nodes, avail_caps=rem_caps)
+            entries: list[tuple[str, tuple[int, ...], int, int]] = []
+            for n_idx, s0, e0, _ov in sub_res:
+                seg_b = sum(sizes[r_start + s0 : r_start + e0])
+                rem_caps[n_idx] = max(0, rem_caps[n_idx] - seg_b)
+                entries.append(("pipeline", (n_idx,), r_start + s0, r_start + e0))
+                has_pp = True
+            placed[r_i] = entries
+
+        out_specs: list[tuple[str, tuple[int, ...], int, int]] = []
+        for r_i in range(len(runs)):
+            out_specs.extend(placed[r_i])
+        eff_st = "hybrid" if (has_tp and has_pp) else ("tensor" if has_tp else "pipeline")
+        return out_specs, eff_st
+
+    if strat == "tensor":
+        tp_grp = _choose_tp_group(total_bytes) if n_nodes >= 2 else (priority_order[0],)
+        eff_strategy = "tensor" if len(tp_grp) > 1 else "single_node"
+        raw_specs.append(("tensor" if len(tp_grp) > 1 else "pipeline", tp_grp, 0, n_layers))
+    elif strat == "pipeline":
+        target_k = min(n_nodes, n_layers)
+        # Prefer using all target_k nodes if aggregate memory permits balanced multi-node cuts.
+        sub_res = _dp_contiguous_pipeline(sizes, caps, computes, priority_order[:target_k], allow_overflow=False)
+        if sub_res is None:
+            sub_res = _fit_pipeline_subset(sizes, min_k=target_k, max_k=target_k)
+        eff_strategy = "single_node" if len(sub_res) == 1 else "pipeline"
+        for n_idx, st_l, en_l, _ov in sub_res:
+            raw_specs.append(("pipeline", (n_idx,), st_l, en_l))
+    elif strat == "min_comm":
+        if total_bytes <= max_cap or n_nodes == 1:
+            eff_strategy = "single_node"
+            raw_specs.append(("pipeline", (priority_order[0],), 0, n_layers))
+        elif max_layer_bytes > max_cap and allow_tensor_split and n_nodes >= 2:
+            raw_specs, eff_strategy = _plan_oversized_hybrid()
+        else:
+            sub_res = _fit_pipeline_subset(sizes, min_k=1, max_k=n_nodes)
+            eff_strategy = "single_node" if len(sub_res) == 1 else "pipeline"
+            for n_idx, st_l, en_l, _ov in sub_res:
+                raw_specs.append(("pipeline", (n_idx,), st_l, en_l))
+    elif strat == "hybrid":
+        if n_nodes == 1:
+            eff_strategy = "single_node"
+            raw_specs.append(("pipeline", (priority_order[0],), 0, n_layers))
+        elif max_layer_bytes > max_cap and allow_tensor_split:
+            raw_specs, eff_strategy = _plan_oversized_hybrid()
+        elif n_layers >= 2 and allow_tensor_split:
+            # Explicit hybrid: reserve TP group capacity for the heavier half, pipeline the rest.
+            mid = n_layers // 2
+            rem_caps = list(caps)
+            tp_grp = _choose_tp_group(sum(sizes[mid:]), avail_caps=rem_caps)
+            if len(tp_grp) > 1:
+                _w, sh_bytes = _waterfill_weights_and_bytes(sum(sizes[mid:]), hdim, tp_grp, rem_caps, node_weights)
+                for g_idx, sb in zip(tp_grp, sh_bytes):
+                    rem_caps[g_idx] = max(0, rem_caps[g_idx] - int(sb))
+            rem_nodes = [i for i in priority_order if i not in tp_grp] or [priority_order[0]]
+            sub_res = _dp_contiguous_pipeline(sizes[:mid], rem_caps, computes, rem_nodes[:1], allow_overflow=True)
+            if sub_res:
+                for n_idx, s0, e0, _ov in sub_res:
+                    raw_specs.append(("pipeline", (n_idx,), s0, e0))
+            raw_specs.append(("tensor" if len(tp_grp) > 1 else "pipeline", tp_grp, mid, n_layers))
+            eff_strategy = "hybrid" if len(tp_grp) > 1 else "pipeline"
+        else:
+            tp_grp = _choose_tp_group(total_bytes)
+            eff_strategy = "tensor" if len(tp_grp) > 1 else "single_node"
+            raw_specs.append(("tensor" if len(tp_grp) > 1 else "pipeline", tp_grp, 0, n_layers))
+    else:
+        # strat == "auto": minimize cross-node activation bytes first, tensor-split only when required.
+        if n_nodes == 1 or total_bytes <= max_cap:
+            eff_strategy = "single_node"
+            raw_specs.append(("pipeline", (priority_order[0],), 0, n_layers))
+        elif max_layer_bytes > max_cap and allow_tensor_split and n_nodes >= 2:
+            raw_specs, eff_strategy = _plan_oversized_hybrid()
+        else:
+            sub_res = _fit_pipeline_subset(sizes, min_k=1, max_k=n_nodes)
+            eff_strategy = "single_node" if len(sub_res) == 1 else "pipeline"
+            for n_idx, st_l, en_l, _ov in sub_res:
+                raw_specs.append(("pipeline", (n_idx,), st_l, en_l))
+
+    # Track per-node remaining capacity consistently across both TP and PP stages
+    # (reserving tensor-sharded stages first so small pipeline stages pack into free RAM).
+    resident_used = [0] * n_nodes
+    stage_shards_list: list[tuple[TensorShardAssignment, ...] | None] = [None] * len(raw_specs)
+    stage_nvme_flags: list[bool] = [False] * len(raw_specs)
+
+    for st_i, (smode, grp, l_start, l_end) in enumerate(raw_specs):
+        if smode != "tensor" or len(grp) <= 1:
+            continue
+        st_bytes = sum(sizes[l_start:l_end])
+        rem_caps_tp = [max(0, caps[i] - resident_used[i]) for i in range(n_nodes)]
+        widths, shard_bytes = _waterfill_weights_and_bytes(st_bytes, hdim, grp, rem_caps_tp, node_weights)
+        w_grp_sum = float(max(1e-9, sum(node_weights[g] for g in grp)))
+        shards: list[TensorShardAssignment] = []
+        cur_d = 0
+        any_nvme = False
+        for s_idx, g_idx in enumerate(grp):
+            d_end = cur_d + widths[s_idx]
+            s_bytes = int(shard_bytes[s_idx])
+            s_nvme = bool(resident_used[g_idx] + s_bytes > caps[g_idx])
+            if s_nvme:
+                any_nvme = True
+            else:
+                resident_used[g_idx] += s_bytes
+            shards.append(
+                TensorShardAssignment(
+                    node_id=node_list[g_idx].node_id,
+                    shard_index=s_idx,
+                    dim_start=cur_d,
+                    dim_end=d_end,
+                    weight_bytes=s_bytes,
+                    compute_share=round(node_weights[g_idx] / w_grp_sum, 6),
+                    node_usable_bytes=caps[g_idx],
+                    nvme_stream=s_nvme,
+                )
+            )
+            cur_d = d_end
+        stage_shards_list[st_i] = tuple(shards)
+        stage_nvme_flags[st_i] = any_nvme
+
+    for st_i, (smode, grp, l_start, l_end) in enumerate(raw_specs):
+        if stage_shards_list[st_i] is not None:
+            continue
+        st_bytes = sum(sizes[l_start:l_end])
+        p_idx = grp[0]
+        s_nvme = bool(resident_used[p_idx] + st_bytes > caps[p_idx])
+        if not s_nvme:
+            resident_used[p_idx] += st_bytes
+        stage_shards_list[st_i] = ()
+        stage_nvme_flags[st_i] = s_nvme
+
+    stages_out: list[HeteroSplitStage] = []
+    stage_compute_times: list[float] = []
+    total_pp_raw = 0
+    total_pp_wire = 0
+    total_tp_raw = 0
+    total_tp_wire = 0
+    node_used_bytes = [0] * n_nodes
+    node_stage_ids: list[list[int]] = [[] for _ in range(n_nodes)]
+    node_nvme_flag = [False] * n_nodes
+
+    for st_id, (smode, grp, l_start, l_end) in enumerate(raw_specs):
+        p_idx = grp[0]
+        primary = node_list[p_idx]
+        st_bytes = sum(sizes[l_start:l_end])
+        shards_t = stage_shards_list[st_id]
+        st_nvme = stage_nvme_flags[st_id]
+        active_set = set(grp)
+
+        standby_id: str | None = None
+        if int(replication) >= 2 and n_nodes > len(active_set):
+            best_peer = max(
+                (j for j in range(n_nodes) if j not in active_set),
+                key=lambda j: (
+                    caps[j] - resident_used[j],
+                    1 if node_list[j].has_nvme else 0,
+                    node_list[j].disk_bw_gbps,
+                    -j,
+                ),
+            )
+            standby_id = node_list[best_peer].node_id
+
+        # Boundary cross-node activation bytes strictly when the next stage uses a different node set.
+        b_raw = 0
+        b_wire = 0
+        if st_id + 1 < len(raw_specs):
+            next_grp = raw_specs[st_id + 1][1]
+            if not (len(grp) == 1 and len(next_grp) == 1 and grp[0] == next_grp[0]):
+                b_raw = act_raw_bytes
+                b_wire = act_wire_bytes
+                total_pp_raw += b_raw
+                total_pp_wire += b_wire
+
+        # Ring all-reduce traffic inside a tensor-parallel group.
+        ar_raw = 0
+        ar_wire = 0
+        tp_deg = len(shards_t)
+        if tp_deg > 1 and syncs > 0:
+            n_st_layers = max(0, l_end - l_start)
+            factor = 2.0 * float(tp_deg - 1) / float(tp_deg)
+            ar_raw = n_st_layers * syncs * int(round(factor * float(act_raw_bytes)))
+            ar_wire = n_st_layers * syncs * int(round(factor * float(act_wire_bytes)))
+            total_tp_raw += ar_raw
+            total_tp_wire += ar_wire
+
+        grp_compute = sum(computes[g] for g in grp)
+        st_time_score = float(st_bytes) / max(0.1, grp_compute)
+        stage_compute_times.append(st_time_score)
+
+        if shards_t:
+            for sh, g_idx in zip(shards_t, grp):
+                node_used_bytes[g_idx] += sh.weight_bytes
+                node_stage_ids[g_idx].append(st_id)
+                node_nvme_flag[g_idx] = node_nvme_flag[g_idx] or sh.nvme_stream
+        else:
+            node_used_bytes[p_idx] += st_bytes
+            node_stage_ids[p_idx].append(st_id)
+            node_nvme_flag[p_idx] = node_nvme_flag[p_idx] or st_nvme
+
+        stages_out.append(
+            HeteroSplitStage(
+                stage_id=st_id,
+                split_mode=smode,
+                primary_node=primary.node_id,
+                standby_node=standby_id,
+                layer_start=l_start,
+                layer_end=l_end,
+                stage_bytes=st_bytes,
+                nvme_stream=st_nvme,
+                node_usable_bytes=sum(caps[g] for g in grp) if shards_t else caps[p_idx],
+                expected_net_mode=wire_mode,
+                tensor_shards=shards_t,
+                boundary_raw_bytes_per_tok=b_raw,
+                boundary_wire_bytes_per_tok=b_wire,
+                allreduce_raw_bytes_per_tok=ar_raw,
+                allreduce_wire_bytes_per_tok=ar_wire,
+                estimated_stage_compute_score=round(st_time_score, 4),
+            )
+        )
+
+    mean_time = sum(stage_compute_times) / float(max(1, len(stage_compute_times)))
+    load_bal_ratio = (max(stage_compute_times) / mean_time) if mean_time > 0.0 else 1.0
+    node_assignments = {
+        node_list[i].node_id: {
+            "stages": node_stage_ids[i],
+            "assigned_bytes": int(node_used_bytes[i]),
+            "usable_bytes": int(caps[i]),
+            "nvme_stream": bool(node_nvme_flag[i]),
+            "compute_gflops": float(computes[i]),
+            "vram_mb": float(node_list[i].vram_mb),
+            "ram_mb": float(node_list[i].ram_mb),
+        }
+        for i in range(n_nodes)
+    }
+
+    return HeteroSplitPlan(
+        stages=tuple(stages_out),
+        strategy=eff_strategy,
+        total_model_bytes=total_bytes,
+        total_usable_bytes=total_cap,
+        pipeline_boundary_raw_bytes_per_tok=total_pp_raw,
+        pipeline_boundary_wire_bytes_per_tok=total_pp_wire,
+        tensor_allreduce_raw_bytes_per_tok=total_tp_raw,
+        tensor_allreduce_wire_bytes_per_tok=total_tp_wire,
+        total_cross_node_raw_bytes_per_tok=total_pp_raw + total_tp_raw,
+        total_cross_node_wire_bytes_per_tok=total_pp_wire + total_tp_wire,
+        selected_wire_mode=wire_mode,
+        nvme_streamed_stages=sum(1 for s in stages_out if s.nvme_stream),
+        replication=max(1, int(replication)),
+        estimated_load_balance_ratio=round(load_bal_ratio, 6),
+        node_assignments=node_assignments,
+    )
+
+
+@dataclass(frozen=True)
+class ClusterBandwidthAudit:
+    """EffectiveBandwidthAudit-compatible report separating physical LAN/local ceilings from software gains."""
+
+    aggregate_audit: Any
+    physical_lan_bw_mbps: float
+    physical_lan_bw_gbytes_s: float
+    physical_lan_ceiling_tok_s: float
+    cross_node_raw_bytes_per_tok: int
+    cross_node_wire_bytes_per_tok: int
+    per_node_local_bus_gbps: dict[str, float]
+    aggregate_local_bus_gbps: float
+    local_bus_source: str
+    local_bus_measured: bool
+    bottleneck_physical_ceiling_tok_s: float
+    wire_codec_mode: str
+    wire_codec_compression_x: float
+    measured_wire_compression_ratio: float | None
+    effective_lan_tok_s_ceiling: float
+    effective_cluster_tok_s_ceiling: float
+    bottleneck_stage: str
+    active_node_count: int
+    dead_node_count: int
+    nvme_streamed_stages: int
+    per_node_audits: dict[str, dict[str, Any]]
+    physical_limits_note: str
+
+    def as_effective_bandwidth_audit(self) -> Any:
+        return self.aggregate_audit
+
+    def to_dict(self) -> dict[str, Any]:
+        base = self.aggregate_audit.to_dict()
+        out = dict(base)
+        out.update(
+            {
+                "aggregate_audit": base,
+                "physical_lan_bw_mbps": float(self.physical_lan_bw_mbps),
+                "physical_lan_bw_gbytes_s": float(self.physical_lan_bw_gbytes_s),
+                "physical_lan_ceiling_tok_s": float(self.physical_lan_ceiling_tok_s),
+                "cross_node_raw_bytes_per_tok": int(self.cross_node_raw_bytes_per_tok),
+                "cross_node_wire_bytes_per_tok": int(self.cross_node_wire_bytes_per_tok),
+                "per_node_local_bus_gbps": dict(self.per_node_local_bus_gbps),
+                "aggregate_local_bus_gbps": float(self.aggregate_local_bus_gbps),
+                "local_bus_source": self.local_bus_source,
+                "local_bus_measured": bool(self.local_bus_measured),
+                "bottleneck_physical_ceiling_tok_s": float(self.bottleneck_physical_ceiling_tok_s),
+                "wire_codec_mode": self.wire_codec_mode,
+                "wire_codec_compression_x": float(self.wire_codec_compression_x),
+                "measured_wire_compression_ratio": (
+                    None
+                    if self.measured_wire_compression_ratio is None
+                    else float(self.measured_wire_compression_ratio)
+                ),
+                "effective_lan_tok_s_ceiling": float(self.effective_lan_tok_s_ceiling),
+                "effective_cluster_tok_s_ceiling": float(self.effective_cluster_tok_s_ceiling),
+                "bottleneck_stage": self.bottleneck_stage,
+                "active_node_count": int(self.active_node_count),
+                "dead_node_count": int(self.dead_node_count),
+                "nvme_streamed_stages": int(self.nvme_streamed_stages),
+                "per_node_audits": dict(self.per_node_audits),
+                "physical_limits_note": self.physical_limits_note,
+            }
+        )
+        return out
+
+
+def build_cluster_bandwidth_audit(
+    nodes: Sequence[WeakNodeProfile],
+    *,
+    baseline_bytes_per_tok: float,
+    stages: Sequence[StagePlacementPlan] = (),
+    split_plan: HeteroSplitPlan | None = None,
+    hidden_dim: int = 128,
+    activation_elem_bytes: int = 4,
+    lan_bw_mbps: float | None = None,
+    rtt_ms: float = 1.0,
+    node_local_bus_gbps: dict[str, float] | None = None,
+    alive_node_ids: set[str] | None = None,
+    weight_fraction: float = 0.80,
+    kv_fraction: float = 0.20,
+    kv_read_reduction_x: float = 1.0,
+    activation_skip_multiplier_x: float = 1.0,
+    quant_byte_reduction_x: float = 1.0,
+    spec_amortization_x: float = 1.0,
+    prefix_reuse_multiplier_x: float = 1.0,
+    io_ms: float = 0.0,
+    compute_ms: float = 0.0,
+    kl_divergence: float = 0.0,
+    wire_mode: str | None = None,
+    active_frac: float = 0.25,
+    measured_wire_bytes_sent: int = 0,
+    measured_raw_fp32_bytes: int = 0,
+    use_measured_wire: bool = True,
+) -> ClusterBandwidthAudit:
+    """Build an honest cluster ``EffectiveBandwidthAudit``-compatible report.
+
+    Strictly separates physical LAN + per-node local bus ceilings from real
+    software codec, quantization, KV skip, activation skip, speculation, and
+    prefix-reuse multipliers. When ``node_local_bus_gbps`` is omitted, uses
+    each node's declared ``disk_bw_gbps`` with ``local_bus_measured=False``
+    rather than fabricating DRAM/VRAM bandwidth figures.
+    """
+    from nexus.core.bandwidth_multipliers import (
+        PHYSICAL_LIMITS_NOTE,
+        build_effective_bandwidth_audit,
+    )
+
+    if not nodes:
+        raise ValueError("build_cluster_bandwidth_audit requires at least one node")
+    node_list = list(nodes)
+    alive_set = (
+        {n.node_id for n in node_list}
+        if alive_node_ids is None
+        else {str(nid) for nid in alive_node_ids}
+    )
+    active_nodes = [n for n in node_list if n.node_id in alive_set]
+    dead_count = sum(1 for n in node_list if n.node_id not in alive_set)
+    eff_nodes = active_nodes if active_nodes else node_list
+
+    per_node_bus: dict[str, float] = {}
+    supplied_hits = 0
+    for n in eff_nodes:
+        if node_local_bus_gbps is not None and n.node_id in node_local_bus_gbps:
+            val = float(node_local_bus_gbps[n.node_id])
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"node_local_bus_gbps[{n.node_id!r}] must be finite and > 0, got {val}")
+            per_node_bus[n.node_id] = val
+            supplied_hits += 1
+        else:
+            val = float(n.disk_bw_gbps)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"node {n.node_id!r} disk_bw_gbps must be finite and > 0, got {val}")
+            per_node_bus[n.node_id] = val
+
+    if supplied_hits == len(eff_nodes):
+        local_src = "caller_supplied"
+        local_measured = True
+    elif supplied_hits == 0:
+        local_src = "node_profile_disk_bw_gbps"
+        local_measured = False
+    else:
+        local_src = "mixed"
+        local_measured = False
+
+    agg_local_gbps = sum(per_node_bus.values())
+    if lan_bw_mbps is not None:
+        eff_lan_mbps = float(lan_bw_mbps)
+    else:
+        eff_lan_mbps = min(float(n.net_bw_mbps) for n in eff_nodes)
+    if not math.isfinite(eff_lan_mbps) or eff_lan_mbps <= 0.0:
+        raise ValueError(f"lan_bw_mbps must be finite and > 0, got {eff_lan_mbps}")
+
+    # Exact SI conversion: 1 Mbps = 1e6 bits/s = 125,000 bytes/s = 1/8000 GB/s.
+    lan_bytes_s = eff_lan_mbps * 125_000.0
+    lan_gbytes_s = eff_lan_mbps / 8000.0
+
+    aggregate_audit = build_effective_bandwidth_audit(
+        raw_physical_bus_gbps=agg_local_gbps,
+        baseline_bytes_per_tok=baseline_bytes_per_tok,
+        weight_fraction=weight_fraction,
+        kv_fraction=kv_fraction,
+        kv_read_reduction_x=kv_read_reduction_x,
+        activation_skip_multiplier_x=activation_skip_multiplier_x,
+        quant_byte_reduction_x=quant_byte_reduction_x,
+        spec_amortization_x=spec_amortization_x,
+        prefix_reuse_multiplier_x=prefix_reuse_multiplier_x,
+        io_ms=io_ms,
+        compute_ms=compute_ms,
+        kl_divergence=kl_divergence,
+    )
+
+    hdim = max(1, int(hidden_dim))
+    ae = max(1, int(activation_elem_bytes))
+    act_raw = hdim * ae
+
+    eff_mode: str
+    if wire_mode is not None:
+        eff_mode = str(wire_mode).strip().lower()
+        if eff_mode not in _MODE_NAME_TO_ID:
+            raise ValueError(f"Unsupported wire_mode: {wire_mode!r}")
+    elif split_plan is not None:
+        eff_mode = split_plan.selected_wire_mode
+    else:
+        eff_mode = select_adaptive_nxac_codec(eff_lan_mbps, rtt_ms=rtt_ms, rows=1, cols=hdim).mode
+
+    def _effective_stage_node(st: StagePlacementPlan) -> str:
+        if st.primary_node in alive_set:
+            return st.primary_node
+        if st.standby_node and st.standby_node in alive_set:
+            return st.standby_node
+        return "local_slab_fallback"
+
+    if split_plan is not None:
+        cross_raw = int(split_plan.total_cross_node_raw_bytes_per_tok)
+        nvme_stages = int(split_plan.nvme_streamed_stages)
+        node_stage_bytes = {
+            nid: int(info["assigned_bytes"]) for nid, info in split_plan.node_assignments.items()
+        }
+        pp_hops = sum(
+            1
+            for s in split_plan.stages
+            if s.boundary_raw_bytes_per_tok > 0
+        )
+    else:
+        cross_raw = 0
+        pp_hops = 0
+        prev_nid: str | None = None
+        nvme_stages = 0
+        node_stage_bytes = {n.node_id: 0 for n in node_list}
+        for st in stages:
+            if st.nvme_stream:
+                nvme_stages += 1
+            eff_nid = _effective_stage_node(st)
+            if eff_nid in node_stage_bytes:
+                node_stage_bytes[eff_nid] += int(st.stage_bytes)
+            if prev_nid is not None and eff_nid != prev_nid:
+                cross_raw += act_raw
+                pp_hops += 1
+            prev_nid = eff_nid
+
+    measured_ratio: float | None = None
+    if (
+        use_measured_wire
+        and int(measured_wire_bytes_sent) > 0
+        and int(measured_raw_fp32_bytes) > 0
+    ):
+        measured_ratio = float(measured_raw_fp32_bytes) / float(measured_wire_bytes_sent)
+
+    if cross_raw == 0:
+        cross_wire = 0
+        phys_lan_ceiling = math.inf
+        eff_lan_ceiling = math.inf
+        codec_comp_x = (
+            measured_ratio
+            if measured_ratio is not None
+            else ActivationWireCodec.compression_ratio(1, hdim, eff_mode, active_frac=active_frac)
+        )
+    else:
+        if measured_ratio is not None:
+            cross_wire = max(1, int(round(float(cross_raw) / measured_ratio)))
+            codec_comp_x = float(cross_raw) / float(cross_wire)
+        elif split_plan is not None and wire_mode is None:
+            cross_wire = max(1, int(split_plan.total_cross_node_wire_bytes_per_tok))
+            codec_comp_x = float(cross_raw) / float(cross_wire)
+        else:
+            unit_wire = (
+                _wire_bytes_for_mode(1, hdim, eff_mode, active_frac=active_frac)
+                if ae == 4
+                else _NXAC_HDR.size
+                + _NXAC_TAG_BYTES
+                + int(
+                    math.ceil(
+                        float(act_raw)
+                        / max(1.0, ActivationWireCodec.compression_ratio(1, hdim, eff_mode, active_frac=active_frac))
+                    )
+                )
+            )
+            scale_factor = float(cross_raw) / float(max(1, act_raw))
+            cross_wire = max(1, int(round(scale_factor * float(unit_wire))))
+            codec_comp_x = float(cross_raw) / float(cross_wire)
+        phys_lan_ceiling = lan_bytes_s / float(cross_raw)
+        eff_lan_ceiling = (lan_bytes_s / float(cross_wire)) * float(spec_amortization_x)
+
+    bottleneck_phys = min(float(aggregate_audit.physical_bus_ceiling_tok_s), phys_lan_ceiling)
+    eff_cluster_ceiling = min(float(aggregate_audit.effective_decode_tok_s_with_dma), eff_lan_ceiling)
+
+    if cross_raw == 0:
+        bottleneck_stage = "single_node_local"
+    elif eff_lan_ceiling < float(aggregate_audit.effective_decode_tok_s_with_dma):
+        bottleneck_stage = "lan_wire"
+    else:
+        bottleneck_stage = "local_bus"
+
+    per_node_audits: dict[str, dict[str, Any]] = {}
+    for n in node_list:
+        is_alive = n.node_id in alive_set
+        n_bus = per_node_bus.get(n.node_id, float(n.disk_bw_gbps))
+        n_src = (
+            "caller_supplied"
+            if (node_local_bus_gbps is not None and n.node_id in node_local_bus_gbps)
+            else "node_profile_disk_bw_gbps"
+        )
+        n_assigned = int(node_stage_bytes.get(n.node_id, 0))
+        n_phys_tok_s = ((n_bus * 1e9) / float(n_assigned)) if (is_alive and n_assigned > 0) else None
+        per_node_audits[n.node_id] = {
+            "alive": bool(is_alive),
+            "local_bus_gbps": float(n_bus),
+            "local_bus_source": n_src,
+            "net_bw_mbps": float(n.net_bw_mbps),
+            "usable_bytes": int(n.usable_bytes),
+            "assigned_stage_bytes": n_assigned,
+            "physical_local_ceiling_tok_s": n_phys_tok_s,
+        }
+
+    cluster_note = (
+        f"{PHYSICAL_LIMITS_NOTE} Cluster audit also enforces physical inter-node LAN ceiling "
+        f"({eff_lan_mbps:.2f} Mbps = {lan_gbytes_s:.6f} GB/s); local bus source={local_src} "
+        f"(measured={local_measured})."
+    )
+
+    return ClusterBandwidthAudit(
+        aggregate_audit=aggregate_audit,
+        physical_lan_bw_mbps=eff_lan_mbps,
+        physical_lan_bw_gbytes_s=lan_gbytes_s,
+        physical_lan_ceiling_tok_s=phys_lan_ceiling,
+        cross_node_raw_bytes_per_tok=cross_raw,
+        cross_node_wire_bytes_per_tok=cross_wire,
+        per_node_local_bus_gbps=per_node_bus,
+        aggregate_local_bus_gbps=agg_local_gbps,
+        local_bus_source=local_src,
+        local_bus_measured=local_measured,
+        bottleneck_physical_ceiling_tok_s=bottleneck_phys,
+        wire_codec_mode=eff_mode,
+        wire_codec_compression_x=codec_comp_x,
+        measured_wire_compression_ratio=measured_ratio,
+        effective_lan_tok_s_ceiling=eff_lan_ceiling,
+        effective_cluster_tok_s_ceiling=eff_cluster_ceiling,
+        bottleneck_stage=bottleneck_stage,
+        active_node_count=len(active_nodes),
+        dead_node_count=dead_count,
+        nvme_streamed_stages=nvme_stages,
+        per_node_audits=per_node_audits,
+        physical_limits_note=cluster_note,
+    )
 
 
 def _layer_forward_f32(h: np.ndarray, w1: np.ndarray, w2: np.ndarray) -> np.ndarray:
@@ -2100,6 +3489,7 @@ class LocalCloudSuperCluster:
         mac_key: bytes | None = None,
         force_nvme_stream: bool = False,
         rpc_timeout_s: float = 5.0,
+        lan_rtt_ms: float = 1.0,
     ) -> None:
         if not nodes:
             raise ValueError("LocalCloudSuperCluster requires at least one WeakNodeProfile")
@@ -2107,6 +3497,9 @@ class LocalCloudSuperCluster:
             raise ValueError("n_layers must be positive")
         if int(hidden_dim) <= 0:
             raise ValueError("hidden_dim must be positive")
+        eff_rtt = float(lan_rtt_ms)
+        if not math.isfinite(eff_rtt) or eff_rtt < 0.0:
+            raise ValueError(f"lan_rtt_ms must be finite and >= 0, got {lan_rtt_ms}")
 
         self.nodes: list[WeakNodeProfile] = list(nodes)
         self.n_layers = int(n_layers)
@@ -2115,6 +3508,7 @@ class LocalCloudSuperCluster:
         self.replication = max(1, int(replication))
         self.force_nvme_stream = bool(force_nvme_stream)
         self.rpc_timeout_s = max(0.1, float(rpc_timeout_s))
+        self.lan_rtt_ms = eff_rtt
         self.mac_key = _normalize_mac_key(mac_key if mac_key is not None else secrets.token_bytes(32))
 
         rng = np.random.default_rng(int(seed))
@@ -2436,8 +3830,13 @@ class LocalCloudSuperCluster:
 
         if compression == "auto":
             use_auto = True
+            use_adaptive = False
+        elif compression == "adaptive":
+            use_auto = False
+            use_adaptive = True
         else:
             use_auto = False
+            use_adaptive = False
             if str(compression).strip().lower() not in _MODE_NAME_TO_ID:
                 raise ValueError(f"Unsupported compression mode: {compression!r}")
 
@@ -2453,7 +3852,20 @@ class LocalCloudSuperCluster:
         last_mode = ""
 
         for stage in self.plans:
-            mode = stage.expected_net_mode if use_auto else str(compression).strip().lower()
+            if use_adaptive:
+                primary_profile = self.workers[stage.primary_node].profile
+                ad_rows = int(h.shape[0]) if h.ndim == 2 else 1
+                mode = self.select_adaptive_nxac_codec(
+                    primary_profile.net_bw_mbps,
+                    rtt_ms=self.lan_rtt_ms,
+                    rows=ad_rows,
+                    cols=self.hidden_dim,
+                    temporal_delta_eligible=(self.forward_calls > 0),
+                ).mode
+            elif use_auto:
+                mode = stage.expected_net_mode
+            else:
+                mode = str(compression).strip().lower()
             is_delta = mode in _DELTA_MODES
             last_mode = mode
             with self._lock:
@@ -2556,6 +3968,143 @@ class LocalCloudSuperCluster:
 
         return h.reshape(self.hidden_dim) if was_1d else h
 
+    def select_adaptive_nxac_codec(
+        self,
+        lan_bw_mbps: float,
+        rtt_ms: float | None = None,
+        *,
+        rows: int = 16,
+        cols: int | None = None,
+        active_frac: float = 0.25,
+        temporal_delta_eligible: bool = False,
+        is_keyframe: bool = False,
+        cpu_scale: float = 1.0,
+        cpu_budget_ms: float | None = None,
+        min_compression_ratio: float | None = None,
+        delta_max_active_frac: float = 0.70,
+        cold_cwnd: bool = False,
+        measured_cpu_ms_by_mode: dict[str, float] | None = None,
+        allowed_modes: Sequence[str] | None = None,
+    ) -> AdaptiveCodecDecision:
+        """Select an adaptive NXAC wire codec using cluster defaults for RTT and hidden_dim."""
+        return select_adaptive_nxac_codec(
+            lan_bw_mbps,
+            rtt_ms=(self.lan_rtt_ms if rtt_ms is None else rtt_ms),
+            rows=rows,
+            cols=(self.hidden_dim if cols is None else cols),
+            active_frac=active_frac,
+            temporal_delta_eligible=temporal_delta_eligible,
+            is_keyframe=is_keyframe,
+            cpu_scale=cpu_scale,
+            cpu_budget_ms=cpu_budget_ms,
+            min_compression_ratio=min_compression_ratio,
+            delta_max_active_frac=delta_max_active_frac,
+            cold_cwnd=cold_cwnd,
+            measured_cpu_ms_by_mode=measured_cpu_ms_by_mode,
+            allowed_modes=allowed_modes,
+        )
+
+    def plan_heterogeneous_split(
+        self,
+        nodes: Sequence[WeakNodeProfile] | None = None,
+        layer_sizes_bytes: Sequence[int] | None = None,
+        *,
+        hidden_dim: int | None = None,
+        num_layers: int | None = None,
+        activation_elem_bytes: int = 4,
+        syncs_per_layer: int = 2,
+        replication: int | None = None,
+        allow_tensor_split: bool = True,
+        max_tp_group_size: int = 4,
+        compute_weight_alpha: float = 0.5,
+        strategy: str = "auto",
+        lan_bw_mbps: float | None = None,
+        rtt_ms: float | None = None,
+        prefer_wire_mode: str | None = None,
+        codec_batch_rows: int = 16,
+    ) -> HeteroSplitPlan:
+        """Plan a heterogeneous pipeline + tensor split using cluster nodes and slab layer sizes."""
+        eff_nodes = self.nodes if nodes is None else nodes
+        eff_sizes = (
+            [self._slab_store.layer_nbytes(i) for i in range(self.n_layers)]
+            if layer_sizes_bytes is None
+            else layer_sizes_bytes
+        )
+        return plan_heterogeneous_split(
+            eff_nodes,
+            eff_sizes,
+            hidden_dim=(self.hidden_dim if hidden_dim is None else hidden_dim),
+            num_layers=num_layers,
+            activation_elem_bytes=activation_elem_bytes,
+            syncs_per_layer=syncs_per_layer,
+            replication=(self.replication if replication is None else replication),
+            allow_tensor_split=allow_tensor_split,
+            max_tp_group_size=max_tp_group_size,
+            compute_weight_alpha=compute_weight_alpha,
+            strategy=strategy,
+            lan_bw_mbps=lan_bw_mbps,
+            rtt_ms=(self.lan_rtt_ms if rtt_ms is None else rtt_ms),
+            prefer_wire_mode=prefer_wire_mode,
+            codec_batch_rows=codec_batch_rows,
+        )
+
+    def cluster_bandwidth_audit(
+        self,
+        *,
+        baseline_bytes_per_tok: float | None = None,
+        split_plan: HeteroSplitPlan | None = None,
+        lan_bw_mbps: float | None = None,
+        rtt_ms: float | None = None,
+        node_local_bus_gbps: dict[str, float] | None = None,
+        weight_fraction: float = 0.80,
+        kv_fraction: float = 0.20,
+        kv_read_reduction_x: float = 1.0,
+        activation_skip_multiplier_x: float = 1.0,
+        quant_byte_reduction_x: float = 1.0,
+        spec_amortization_x: float = 1.0,
+        prefix_reuse_multiplier_x: float = 1.0,
+        io_ms: float = 0.0,
+        compute_ms: float = 0.0,
+        kl_divergence: float = 0.0,
+        wire_mode: str | None = None,
+        active_frac: float = 0.25,
+    ) -> ClusterBandwidthAudit:
+        """Emit an honest ``EffectiveBandwidthAudit``-compatible cluster bandwidth report."""
+        alive_ids = {nid for nid, w in self.workers.items() if w.alive}
+        eff_base_bytes = (
+            float(self._slab_store.total_bytes)
+            if baseline_bytes_per_tok is None
+            else float(baseline_bytes_per_tok)
+        )
+        eff_wire_mode = wire_mode if wire_mode is not None else (self.last_wire_mode or None)
+        return build_cluster_bandwidth_audit(
+            self.nodes,
+            baseline_bytes_per_tok=eff_base_bytes,
+            stages=self.plans,
+            split_plan=split_plan,
+            hidden_dim=self.hidden_dim,
+            activation_elem_bytes=4,
+            lan_bw_mbps=lan_bw_mbps,
+            rtt_ms=(self.lan_rtt_ms if rtt_ms is None else rtt_ms),
+            node_local_bus_gbps=node_local_bus_gbps,
+            alive_node_ids=alive_ids,
+            weight_fraction=weight_fraction,
+            kv_fraction=kv_fraction,
+            kv_read_reduction_x=kv_read_reduction_x,
+            activation_skip_multiplier_x=activation_skip_multiplier_x,
+            quant_byte_reduction_x=quant_byte_reduction_x,
+            spec_amortization_x=spec_amortization_x,
+            prefix_reuse_multiplier_x=prefix_reuse_multiplier_x,
+            io_ms=io_ms,
+            compute_ms=compute_ms,
+            kl_divergence=kl_divergence,
+            wire_mode=eff_wire_mode,
+            active_frac=active_frac,
+            measured_wire_bytes_sent=self.wire_bytes_sent,
+            measured_raw_fp32_bytes=self.raw_fp32_bytes,
+            use_measured_wire=(wire_mode is None),
+        )
+
     def status(self) -> dict[str, Any]:
         alive_ids = [nid for nid, w in self.workers.items() if w.alive]
         dead_ids = [nid for nid, w in self.workers.items() if not w.alive]
@@ -2621,9 +4170,20 @@ class LocalCloudSuperCluster:
 
 
 __all__ = [
+    "ADAPTIVE_NXAC_MODES",
     "ActivationWireCodec",
+    "AdaptiveCodecDecision",
+    "ClusterBandwidthAudit",
+    "DEFAULT_CODEC_CPU_NS_PER_ELEM",
+    "DEFAULT_TCP_IW10_BYTES",
     "HeteroClusterPlanner",
+    "HeteroSplitPlan",
+    "HeteroSplitStage",
     "LocalCloudSuperCluster",
     "StagePlacementPlan",
+    "TensorShardAssignment",
     "WeakNodeProfile",
+    "build_cluster_bandwidth_audit",
+    "plan_heterogeneous_split",
+    "select_adaptive_nxac_codec",
 ]

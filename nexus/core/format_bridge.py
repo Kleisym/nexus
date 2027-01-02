@@ -41,6 +41,7 @@ from .universal_loader import (
     _skip_proto_field,
     assess_safetensors_direct_stream,
     classify_model_family,
+    detect_quant_format_from_tensors,
     is_direct_native_dtype,
     normalize_native_dtype,
     resolve_native_qtype,
@@ -1291,11 +1292,194 @@ def resolve_native_model_source(
     )
 
 
+_BRIDGE_QUANT_ROUTING: dict[str, dict[str, Any]] = {
+    "awq": {
+        "scheme": "int4_zero_point",
+        "layout": "qweight+qzeros+scales",
+        "target_native_format": "q4_k_or_f16",
+        "zero_point": True,
+        "direct_native": False,
+        "dequant_formula": "(unpack_u4(qweight) - unpack_u4(qzeros)) * scales",
+    },
+    "gptq": {
+        "scheme": "int4_group_index",
+        "layout": "qweight+qzeros+scales+g_idx",
+        "target_native_format": "q4_k_or_f16",
+        "zero_point": True,
+        "direct_native": False,
+        "dequant_formula": "(unpack_u4(qweight) - (unpack_u4(qzeros[g_idx]) + 1)) * scales[g_idx]",
+    },
+    "fp8_safetensors": {
+        "scheme": "fp8_block_scaled",
+        "layout": "F8_E4M3+weight_scale_inv",
+        "target_native_format": "q8_0_or_bf16",
+        "zero_point": False,
+        "direct_native": False,
+        "dequant_formula": "fp8_e4m3_to_f32(w) * weight_scale_inv[block]",
+    },
+    "bitnet_158b": {
+        "scheme": "ternary_158b",
+        "layout": "I2_S {-1,0,1} + scale",
+        "target_native_format": "i2_s_ternary_tmac",
+        "zero_point": False,
+        "direct_native": True,
+        "dequant_formula": "ternary_code_to_s8(w) * scale",
+    },
+    "mxfp4": {
+        "scheme": "ocp_mxfp4_e2m1_ue8m0",
+        "layout": "block32: e(u8 UE8M0) + qs[16](E2M1)",
+        "target_native_format": "NEXUS_QTYPE_MXFP4(39)",
+        "block_elems": 32,
+        "block_bytes": 17,
+        "native_qtype": 39,
+        "zero_point": False,
+        "direct_native": True,
+        "dequant_formula": "0.0 if e == 255 else e2m1_lut(nibble) * ldexp(1.0, int(e) - 127)  # e==255 guarded to 0.0",
+    },
+}
+
+
+def detect_quantized_checkpoint_format(source: Any) -> dict[str, Any]:
+    """Structurally detect AWQ, GPTQ, FP8, BitNet-1.58b, or OCP MXFP4 checkpoints.
+
+    Accepts a filesystem path (`.safetensors`, HF dir, `.gguf`), a dict with
+    `tensors`/`metadata`, a mapping of tensor name -> metadata, or a sequence
+    of tensor names. Zero model-brand hardcoding.
+    """
+    meta: dict[str, Any] = {}
+    tensor_map: Any = ()
+    dtypes: list[str] = []
+
+    if isinstance(source, (str, os.PathLike)):
+        p = Path(source)
+        if p.is_dir():
+            cfg_p = p / "config.json"
+            if cfg_p.is_file():
+                try:
+                    loaded_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded_cfg, Mapping):
+                        meta.update(loaded_cfg)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            idx_p, st_files = _find_safetensors_in_dir(p)
+            t_dict: dict[str, dict[str, Any]] = {}
+            scan_files = st_files[:4]
+            if idx_p is not None:
+                try:
+                    idx_obj = json.loads(idx_p.read_text(encoding="utf-8"))
+                    wm = idx_obj.get("weight_map", {})
+                    if isinstance(wm, Mapping):
+                        for k in wm:
+                            t_dict[str(k)] = {}
+                        seen: set[str] = set()
+                        for rel in wm.values():
+                            sp = (idx_p.parent / str(rel)).resolve(strict=False)
+                            if str(sp) not in seen and sp.is_file():
+                                seen.add(str(sp))
+                                scan_files.append(sp)
+                                if len(scan_files) >= 4:
+                                    break
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            for sp in scan_files:
+                if not sp.is_file():
+                    continue
+                try:
+                    s_meta, s_hdr, _ = _read_st_header_only(sp)
+                    if isinstance(s_meta, Mapping):
+                        for mk, mv in s_meta.items():
+                            meta.setdefault(str(mk), mv)
+                    for tname, entry in s_hdr.items():
+                        if isinstance(entry, Mapping):
+                            dt_val = str(entry.get("dtype", ""))
+                            t_dict[str(tname)] = {"dtype": dt_val}
+                            if dt_val:
+                                dtypes.append(dt_val)
+                except Exception:
+                    continue
+            tensor_map = t_dict
+        elif p.is_file() and p.suffix.lower() == ".safetensors":
+            t_dict = {}
+            try:
+                s_meta, s_hdr, _ = _read_st_header_only(p)
+                if isinstance(s_meta, Mapping):
+                    meta.update(s_meta)
+                for tname, entry in s_hdr.items():
+                    if isinstance(entry, Mapping):
+                        dt_val = str(entry.get("dtype", ""))
+                        t_dict[str(tname)] = {"dtype": dt_val}
+                        if dt_val:
+                            dtypes.append(dt_val)
+            except Exception:
+                pass
+            cfg_p = p.parent / "config.json"
+            if cfg_p.is_file():
+                try:
+                    loaded_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+                    if isinstance(loaded_cfg, Mapping):
+                        for mk, mv in loaded_cfg.items():
+                            meta.setdefault(str(mk), mv)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    pass
+            tensor_map = t_dict
+        elif p.is_file() and p.suffix.lower() == ".gguf":
+            try:
+                manifest = _scan_gguf_file(p)
+                meta.update(manifest.metadata or {})
+                dtypes.extend(str(k) for k in (manifest.quant_summary or {}).keys())
+            except Exception:
+                pass
+            tensor_map = {}
+    elif isinstance(source, Mapping):
+        if "tensors" in source and isinstance(source["tensors"], (Mapping, list, tuple)):
+            tensor_map = source["tensors"]
+            raw_m = source.get("metadata")
+            if isinstance(raw_m, Mapping):
+                meta.update(raw_m)
+            for mk in ("quantization_config", "quant_method", "is_ternary"):
+                if mk in source and mk not in meta:
+                    meta[mk] = source[mk]
+            raw_d = source.get("dtypes")
+            if isinstance(raw_d, (list, tuple, set)):
+                dtypes.extend(str(x) for x in raw_d)
+        else:
+            tensor_map = source
+    else:
+        tensor_map = list(source) if source is not None else []
+
+    return detect_quant_format_from_tensors(tensor_map, metadata=meta, dtypes=dtypes)
+
+
+def build_quant_format_bridge_meta(source: Any) -> dict[str, Any]:
+    """Return structural bridge metadata & dequant contract for AWQ/GPTQ/FP8/BitNet/MXFP4."""
+    det = detect_quantized_checkpoint_format(source)
+    qfmt = str(det["quant_format"])
+    route = dict(
+        _BRIDGE_QUANT_ROUTING.get(
+            qfmt,
+            {
+                "scheme": "standard_float_or_ggml",
+                "layout": "passthrough",
+                "target_native_format": "passthrough",
+                "zero_point": False,
+                "direct_native": True,
+                "dequant_formula": "identity",
+            },
+        )
+    )
+    return {
+        **det,
+        "bridge": route,
+    }
+
+
 __all__ = [
     "MODEL_FAMILIES",
     "ResolvedModelSource",
     "assess_safetensors_direct_stream",
+    "build_quant_format_bridge_meta",
     "classify_model_family",
+    "detect_quantized_checkpoint_format",
     "is_direct_native_dtype",
     "is_safetensors_direct_stream_eligible",
     "normalize_native_dtype",

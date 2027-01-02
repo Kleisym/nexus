@@ -1,0 +1,52 @@
+#version 450
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint K;
+    uint N;
+    uint rank;
+    float scale;
+} pc;
+
+// Fused in-place LoRA delta accumulation:
+//   Y[m, n] += scale * sum_{r=0..rank-1} (sum_{k=0..K-1} X[m, k] * A[r, k]) * B[n, r]
+// Tiled over rank in chunks of 64 floats (256 B shared memory) for arbitrary rank >= 1.
+layout(std430, binding = 0) readonly buffer XBuf { float x_vals[]; };
+layout(std430, binding = 1) readonly buffer ABuf { float a_vals[]; };
+layout(std430, binding = 2) readonly buffer BBuf { float b_vals[]; };
+layout(std430, binding = 3) buffer YBuf          { float y_vals[]; };
+
+shared float s_h[64];
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= pc.M || pc.K == 0u || pc.N == 0u || pc.rank == 0u) {
+        return;
+    }
+
+    uint x_base = m * pc.K;
+    uint y_base = m * pc.N;
+    for (uint r0 = 0u; r0 < pc.rank; r0 += 64u) {
+        uint rc = min(64u, pc.rank - r0);
+        if (tid < rc) {
+            uint a_base = (r0 + tid) * pc.K;
+            float sum = 0.0;
+            for (uint k = 0u; k < pc.K; ++k) {
+                sum += x_vals[x_base + k] * a_vals[a_base + k];
+            }
+            s_h[tid] = sum;
+        }
+        barrier();
+        for (uint n = tid; n < pc.N; n += 128u) {
+            uint b_base = n * pc.rank + r0;
+            float sum = 0.0;
+            for (uint r = 0u; r < rc; ++r) {
+                sum += s_h[r] * b_vals[b_base + r];
+            }
+            y_vals[y_base + n] += pc.scale * sum;
+        }
+        barrier();
+    }
+}

@@ -1,0 +1,102 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint prefix_len;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint max_seq;
+    float scale;
+    uint flags;
+} pc;
+
+// Speculative tree-verify GQA attention with prefix KV cache and DAG tree bitmask.
+// flags: bit0=has_tree_mask, bit1=has_pos_ids.
+// All prefix tokens [0, prefix_len) are always attended; draft tokens [prefix_len, kv_total)
+// are gated by bit (t - prefix_len) of tree_mask[m] when has_tree_mask is set.
+layout(std430, binding = 0) readonly buffer QBuf        { float q_vals[]; };
+layout(std430, binding = 1) readonly buffer KCacheBuf   { float k_cache[]; };
+layout(std430, binding = 2) readonly buffer VCacheBuf   { float v_cache[]; };
+layout(std430, binding = 3) readonly buffer TreeMaskBuf { uint tree_mask[]; };
+layout(std430, binding = 4) readonly buffer PosIdsBuf   { uint pos_ids[]; };
+layout(std430, binding = 5) writeonly buffer OutBuf     { float out_vals[]; };
+
+shared float s_red[64];
+
+float safe_exp_neg(float d) {
+    return (d < -88.0) ? 0.0 : exp(min(d, 0.0));
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (h >= pc.n_heads || m >= pc.M || pc.n_kv_heads == 0u || pc.head_dim == 0u || pc.max_seq == 0u) {
+        return;
+    }
+
+    uint gqa_group = pc.n_heads / pc.n_kv_heads;
+    uint kvh = h / gqa_group;
+    bool has_tm = (pc.flags & 1u) != 0u;
+    bool has_pid = (pc.flags & 2u) != 0u;
+    float eff_scale = (pc.scale != 0.0) ? pc.scale : inversesqrt(float(pc.head_dim));
+    uint kv_total = min(pc.prefix_len + pc.M, pc.max_seq);
+    uint mask = has_tm ? tree_mask[m] : 0u;
+    uint causal_lim = has_pid ? pos_ids[m] : (pc.prefix_len + m);
+
+    uint q_base = (m * pc.n_heads + h) * pc.head_dim;
+    float m_cur = -3.402823466e+38;
+    float l_cur = 0.0;
+    bool first = true;
+
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        out_vals[q_base + d] = 0.0;
+    }
+
+    for (uint t = 0u; t < kv_total; ++t) {
+        if (t >= pc.prefix_len) {
+            if (has_tm) {
+                uint bit = t - pc.prefix_len;
+                if (bit >= 32u || ((mask >> bit) & 1u) == 0u) continue;
+            } else if (t > causal_lim) {
+                continue;
+            }
+        }
+        uint kv_base = (t * pc.n_kv_heads + kvh) * pc.head_dim;
+        float dot = 0.0;
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            dot += q_vals[q_base + d] * k_cache[kv_base + d];
+        }
+        s_red[tid] = dot;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (tid < s) s_red[tid] += s_red[tid + s];
+            barrier();
+        }
+        float sc = s_red[0] * eff_scale;
+        float alpha = 0.0;
+        float p = 1.0;
+        if (first) {
+            m_cur = sc;
+            l_cur = 1.0;
+            first = false;
+        } else {
+            float new_m = max(m_cur, sc);
+            alpha = safe_exp_neg(m_cur - new_m);
+            p = safe_exp_neg(sc - new_m);
+            l_cur = l_cur * alpha + p;
+            m_cur = new_m;
+        }
+        for (uint d = tid; d < pc.head_dim; d += 64u) {
+            out_vals[q_base + d] = out_vals[q_base + d] * alpha + p * v_cache[kv_base + d];
+        }
+        barrier();
+    }
+
+    float inv_l = (l_cur > 0.0) ? (1.0 / l_cur) : 0.0;
+    for (uint d = tid; d < pc.head_dim; d += 64u) {
+        out_vals[q_base + d] *= inv_l;
+    }
+}

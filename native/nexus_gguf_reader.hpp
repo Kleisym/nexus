@@ -66,6 +66,7 @@ enum class GgufGgmlType : uint32_t {
     F64     = 28,
     IQ1_M   = 29,
     BF16    = 30,
+    MXFP4   = 39,
     NXQ4_H  = 40,
     NXQ2_H  = 41,
     Q2_0    = 42,
@@ -109,6 +110,7 @@ inline bool ggml_type_layout(uint32_t t, uint32_t& block_elems, uint32_t& block_
         case GgufGgmlType::IQ1_M:   block_elems = 256; block_bytes = 56;  return true;
         case GgufGgmlType::IQ4_NL:  block_elems = 32;  block_bytes = 18;  return true;
         case GgufGgmlType::IQ4_XS:  block_elems = 256; block_bytes = 136; return true;
+        case GgufGgmlType::MXFP4:   block_elems = 32;  block_bytes = 17;  return true;
         default:                    block_elems = 0;   block_bytes = 0;   return false;
     }
 }

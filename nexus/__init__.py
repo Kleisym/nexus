@@ -1,4 +1,4 @@
-"""NEXUS v59.0 FRONTIER — Model-Agnostic Heterogeneous Inference Runtime."""
+"""NEXUS v60.0 ABSOLUTE — Model-Agnostic Heterogeneous Inference Runtime."""
 from __future__ import annotations
 
 from ._version import CODENAME, VERSION_LABEL, __version__
@@ -220,6 +220,20 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "NexusVisionMmprojStatsC": (".native_ffi", "NexusVisionMmprojStatsC"),
     "make_stream_gpu_hooks_v6": (".native_ffi", "make_stream_gpu_hooks_v6"),
     "NativeVisionMmproj": (".native_ffi", "NativeVisionMmproj"),
+    # v60.0 ABSOLUTE lazy exports
+    "AbsoluteAutoProfile": (".core.bus_probe", "AbsoluteAutoProfile"),
+    "compute_absolute_launch_profile": (".core.bus_probe", "compute_absolute_launch_profile"),
+    "ContinuousBatchScheduler": (".core.scheduler", "ContinuousBatchScheduler"),
+    "ResumablePrefillCheckpointer": (".core.scheduler", "ResumablePrefillCheckpointer"),
+    "ScheduledSequence": (".core.scheduler", "ScheduledSequence"),
+    "NEXUS_QTYPE_MXFP4": (".native_ffi", "NEXUS_QTYPE_MXFP4"),
+    "NexusStreamGpuHooksV7C": (".native_ffi", "NexusStreamGpuHooksV7C"),
+    "NexusStreamGpuStatsV9C": (".native_ffi", "NexusStreamGpuStatsV9C"),
+    "NexusStreamGpuHooksV7": (".native_ffi", "NexusStreamGpuHooksV7"),
+    "NexusStreamGpuStatsV9": (".native_ffi", "NexusStreamGpuStatsV9"),
+    "make_stream_gpu_hooks_v7": (".native_ffi", "make_stream_gpu_hooks_v7"),
+    "detect_quantized_checkpoint_format": (".core.format_bridge", "detect_quantized_checkpoint_format"),
+    "build_quant_format_bridge_meta": (".core.format_bridge", "build_quant_format_bridge_meta"),
 }
 
 
@@ -458,4 +472,18 @@ __all__ = [
     "NexusVisionMmprojStatsC",
     "make_stream_gpu_hooks_v6",
     "NativeVisionMmproj",
+    # v60.0 ABSOLUTE exports
+    "AbsoluteAutoProfile",
+    "compute_absolute_launch_profile",
+    "ContinuousBatchScheduler",
+    "ResumablePrefillCheckpointer",
+    "ScheduledSequence",
+    "NEXUS_QTYPE_MXFP4",
+    "NexusStreamGpuHooksV7C",
+    "NexusStreamGpuStatsV9C",
+    "NexusStreamGpuHooksV7",
+    "NexusStreamGpuStatsV9",
+    "make_stream_gpu_hooks_v7",
+    "detect_quantized_checkpoint_format",
+    "build_quant_format_bridge_meta",
 ]

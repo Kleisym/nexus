@@ -1,4 +1,4 @@
-// NEXUS v42.0 OMEGA Portable CUDA / AMD HIP-ROCm GPU Backend Plugin (ABI v3 + v2, default OFF).
+// NEXUS v60.0 ABSOLUTE Portable CUDA / AMD HIP-ROCm GPU Backend Plugin (ABI v4/v3/v2, default OFF).
 // Uses nexus_cuda_hip_compat.hpp so the same source builds for NVIDIA CUDA or AMD HIP/ROCm (-DNEXUS_CUDA_USE_HIP=ON).
 
 #include "cloud/nexus_gpu_plugin_abi.h"
@@ -59,6 +59,7 @@ static inline uint64_t cu_quant_row_bytes(int32_t qtype, uint32_t cols) noexcept
         case 22: return static_cast<uint64_t>(cols / 256u) * 82ull;
         case 23: return static_cast<uint64_t>(cols / 256u) * 136ull;
         case 29: return static_cast<uint64_t>(cols / 256u) * 56ull;
+        case 39: return static_cast<uint64_t>(cols / 32u) * 17ull;
         default: return 0ull;
     }
 }
@@ -72,6 +73,7 @@ static inline bool cu_quant_valid(int32_t qtype, uint32_t cols) noexcept {
         case 2:
         case 8:
         case 20:
+        case 39:
         case 40:
         case 41:
         case 43:
@@ -277,7 +279,9 @@ static uint64_t cu_caps() noexcept {
             NEXUS_GPU_CAP_FUSED_KQUANT_FFN | NEXUS_GPU_CAP_STREAM_QUANT |
             NEXUS_GPU_CAP_STREAM_FFN | NEXUS_GPU_CAP_MLA_PAGED_Q4 |
             NEXUS_GPU_CAP_SPARSE_INDEXER | NEXUS_GPU_CAP_MOE_EXPERT_CACHE |
-            NEXUS_GPU_CAP_IQ1_M_NATIVE;
+            NEXUS_GPU_CAP_IQ1_M_NATIVE | NEXUS_GPU_CAP_FLASH_MLA_FP4 |
+            NEXUS_GPU_CAP_FUSED_MOE_GROUPGEMM | NEXUS_GPU_CAP_DELTANET_WY |
+            NEXUS_GPU_CAP_TREE_SPEC_VERIFY | NEXUS_GPU_CAP_MXFP4_NATIVE;
 #endif
     return caps;
 }
@@ -764,6 +768,7 @@ static int32_t cu_lin_quant_begin(void* raw, uint64_t tid, const float* x, uint3
     return 0;
 #endif
 }
+
 static int32_t cu_lin_quant_end(void* raw, float* y, uint32_t M, uint32_t N, char* e, uint32_t ec) {
     return cu_linear_host_end(raw, y, M, N, e, ec);
 }
@@ -797,6 +802,7 @@ static int32_t cu_lin_quant_dev_locked(CudaCtx* c, const CudaQuantTensor& qt, co
     return 0;
 #endif
 }
+
 static int32_t cu_lin_quant_dev(void* raw, uint64_t tid, uint64_t dx, uint64_t dy,
                                 uint32_t M, uint32_t N, uint32_t K, uint64_t db, int32_t add_to_y,
                                 char* e, uint32_t ec) {
@@ -1224,6 +1230,7 @@ static int32_t cu_decode_layers_batch_dev(void* raw, const NexusGpuTransformerLa
 #endif
 }
 
+
 static int32_t cu_decode_layers_dev(void* raw, const NexusGpuTransformerLayerDescC* layers, uint32_t n_layers,
                                     const NexusGpuTransformerWorkDescC* ws, uint32_t M, uint32_t pos_start,
                                     int32_t io_bf16, char* e, uint32_t ec) {
@@ -1302,6 +1309,7 @@ static int32_t cu_mla_attend_dev(void* raw, uint64_t dqn, uint64_t dqp, uint64_t
 #endif
 }
 
+
 static int32_t cu_mla_kv_pack_q4_hook(void* raw, uint64_t d_ckv_in, uint64_t d_slab_q4,
                                       uint64_t d_slot_mapping, uint32_t M, uint32_t d_latent,
                                       uint32_t page_size, uint32_t slab_stride_bytes,
@@ -1357,6 +1365,7 @@ static int32_t cu_mla_kv_pack_q4_hook(void* raw, uint64_t d_ckv_in, uint64_t d_s
     return 0;
 #endif
 }
+
 
 static int32_t cu_mla_attend_paged_q4_hook(void* raw, uint64_t d_q_nope, uint64_t d_q_pe,
                                            uint64_t d_slab_q4, uint64_t d_kpe,
@@ -1439,6 +1448,7 @@ static int32_t cu_mla_attend_paged_q4_hook(void* raw, uint64_t d_q_nope, uint64_
 #endif
 }
 
+
 static int32_t cu_sparse_indexer_scores_hook(void* raw, uint64_t d_q_idx, uint64_t d_k_idx,
                                              uint64_t d_weights, uint64_t d_scores,
                                              uint32_t M, uint32_t n_idx_heads, uint32_t d_idx,
@@ -1486,6 +1496,7 @@ static int32_t cu_sparse_indexer_scores_hook(void* raw, uint64_t d_q_idx, uint64
     return 0;
 #endif
 }
+
 
 static int32_t cu_moe_expert_cache_init_hook(void* raw, uint64_t cache_id, uint32_t num_slots,
                                              uint32_t H, uint32_t F, int32_t gate_up_qtype,
@@ -1623,6 +1634,284 @@ static int32_t cu_moe_expert_exec_slot_hook(void* raw, uint64_t cache_id, uint32
 #endif
 }
 
+// ===== V4.0 ABSOLUTE hook callbacks =====
+
+static int32_t cu_flash_mla_decode_fp4_hook(void* raw, uint64_t d_q_nope, uint64_t d_q_pe,
+                                            uint64_t d_ckv_fp4, uint64_t d_kpe,
+                                            uint64_t d_block_table, uint64_t d_seq_lens,
+                                            uint64_t d_out, uint32_t M, uint32_t n_heads,
+                                            uint32_t d_latent, uint32_t d_rope, uint32_t page_size,
+                                            uint32_t max_blocks_per_seq, uint32_t slab_stride_bytes,
+                                            float scale, uint64_t d_tree_mask, int32_t io_bf16,
+                                            char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iqn = c->f32_bufs.find(d_q_nope);
+    auto islab = c->u32_bufs.find(d_ckv_fp4);
+    auto iout = c->f32_bufs.find(d_out);
+    if (!c->ready || iqn == c->f32_bufs.end() || islab == c->u32_bufs.end() || iout == c->f32_bufs.end()) {
+        set_err(e, ec, "flash_mla_decode_fp4: missing buffer");
+        return 0;
+    }
+    const float* qp_ptr = nullptr;
+    const float* kp_ptr = nullptr;
+    if (d_rope > 0u) {
+        auto iqp = c->f32_bufs.find(d_q_pe);
+        auto ikp = c->f32_bufs.find(d_kpe);
+        if (iqp == c->f32_bufs.end() || ikp == c->f32_bufs.end()) {
+            set_err(e, ec, "flash_mla_decode_fp4: missing q_pe/kpe");
+            return 0;
+        }
+        qp_ptr = static_cast<const float*>(iqp->second.d_ptr);
+        kp_ptr = static_cast<const float*>(ikp->second.d_ptr);
+    }
+    const uint32_t* bt_ptr = (d_block_table != 0ull && c->u32_bufs.count(d_block_table))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_block_table].d_ptr) : nullptr;
+    const uint32_t* sl_ptr = (d_seq_lens != 0ull && c->u32_bufs.count(d_seq_lens))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_seq_lens].d_ptr) : nullptr;
+    const uint32_t* tm_ptr = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_tree_mask].d_ptr) : nullptr;
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_flash_mla_decode_fp4(
+            static_cast<const float*>(iqn->second.d_ptr), qp_ptr,
+            static_cast<const uint8_t*>(islab->second.d_ptr), kp_ptr,
+            bt_ptr, sl_ptr, static_cast<float*>(iout->second.d_ptr),
+            M, n_heads, d_latent, d_rope, page_size, max_blocks_per_seq,
+            slab_stride_bytes, scale, tm_ptr, io_bf16 != 0, c->stream) != 0) {
+        set_err(e, ec, "flash_mla_decode_fp4 launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_q_nope; (void)d_q_pe; (void)d_ckv_fp4; (void)d_kpe;
+    (void)d_block_table; (void)d_seq_lens; (void)d_out; (void)M; (void)n_heads;
+    (void)d_latent; (void)d_rope; (void)page_size; (void)max_blocks_per_seq;
+    (void)slab_stride_bytes; (void)scale; (void)d_tree_mask; (void)io_bf16;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_fused_moe_group_gemm_hook(void* raw, int32_t qtype_gu, int32_t qtype_down,
+                                            uint64_t d_gate_stack, uint64_t d_up_stack,
+                                            uint64_t d_down_stack, uint64_t d_x, uint64_t d_y,
+                                            uint64_t d_expert_ids, uint64_t d_expert_offsets,
+                                            uint64_t d_token_idx, uint64_t d_routing_weights,
+                                            uint32_t M, uint32_t H, uint32_t F,
+                                            uint32_t n_active_experts, uint32_t total_assignments,
+                                            int32_t act_kind, int32_t add_to_y,
+                                            char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    if (d_gate_stack == 0ull || d_up_stack == 0ull || d_down_stack == 0ull ||
+        d_x == 0ull || d_y == 0ull || d_expert_ids == 0ull ||
+        d_expert_offsets == 0ull || d_token_idx == 0ull || d_routing_weights == 0ull ||
+        F == 0u || total_assignments == 0u) {
+        set_err(e, ec, "fused_moe_group_gemm: invalid args");
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ig = c->u32_bufs.find(d_gate_stack);
+    auto iu = c->u32_bufs.find(d_up_stack);
+    auto id = c->u32_bufs.find(d_down_stack);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    auto iei = c->u32_bufs.find(d_expert_ids);
+    auto ieo = c->u32_bufs.find(d_expert_offsets);
+    auto iti = c->u32_bufs.find(d_token_idx);
+    auto irw = c->f32_bufs.find(d_routing_weights);
+    if (!c->ready || ig == c->u32_bufs.end() || iu == c->u32_bufs.end() || id == c->u32_bufs.end() ||
+        ix == c->f32_bufs.end() || iy == c->f32_bufs.end() || iei == c->u32_bufs.end() ||
+        ieo == c->u32_bufs.end() || iti == c->u32_bufs.end() || irw == c->f32_bufs.end()) {
+        set_err(e, ec, "fused_moe_group_gemm: missing buffer");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    const size_t act_bytes = static_cast<size_t>(total_assignments) * F * sizeof(float);
+    if (!c->ensure_scratch_locked(c->scratch_gate, c->scratch_gate_bytes, act_bytes, e, ec)) return 0;
+    if (nexus::gpu_plugin_cu::launch_fused_moe_group_gemm(
+            qtype_gu, qtype_down, ig->second.d_ptr, iu->second.d_ptr, id->second.d_ptr,
+            static_cast<const float*>(ix->second.d_ptr), static_cast<float*>(iy->second.d_ptr),
+            static_cast<const uint32_t*>(iei->second.d_ptr),
+            static_cast<const uint32_t*>(ieo->second.d_ptr),
+            static_cast<const uint32_t*>(iti->second.d_ptr),
+            static_cast<const float*>(irw->second.d_ptr),
+            static_cast<float*>(c->scratch_gate), M, H, F, n_active_experts,
+            total_assignments, act_kind, add_to_y != 0, c->stream) != 0) {
+        set_err(e, ec, "fused_moe_group_gemm launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)qtype_gu; (void)qtype_down; (void)d_gate_stack; (void)d_up_stack;
+    (void)d_down_stack; (void)d_x; (void)d_y; (void)d_expert_ids; (void)d_expert_offsets;
+    (void)d_token_idx; (void)d_routing_weights; (void)M; (void)H; (void)F;
+    (void)n_active_experts; (void)total_assignments; (void)act_kind; (void)add_to_y;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_deltanet_chunk_wy_hook(void* raw, uint64_t d_q, uint64_t d_k, uint64_t d_v,
+                                         uint64_t d_beta, uint64_t d_decay, uint64_t d_state_io,
+                                         uint64_t d_out, uint32_t M, uint32_t nqk, uint32_t nv,
+                                         uint32_t dk, uint32_t dv, uint32_t chunk_size,
+                                         char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q);
+    auto ik = c->f32_bufs.find(d_k);
+    auto iv = c->f32_bufs.find(d_v);
+    auto ib = c->f32_bufs.find(d_beta);
+    auto id = c->f32_bufs.find(d_decay);
+    auto is = c->f32_bufs.find(d_state_io);
+    auto io = c->f32_bufs.find(d_out);
+    if (!c->ready || iq == c->f32_bufs.end() || ik == c->f32_bufs.end() || iv == c->f32_bufs.end() ||
+        ib == c->f32_bufs.end() || id == c->f32_bufs.end() || is == c->f32_bufs.end() ||
+        io == c->f32_bufs.end()) {
+        set_err(e, ec, "deltanet_chunk_wy: missing buffer");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_deltanet_chunk_wy(
+            static_cast<const float*>(iq->second.d_ptr),
+            static_cast<const float*>(ik->second.d_ptr),
+            static_cast<const float*>(iv->second.d_ptr),
+            static_cast<const float*>(ib->second.d_ptr),
+            static_cast<const float*>(id->second.d_ptr),
+            static_cast<float*>(is->second.d_ptr),
+            static_cast<float*>(io->second.d_ptr),
+            M, nqk, nv, dk, dv, chunk_size, c->stream) != 0) {
+        set_err(e, ec, "deltanet_chunk_wy launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_q; (void)d_k; (void)d_v; (void)d_beta; (void)d_decay;
+    (void)d_state_io; (void)d_out; (void)M; (void)nqk; (void)nv; (void)dk; (void)dv;
+    (void)chunk_size;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_tree_spec_attend_hook(void* raw, uint64_t d_q, uint64_t d_kc, uint64_t d_vc,
+                                        uint64_t d_tree_mask, uint64_t d_pos_ids, uint64_t d_out,
+                                        uint32_t M, uint32_t prefix_len, uint32_t n_heads,
+                                        uint32_t n_kv_heads, uint32_t head_dim, uint32_t max_seq,
+                                        float scale, char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iq = c->f32_bufs.find(d_q);
+    auto ik = c->f32_bufs.find(d_kc);
+    auto iv = c->f32_bufs.find(d_vc);
+    auto io = c->f32_bufs.find(d_out);
+    if (!c->ready || iq == c->f32_bufs.end() || ik == c->f32_bufs.end() ||
+        iv == c->f32_bufs.end() || io == c->f32_bufs.end()) {
+        set_err(e, ec, "tree_spec_attend: missing buffer");
+        return 0;
+    }
+    const uint32_t* tm_ptr = (d_tree_mask != 0ull && c->u32_bufs.count(d_tree_mask))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_tree_mask].d_ptr) : nullptr;
+    const uint32_t* pid_ptr = (d_pos_ids != 0ull && c->u32_bufs.count(d_pos_ids))
+        ? static_cast<const uint32_t*>(c->u32_bufs[d_pos_ids].d_ptr) : nullptr;
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_tree_spec_attend(
+            static_cast<const float*>(iq->second.d_ptr),
+            static_cast<const float*>(ik->second.d_ptr),
+            static_cast<const float*>(iv->second.d_ptr),
+            tm_ptr, pid_ptr, static_cast<float*>(io->second.d_ptr),
+            M, prefix_len, n_heads, n_kv_heads, head_dim, max_seq, scale, c->stream) != 0) {
+        set_err(e, ec, "tree_spec_attend launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_q; (void)d_kc; (void)d_vc; (void)d_tree_mask; (void)d_pos_ids;
+    (void)d_out; (void)M; (void)prefix_len; (void)n_heads; (void)n_kv_heads;
+    (void)head_dim; (void)max_seq; (void)scale;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_mxfp4_gemv_m1_hook(void* raw, uint64_t d_w_mxfp4, uint64_t d_x,
+                                     uint64_t d_y, uint32_t N, uint32_t K,
+                                     uint64_t d_bias_or_zero, int32_t add_to_y,
+                                     char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto iw = c->u32_bufs.find(d_w_mxfp4);
+    auto ix = c->f32_bufs.find(d_x);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || iw == c->u32_bufs.end() || ix == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "mxfp4_gemv_m1: missing buffer");
+        return 0;
+    }
+    const float* bias_ptr = (d_bias_or_zero != 0ull && c->f32_bufs.count(d_bias_or_zero))
+        ? static_cast<const float*>(c->f32_bufs[d_bias_or_zero].d_ptr) : nullptr;
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_mxfp4_gemv_m1(
+            iw->second.d_ptr, static_cast<const float*>(ix->second.d_ptr),
+            static_cast<float*>(iy->second.d_ptr), N, K, bias_ptr, add_to_y != 0, c->stream) != 0) {
+        set_err(e, ec, "mxfp4_gemv_m1 launch failed");
+        return 0;
+    }
+    c->gemm_calls++;
+    return 1;
+#else
+    (void)raw; (void)d_w_mxfp4; (void)d_x; (void)d_y; (void)N; (void)K;
+    (void)d_bias_or_zero; (void)add_to_y;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
+static int32_t cu_lora_delta_add_hook(void* raw, uint64_t d_x, uint64_t d_a, uint64_t d_b,
+                                      uint64_t d_y, uint32_t M, uint32_t K, uint32_t N,
+                                      uint32_t rank, float scale, char* e, uint32_t ec) {
+#if NEXUS_CUDA_HAS_KERNELS
+    auto* c = static_cast<CudaCtx*>(raw);
+    if (!c) return 0;
+    std::lock_guard<std::mutex> lk(c->mu);
+    auto ix = c->f32_bufs.find(d_x);
+    auto ia = c->f32_bufs.find(d_a);
+    auto ib = c->f32_bufs.find(d_b);
+    auto iy = c->f32_bufs.find(d_y);
+    if (!c->ready || ix == c->f32_bufs.end() || ia == c->f32_bufs.end() ||
+        ib == c->f32_bufs.end() || iy == c->f32_bufs.end()) {
+        set_err(e, ec, "lora_delta_add: missing buffer");
+        return 0;
+    }
+    (void)nexus_set_device(static_cast<int>(c->device_index));
+    if (nexus::gpu_plugin_cu::launch_lora_delta_add(
+            static_cast<const float*>(ix->second.d_ptr),
+            static_cast<const float*>(ia->second.d_ptr),
+            static_cast<const float*>(ib->second.d_ptr),
+            static_cast<float*>(iy->second.d_ptr),
+            M, K, N, rank, scale, c->stream) != 0) {
+        set_err(e, ec, "lora_delta_add launch failed");
+        return 0;
+    }
+    return 1;
+#else
+    (void)raw; (void)d_x; (void)d_a; (void)d_b; (void)d_y;
+    (void)M; (void)K; (void)N; (void)rank; (void)scale;
+    set_err(e, ec, "plugin built without GPU kernel TU");
+    return 0;
+#endif
+}
+
 }  // namespace
 
 NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v2(uint32_t requested_abi, NexusGpuPluginVTableV2* out_vtable, void** out_ctx) {
@@ -1711,6 +2000,12 @@ NEXUS_PLUGIN_API int32_t nexus_gpu_plugin_query_v3(uint32_t requested_abi, Nexus
     vt3.sparse_indexer_scores = cu_sparse_indexer_scores_hook;
     vt3.moe_expert_cache_init = cu_moe_expert_cache_init_hook;
     vt3.moe_expert_exec_slot = cu_moe_expert_exec_slot_hook;
+    vt3.flash_mla_decode_fp4 = cu_flash_mla_decode_fp4_hook;
+    vt3.fused_moe_group_gemm = cu_fused_moe_group_gemm_hook;
+    vt3.deltanet_chunk_wy = cu_deltanet_chunk_wy_hook;
+    vt3.tree_spec_attend = cu_tree_spec_attend_hook;
+    vt3.mxfp4_gemv_m1 = cu_mxfp4_gemv_m1_hook;
+    vt3.lora_delta_add = cu_lora_delta_add_hook;
     *out_vtable = vt3;
     *out_ctx = ctx;
     return 1;

@@ -295,6 +295,8 @@ class MultiModelBudgetPlan:
 
 
 PRESETS: dict[str, str] = {
+    "mobile_2gb": "Tight 2 GiB edge/mobile profile: 25% CPU (big_only, low priority), CPU-only, RAM<=1.25 GiB, zero-RAM disk KV.",
+    "mobile_4gb": "Edge/mobile 4 GiB profile: 50% CPU (big_only, below_normal), CPU-only, RAM<=2.75 GiB, zero-RAM disk KV.",
     "ultra_low": "Minimal footprint: 25% CPU (hard cap, low priority), CPU-only, RAM<=2 GiB, zero-RAM disk KV.",
     "background": "Quiet background work: 35% CPU (hard cap, below_normal), split 30% GPU / 2 GiB VRAM, zero-RAM KV.",
     "gaming_safe": "Smooth gaming/desktop: 40% CPU cores (45% hard cap, below_normal), split 40% GPU / 3 GiB VRAM, zero-RAM KV.",
@@ -509,6 +511,32 @@ def preset_budget(name: str, host: Optional[Mapping[str, Any]] = None) -> Resour
         raise ValueError(f"Unknown preset {name!r}; expected one of {tuple(PRESETS)}")
     info = dict(host) if host is not None else detect_host_resources()
     host_ram = int(info.get("ram_total_mb", 16384))
+    if key == "mobile_2gb":
+        return ResourceBudget(
+            cpu_pct=25.0,
+            cpu_rate_pct=35.0,
+            pin_cores=True,
+            priority="low",
+            core_policy="big_only",
+            ram_mb=max(512, min(1280, max(512, host_ram - 768))),
+            gpu_mode="cpu",
+            zero_ram_kv=True,
+            kv_ram_pages=0,
+            max_l1_bytes=64 * 1024 * 1024,
+        )
+    if key == "mobile_4gb":
+        return ResourceBudget(
+            cpu_pct=50.0,
+            cpu_rate_pct=55.0,
+            pin_cores=True,
+            priority="below_normal",
+            core_policy="big_only",
+            ram_mb=max(1024, min(2816, max(1024, host_ram - 1280))),
+            gpu_mode="cpu",
+            zero_ram_kv=True,
+            kv_ram_pages=0,
+            max_l1_bytes=128 * 1024 * 1024,
+        )
     if key == "ultra_low":
         return ResourceBudget(
             cpu_pct=25.0,

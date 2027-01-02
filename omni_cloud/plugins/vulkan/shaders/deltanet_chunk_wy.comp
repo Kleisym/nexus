@@ -1,0 +1,120 @@
+#version 450
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint nqk;
+    uint nv;
+    uint dk;
+    uint dv;
+    uint chunk_size;
+    uint flags;
+} pc;
+
+// Chunkwise parallel WY gated DeltaNet linear attention.
+// Exact algebraic identity with step-by-step recurrence:
+//   S_prev = decay_t * S; u_t = v_t - S_prev^T k_t; S = S_prev + beta_t * k_t * u_t^T; y_t = S^T q_t.
+// Sub-chunks capped at 32 keep shared memory at 12,416 B (< 16 KiB Vulkan floor).
+layout(std430, binding = 0) readonly buffer QBuf     { float q_vals[]; };
+layout(std430, binding = 1) readonly buffer KBuf     { float k_vals[]; };
+layout(std430, binding = 2) readonly buffer VBuf     { float v_vals[]; };
+layout(std430, binding = 3) readonly buffer BetaBuf  { float beta_vals[]; };
+layout(std430, binding = 4) readonly buffer DecayBuf { float decay_vals[]; };
+layout(std430, binding = 5) buffer StateIOBuf        { float state_vals[]; };
+layout(std430, binding = 6) writeonly buffer OutBuf  { float out_vals[]; };
+
+shared float s_G[32];
+shared float s_P[1024];
+shared float s_L[1024];
+shared float s_qk[1024];
+
+void main() {
+    uint hv = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (hv >= pc.nv || pc.M == 0u || pc.nqk == 0u || pc.dk == 0u || pc.dv == 0u) {
+        return;
+    }
+
+    uint c_lim = (pc.chunk_size == 0u) ? 32u : min(pc.chunk_size, 32u);
+    uint hq = hv % pc.nqk;
+    uint s_off = hv * pc.dk * pc.dv;
+
+    for (uint c0 = 0u; c0 < pc.M; c0 += c_lim) {
+        uint C = min(c_lim, pc.M - c0);
+        if (tid == 0u) {
+            for (uint i = 0u; i < C; ++i) {
+                float di = decay_vals[(c0 + i) * pc.nv + hv];
+                s_G[i] = (i == 0u) ? di : (s_G[i - 1u] * di);
+                s_P[i * 32u + i] = 1.0;
+                for (uint j = 0u; j < i; ++j) {
+                    s_P[i * 32u + j] = s_P[(i - 1u) * 32u + j] * di;
+                }
+            }
+        }
+        barrier();
+
+        uint cc = C * C;
+        for (uint idx = tid; idx < cc; idx += 64u) {
+            uint i = idx / C;
+            uint j = idx - i * C;
+            if (j <= i) {
+                uint q_base = ((c0 + i) * pc.nqk + hq) * pc.dk;
+                uint kj_base = ((c0 + j) * pc.nqk + hq) * pc.dk;
+                float qkd = 0.0;
+                for (uint d = 0u; d < pc.dk; ++d) {
+                    qkd += q_vals[q_base + d] * k_vals[kj_base + d];
+                }
+                s_qk[i * 32u + j] = qkd;
+                if (j < i) {
+                    uint ki_base = ((c0 + i) * pc.nqk + hq) * pc.dk;
+                    float bi = beta_vals[(c0 + i) * pc.nv + hv];
+                    float kkd = 0.0;
+                    for (uint d = 0u; d < pc.dk; ++d) {
+                        kkd += k_vals[ki_base + d] * k_vals[kj_base + d];
+                    }
+                    s_L[i * 32u + j] = bi * s_P[i * 32u + j] * kkd;
+                }
+            }
+        }
+        barrier();
+
+        for (uint col = tid; col < pc.dv; col += 64u) {
+            float w_loc[32];
+            for (uint i = 0u; i < C; ++i) {
+                uint ki_base = ((c0 + i) * pc.nqk + hq) * pc.dk;
+                float bi = beta_vals[(c0 + i) * pc.nv + hv];
+                float sk = 0.0;
+                for (uint d = 0u; d < pc.dk; ++d) {
+                    sk += state_vals[s_off + d * pc.dv + col] * k_vals[ki_base + d];
+                }
+                float rhs = bi * (v_vals[((c0 + i) * pc.nv + hv) * pc.dv + col] - s_G[i] * sk);
+                for (uint j = 0u; j < i; ++j) {
+                    rhs -= s_L[i * 32u + j] * w_loc[j];
+                }
+                w_loc[i] = rhs;
+            }
+            for (uint i = 0u; i < C; ++i) {
+                uint qi_base = ((c0 + i) * pc.nqk + hq) * pc.dk;
+                float sq = 0.0;
+                for (uint d = 0u; d < pc.dk; ++d) {
+                    sq += state_vals[s_off + d * pc.dv + col] * q_vals[qi_base + d];
+                }
+                float yv = s_G[i] * sq;
+                for (uint j = 0u; j <= i; ++j) {
+                    yv += s_P[i * 32u + j] * s_qk[i * 32u + j] * w_loc[j];
+                }
+                out_vals[((c0 + i) * pc.nv + hv) * pc.dv + col] = yv;
+            }
+            float g_end = s_G[C - 1u];
+            for (uint d = 0u; d < pc.dk; ++d) {
+                float sv = g_end * state_vals[s_off + d * pc.dv + col];
+                for (uint j = 0u; j < C; ++j) {
+                    uint kj_base = ((c0 + j) * pc.nqk + hq) * pc.dk;
+                    sv += s_P[(C - 1u) * 32u + j] * k_vals[kj_base + d] * w_loc[j];
+                }
+                state_vals[s_off + d * pc.dv + col] = sv;
+            }
+        }
+        barrier();
+    }
+}

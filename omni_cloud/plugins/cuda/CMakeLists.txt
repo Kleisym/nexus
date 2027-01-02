@@ -59,10 +59,10 @@ else()
     if(WIN32)
         set_target_properties(nexus_gpu_cuda PROPERTIES PREFIX "")
     endif()
-    # Default architectures stay compatible with CUDA 11/12 toolkits.
-    # For CUDA 12.8+ sm_120 targets, pass -DNEXUS_CUDA_ARCHS="80;86;89;120" or -DNEXUS_CUDA_ENABLE_SM120=ON.
+    # Default architectures target sm_80/86/89/90 (compatible with CUDA 11.8+/12.x toolkits).
+    # For CUDA 12.8+ sm_120 targets, pass -DNEXUS_CUDA_ARCHS="80;86;89;90;120" or -DNEXUS_CUDA_ENABLE_SM120=ON.
     option(NEXUS_CUDA_ENABLE_SM120 "Append sm_120 CUDA architecture when compiler version >= 12.8" OFF)
-    set(NEXUS_CUDA_ARCHS "80;86;89" CACHE STRING "CUDA architectures for nexus_gpu_cuda plugin (optional 120 on CUDA 12.8+)")
+    set(NEXUS_CUDA_ARCHS "80;86;89;90" CACHE STRING "CUDA architectures for nexus_gpu_cuda plugin (optional 120 on CUDA 12.8+)")
     if(NEXUS_CUDA_ENABLE_SM120)
         if(CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
             if(NOT "120" IN_LIST NEXUS_CUDA_ARCHS)
